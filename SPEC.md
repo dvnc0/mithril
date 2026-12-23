@@ -1,6 +1,6 @@
 # Spec: Mithril
 
-Status: approved 2026-12-23 · Milestones 1 to 5 built, plus connections and more steps
+Status: approved 2026-12-23 · Milestones 1 to 5 built, plus connections, more steps, command rules, and a CLI and MCP server
 
 ## Objective
 
@@ -118,6 +118,7 @@ network: { allow: [api.github.com] }
 secrets: [GITHUB_TOKEN]   # names only; values never appear in config
 connections: [{ server: tracker, tools: [create_issue] }]   # tools: null means all of them
 policy: { shell: allow, browser: allow, computer: deny, secrets.use: ask, network.newDomain: ask, mcp.use: ask }
+commands: { only: [], never: ["*.env"] }   # narrows the shell policy
 limits: { maxTurns: 60, maxTokens: 500000, maxMinutes: 30, maxCostUsd: 2 }
 workflow:
   steps:
@@ -181,6 +182,7 @@ src/worker/     Strands agent/graph compiler, tools, routing
 src/egress/     proxy, allowlist, secret substitution
 src/sandbox/    SandboxRuntime interface, Docker implementation
 src/preload/    contextBridge API
+src/cli/        the `mithril` command and its MCP server
 src/renderer/   React UI
 resources/      app icon (icon.png is rendered from icon.svg)
 sandbox-image/  Dockerfile, seccomp profile, entrypoint
@@ -350,6 +352,33 @@ Known limits:
 
 - Servers that run as a local command are not supported. They would have to run inside the bot's container.
 - Calls to a connection do not pass the egress proxy, so a bot's site list does not limit them.
+
+### Command rules
+
+- `commands.only` and `commands.never` are checked by the main process before the shell policy, so neither the model nor an
+  approval can get past them.
+- `only` fails closed. Mithril reads the line like bash would, including `$(...)`, and refuses anything it might read
+  differently: here-documents, backticks, arithmetic, `$'...'` and special expansions. Programs must be written as in the rule, so
+  `./git` and `PATH=x git` are refused.
+- `never` is a guard rail, not a wall. It looks through `sudo`, `xargs`, `find -exec`, `bash -c` and the like, but text
+  matching cannot stop a bot that writes the name another way. The container stays the real boundary.
+- Saving a file for the user, `file` steps that read, and `file://` pages count as `cat` of that file.
+- In workflow steps the rules see the template, not the values, which bash never runs as code.
+- `code` steps are refused when `only` is set, because code can start any program.
+
+### Command line and MCP server
+
+- **One set of operations.** `src/cli/operations.ts` defines each command once, and both the CLI and the MCP server are made from
+  it. They call the same validated handlers as the window.
+- **The app does the work.** It listens on `control.sock` in its data folder, readable only by the user. No port is opened, and
+  the folder is never mounted into a container.
+- **Any program running as the user can use it,** including approving requests. That is deliberate, and gives such a program little it did not have,
+  since it could already read the same user's files. The log records `cli` or `mcp` for each change and decision, but this is what the
+  program says of itself.
+- **Not offered:** streaming the screen and opening links, which only make sense in a window. Dialogs for saving files are
+  replaced by paths.
+- The MCP server is written by hand, about 100 lines, to avoid another runtime dependency. A test drives it with the official client.
+- The CLI runs from source with Node's type stripping, so files it imports cannot use syntax such as parameter properties.
 
 ## Risks
 

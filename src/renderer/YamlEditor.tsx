@@ -51,10 +51,10 @@ export function YamlEditor({ config, providers, onChange, onValid }: Props) {
 export function ImportReview({ config, missingProvider, secretNames, botNames, serverNames }: {
   config: BotConfig; missingProvider: string | null; secretNames: string[]; botNames: string[]; serverNames: string[]
 }) {
-  const { policy, network, secrets } = config
+  const { policy, network, secrets, commands } = config
   const safest = defaultBot().policy
   const open = [
-    policy.shell === 'allow' && 'Run commands on its own computer without asking',
+    policy.shell === 'allow' && (commands.only.length > 0 ? `Run ${commands.only.join(', ')} on its own computer without asking` : 'Run commands on its own computer without asking'),
     policy.computer === 'allow' && 'Use the mouse and keyboard of its own computer without asking',
     policy['network.newDomain'] === 'allow' && 'Reach any public website without asking',
     policy['network.pageContent'] === 'allow' && policy['network.newDomain'] === 'ask' && 'Load page content from any public website without asking',
@@ -79,6 +79,12 @@ export function ImportReview({ config, missingProvider, secretNames, botNames, s
           <>
             <dt>Connections it may use</dt>
             <dd>{config.connections.map(({ server, tools }) => (tools ? `${server} (${tools.join(', ')})` : `${server} (all tools)`)).join(', ')}</dd>
+          </>
+        )}
+        {commands.never.length > 0 && (
+          <>
+            <dt>Commands it may not run</dt>
+            <dd>{commands.never.join(', ')}</dd>
           </>
         )}
         <dt>Allowed without asking</dt>

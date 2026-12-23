@@ -1,6 +1,7 @@
 import { ImageBlock, TextBlock, tool, type JSONSchema, type Tool } from '@strands-agents/sdk'
 import { z } from 'zod'
-import { BROWSER_COMMAND, readBrowserReply, SCREENSHOT_COMMAND } from '../shared/browser.ts'
+import { BROWSER_COMMAND, readBrowserReply } from '../shared/browser.ts'
+import { BrowserInput, computerCommand, ComputerInput } from '../shared/computer.ts'
 import type { ToolName } from '../shared/policy.ts'
 import type { WorkerStart } from '../shared/worker.ts'
 import type { EngineDeps } from './engine.ts'
@@ -50,13 +51,7 @@ function browserTool({ exec, signal }: ToolDeps): Tool {
       'press (text = key such as Enter or Control+a), scroll (text = up or down), back. Refs are only valid for the latest page text.',
       'Downloads go to /workspace/downloads.',
     ].join(' '),
-    inputSchema: z.object({
-      action: z.enum(['open', 'look', 'click', 'type', 'select', 'press', 'scroll', 'back']),
-      url: z.string().optional(),
-      ref: z.string().optional(),
-      text: z.string().optional(),
-      submit: z.boolean().optional().describe('Press Enter after typing'),
-    }),
+    inputSchema: BrowserInput,
     callback: async (action) => {
       const { output, exitCode } = await exec(BROWSER_COMMAND, { timeoutSec: 110, signal, stdin: JSON.stringify(action), maxOutput: 400_000 })
       if (exitCode !== 0) throw new Error(`The browser did not respond: ${output}`)
@@ -66,21 +61,6 @@ function browserTool({ exec, signal }: ToolDeps): Tool {
     },
   })
 }
-
-const quote = (text: string) => `'${text.replaceAll("'", `'\\''`)}'`
-const BUTTONS = { left: 1, middle: 2, right: 3 } as const
-const Coordinate = z.number().int().min(0).max(4000).optional()
-
-const ComputerInput = z.object({
-  action: z.enum(['screenshot', 'click', 'double_click', 'move', 'drag', 'type', 'key', 'scroll']),
-  x: Coordinate,
-  y: Coordinate,
-  to_x: Coordinate,
-  to_y: Coordinate,
-  button: z.enum(['left', 'middle', 'right']).optional(),
-  text: z.string().max(10_000).optional(),
-  direction: z.enum(['up', 'down']).optional(),
-})
 
 function computerTool({ exec, signal }: ToolDeps): Tool {
   return tool({
@@ -93,49 +73,12 @@ function computerTool({ exec, signal }: ToolDeps): Tool {
     ].join(' '),
     inputSchema: ComputerInput,
     callback: async (input) => {
-      const command = [
-        'mkdir -p /tmp/mithril',
-        `{ ${xdotool(input)}; } >/tmp/mithril/input.log 2>&1 || { cat /tmp/mithril/input.log; exit 3; }`,
-        input.action === 'screenshot' ? 'true' : 'sleep 0.6',
-        SCREENSHOT_COMMAND,
-      ].join('\n')
-      const { output, exitCode } = await exec(command, { timeoutSec: 60, signal, maxOutput: 8_000_000 })
+      const { output, exitCode } = await exec(computerCommand(input), { timeoutSec: 60, signal, maxOutput: 8_000_000 })
       if (exitCode !== 0) throw new Error(`That did not work: ${output}`)
       const image = new ImageBlock({ format: 'jpeg', source: { bytes: Buffer.from(output, 'base64') } })
       return [new TextBlock(input.action === 'screenshot' ? 'Screenshot' : 'Done. The screen now:'), image]
     },
   })
-}
-
-export function xdotool(input: z.infer<typeof ComputerInput>): string {
-  const need = (value: number | undefined, name: string) => {
-    if (value === undefined) throw new Error(`${input.action} needs ${name}`)
-    return value
-  }
-  const needText = () => {
-    if (!input.text) throw new Error(`${input.action} needs text`)
-    return quote(input.text)
-  }
-  const at = () => `xdotool mousemove --sync ${need(input.x, 'x')} ${need(input.y, 'y')}`
-  const button = BUTTONS[input.button ?? 'left']
-  switch (input.action) {
-    case 'screenshot':
-      return 'true'
-    case 'move':
-      return at()
-    case 'click':
-      return `${at()} click ${button}`
-    case 'double_click':
-      return `${at()} click --repeat 2 --delay 120 ${button}`
-    case 'drag':
-      return `${at()} mousedown ${button} mousemove --sync ${need(input.to_x, 'to_x')} ${need(input.to_y, 'to_y')} mouseup ${button}`
-    case 'type':
-      return `xdotool type --delay 8 -- ${needText()}`
-    case 'key':
-      return `xdotool key -- ${needText()}`
-    case 'scroll':
-      return `${at()} click --repeat 5 ${input.direction === 'up' ? 4 : 5}`
-  }
 }
 
 function requestSitesTool(gateNotes: Map<string, string>): Tool {

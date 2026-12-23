@@ -3,7 +3,7 @@ import type { AuditRecord, Run } from '../shared/events.ts'
 import { formatCost } from '../shared/model.ts'
 import type { Approval } from '../shared/policy.ts'
 import { call, onRunUpdate } from './api.ts'
-import { describeCall } from './describe.ts'
+import { describeCall, SOURCE_NAMES } from './describe.ts'
 import { Desktop } from './Desktop.tsx'
 import { Icon } from './Icon.tsx'
 import { Markdown } from './Markdown.tsx'
@@ -138,6 +138,7 @@ function Totals({ records }: { records: AuditRecord[] }) {
   return (
     <span className="hint" aria-label="Totals">
       {started?.type === 'run.started' && started.trigger === 'schedule' && 'Scheduled · '}
+      {started?.type === 'run.started' && (started.trigger === 'cli' || started.trigger === 'mcp') && `Started by ${SOURCE_NAMES[started.trigger]} · `}
       {results.length} model {results.length === 1 ? 'call' : 'calls'} · {tokens.toLocaleString()} tokens
       {tokens > 0 && ` · ${unpriced ? (cost > 0 ? `at least ${formatCost(cost)}` : 'cost unknown') : `about ${formatCost(cost)}`}`}
     </span>
@@ -164,7 +165,7 @@ function Computer({ runId, records, isVisit, expanded, onExpand }: ComputerProps
         <h2>Computer</h2>
         <span className="spacer" />
         {controlling &&
-          (['browser', 'terminal'] as const).map((app) => (
+          (['browser', 'files', 'terminal'] as const).map((app) => (
             <button key={app} disabled={busy} onClick={() => void act(async () => void (await call('computer:launch', { runId, app })))}>
               Open {app}
             </button>

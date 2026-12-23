@@ -22,7 +22,7 @@ const PROXY_ENV = {
 const CLIENT_GRACE_MS = 5_000
 
 export class DockerRuntime implements SandboxRuntime {
-  readonly image = 'mithril-sandbox:4'
+  readonly image = 'mithril-sandbox:5'
 
   /** `instance` keeps separate Mithril installs (such as tests) from removing each other's containers. */
   constructor(

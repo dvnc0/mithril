@@ -10,6 +10,11 @@ const api: MithrilApi = {
     ipcRenderer.on('run:update', handler)
     return () => ipcRenderer.off('run:update', handler)
   },
+  onDataChanged: (listener) => {
+    const handler = () => listener()
+    ipcRenderer.on('data:changed', handler)
+    return () => ipcRenderer.off('data:changed', handler)
+  },
   onDesktopData: (viewId, listener) => {
     const handler = (_event: IpcRendererEvent, id: string, data: Uint8Array | null) => {
       if (id === viewId) listener(data)

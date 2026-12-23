@@ -234,3 +234,11 @@ textarea.code { font: 12.5px/1.55 var(--mono); tab-size: 2; white-space: pre; ov
 .markdown th, .markdown td { border: 1px solid var(--line); padding: 5px 10px; text-align: left; }
 .markdown th { background: var(--raised); }
 * { scrollbar-width: thin; scrollbar-color: var(--line) transparent; }
+.help h2 { color: var(--text); font-size: 15px; }
+.help ul { margin: 0; padding-left: 22px; }
+.help section.card { display: flex; gap: 10px; }
+.help pre { margin: 0; font: 12.5px/1.5 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; }
+.help summary { cursor: pointer; padding: 3px 0; }
+.help details pre { margin: 2px 0 10px 16px; color: var(--muted); }
+.snippet { display: flex; align-items: flex-start; gap: 10px; background: var(--bg); border: 1px solid var(--line); border-radius: 8px; padding: 8px 8px 8px 12px; }
+.snippet pre { flex: 1; min-width: 0; padding: 6px 0; }

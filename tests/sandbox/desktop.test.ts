@@ -134,6 +134,15 @@ test('controls the desktop and returns screenshots', async () => {
   expect(await sh('ls /tmp/pwned 2>&1')).toContain('No such file')
 })
 
+test('the empty screen shows a background, and the file manager opens', async () => {
+  // The browser covers the screen, so look at what is drawn behind the windows.
+  const colours = await sh(`xprop -root 2>/dev/null | grep -c _XROOTPMAP_ID; pgrep -c Xvnc`)
+  expect(colours.trim().split('\n')[0]).toBe('1')
+  await sh('setsid pcmanfm --no-desktop /workspace >/dev/null 2>&1 &')
+  await expect.poll(() => sh('xdotool search --onlyvisible --class pcmanfm | wc -l'), { timeout: 10_000 }).not.toBe('0\n')
+  await sh('pkill pcmanfm')
+})
+
 test('streams the screen without opening a port', async () => {
   const connection = runtime.openDesktop(box)
   const greeting = await new Promise<string>((resolve) => connection.onData((data) => resolve(data.toString())))

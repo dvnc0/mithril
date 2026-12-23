@@ -19,6 +19,11 @@ export function writeBriefing(
     lines.push('In the browser, parts of a page that come from unlisted sites are blocked without asking. If a page needs them, use request_sites.')
   }
   lines.push('Network access works through a proxy that is already configured, for http on port 80 and https on port 443 only.')
+  const { only, never } = config.commands
+  if (config.policy.shell !== 'deny' && only.length > 0) {
+    lines.push(`The only shell commands you may run are: ${only.join(', ')}. Every part of a command line has to be one of these. Keep command lines plain, without here-documents or backticks.`)
+  }
+  if (never.length > 0) lines.push(`The user has blocked shell commands that match: ${never.join(', ')}. A * stands for any text.`)
   for (const { name, hosts } of secrets) {
     lines.push(
       `Secret ${name}: the environment variable $${name} holds a stand-in. Put it in a request header (or curl --user) to ${hosts.join(', ')} over https, and the real value is filled in on the way out. It does not work anywhere else.`,

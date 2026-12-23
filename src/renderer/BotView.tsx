@@ -6,6 +6,7 @@ import type { McpServer } from '../shared/mcp.ts'
 import type { Approval } from '../shared/policy.ts'
 import type { Provider } from '../shared/provider.ts'
 import type { Secret } from '../shared/secret.ts'
+import { withFiles } from '../shared/report.ts'
 import { call } from './api.ts'
 import { BotForm } from './BotForm.tsx'
 import { MemoryView } from './MemoryView.tsx'
@@ -56,6 +57,15 @@ export function BotView({ bot, bots, imported, providers, secrets, servers, appr
     return () => onDirty(false)
   }, [dirty])
   const [valid, setValid] = useState(true)
+  const [isStale, setStale] = useState(false)
+  // Another program, or renaming a bot this one hands off to, can change it while it is open here.
+  useEffect(() => {
+    if (!bot || JSON.stringify(bot.config) === JSON.stringify(original)) return setStale(false)
+    if (dirty) return setStale(true)
+    setOriginal(bot.config)
+    setDraft(bot.config)
+    setVersion((count) => count + 1)
+  }, [bot])
   const tabs: Tab[] = [...(bot ? (['run'] as const) : []), 'settings', ...(draft.kind === 'workflow' ? (['steps'] as const) : []), 'yaml', ...(bot ? (['memory'] as const) : [])]
   return (
     <>
@@ -70,6 +80,7 @@ export function BotView({ bot, bots, imported, providers, secrets, servers, appr
           ))}
         </nav>
       </header>
+      {isStale && dirty && <p className="warn">This bot was changed somewhere else. Saving replaces that change; discarding shows it.</p>}
       {bot && tab === 'run' && <RunTab bot={bot} runs={runs} approvals={approvals} ready={ready} />}
       {bot && tab === 'memory' && <MemoryView botId={bot.id} />}
       {tab !== 'run' && tab !== 'memory' && (
@@ -82,12 +93,15 @@ export function BotView({ bot, bots, imported, providers, secrets, servers, appr
           }}
           onSaved={(next) => {
             setOriginal(next.config)
+            setStale(false)
             setDraft(next.config)
             onDirty(false)
             onSaved(next)
           }}
           onDiscard={() => {
-            setDraft(original)
+            setOriginal(bot?.config ?? original)
+            setDraft(bot?.config ?? original)
+            setStale(false)
             setValid(true)
             setVersion((count) => count + 1)
           }}
@@ -112,8 +126,7 @@ function RunTab({ bot, runs, approvals, ready }: { bot: Bot; runs: Run[]; approv
 
   const start = () =>
     act(async () => {
-      const attached = files.length > 0 ? `\n\nAttached files:\n${files.map((path) => `- ${path}`).join('\n')}` : ''
-      const run = await call('runs:start', { botId: bot.id, task: task + attached })
+      const run = await call('runs:start', { botId: bot.id, task: withFiles(task, files) })
       setSelectedId(run.id)
       setTask('')
       setFiles([])

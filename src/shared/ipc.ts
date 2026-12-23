@@ -1,10 +1,12 @@
 import { z } from 'zod'
 import { BotConfig, type Bot } from './bot.ts'
+import { ComputerUse } from './computer.ts'
 import type { AuditRecord, Memory, Run, RunUpdate, VerifyResult } from './events.ts'
 import { ModelRef, type ModelInfo } from './model.ts'
 import { McpServerInput, type McpServer } from './mcp.ts'
 import type { Approval } from './policy.ts'
 import { ProviderInput, type Provider } from './provider.ts'
+import type { RunReport } from './report.ts'
 import { SecretInput, type Secret } from './secret.ts'
 
 const Id = z.string().min(1).max(100)
@@ -39,13 +41,15 @@ export const IPC_INPUTS = {
   'approvals:decide': z.strictObject({ id: Id, approved: z.boolean(), answer: z.string().max(50_000).optional() }),
   'runs:list': Nothing,
   'runs:events': Id,
+  'runs:report': z.strictObject({ runId: Id, waitSec: z.number().min(0).max(600).default(0) }),
   'runs:start': z.strictObject({ botId: Id, task: z.string().trim().max(100_000) }),
   'runs:stop': Id,
   'runs:export': Id,
   'runs:control': z.strictObject({ runId: Id, taken: z.boolean() }),
   'runs:allowSite': z.strictObject({ runId: Id, host: z.string().max(253) }),
   'computer:open': Id,
-  'computer:launch': z.strictObject({ runId: Id, app: z.enum(['browser', 'terminal']) }),
+  'computer:launch': z.strictObject({ runId: Id, app: z.enum(['browser', 'terminal', 'files']) }),
+  'computer:use': z.strictObject({ runId: Id, use: ComputerUse }),
   'desktop:open': z.strictObject({ runId: Id, viewId: Id }),
   'desktop:send': z.strictObject({ viewId: Id, data: z.instanceof(Uint8Array) }),
   'desktop:close': Id,
@@ -55,9 +59,12 @@ export const IPC_INPUTS = {
     data: z.instanceof(Uint8Array).refine((data) => data.length <= MAX_UPLOAD_BYTES, 'Files can be up to 200 MB'),
   }),
   'artifacts:save': z.strictObject({ runId: Id, hash: Hash }),
+  'artifacts:read': z.strictObject({ runId: Id, hash: Hash }),
   'blobs:image': Hash,
   'audit:verify': Nothing,
   'system:openLink': z.string().max(4000),
+  'system:help': Nothing,
+  'system:copy': z.string().max(10_000),
   'system:status': Nothing,
   'system:buildImage': Nothing,
 } as const
@@ -69,6 +76,9 @@ export type SystemStatus = {
   imageReady: boolean
   vault: { ok: true } | { ok: false; error: string }
 }
+
+/** What the help page needs to explain the `mithril` command. */
+export type CommandHelp = { cliPath: string; commands: { name: string; usage: string }[] }
 
 export type IpcOutputs = {
   'bots:list': Bot[]
@@ -96,6 +106,7 @@ export type IpcOutputs = {
   'approvals:decide': null
   'runs:list': Run[]
   'runs:events': AuditRecord[]
+  'runs:report': RunReport
   'runs:start': Run
   'runs:stop': null
   /** False when the user cancelled. */
@@ -105,6 +116,8 @@ export type IpcOutputs = {
   /** A run in which the user, not the bot, uses the bot's computer. */
   'computer:open': Run
   'computer:launch': null
+  /** `image` is a JPEG of the screen, for the mouse and keyboard. */
+  'computer:use': { ok: boolean; text: string; image: Uint8Array | null }
   'desktop:open': null
   'desktop:send': null
   'desktop:close': null
@@ -112,10 +125,13 @@ export type IpcOutputs = {
   'files:upload': string
   /** False when the user cancelled. */
   'artifacts:save': boolean
+  'artifacts:read': { name: string; data: Uint8Array }
   'blobs:image': Uint8Array
   'audit:verify': VerifyResult
   /** False when the user decided not to open it. */
   'system:openLink': boolean
+  'system:help': CommandHelp
+  'system:copy': null
   'system:status': SystemStatus
   'system:buildImage': null
 }
@@ -126,6 +142,8 @@ export type IpcResult<T> = { ok: true; value: T } | { ok: false; error: string }
 export type MithrilApi = {
   invoke<C extends Channel>(channel: C, input: IpcInput<C>): Promise<IpcResult<IpcOutputs[C]>>
   onRunUpdate(listener: (update: RunUpdate) => void): () => void
+  /** Another program changed bots, providers, secrets, or connections. */
+  onDataChanged(listener: () => void): () => void
   /** Screen data for one desktop view; null means it closed. */
   onDesktopData(viewId: string, listener: (data: Uint8Array | null) => void): () => void
 }

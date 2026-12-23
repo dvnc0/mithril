@@ -412,3 +412,25 @@ test('opening the computer starts no agent, blocks the bot, and closes cleanly',
   await runs.stop(run.id)
   expect(store.getRun(run.id)).toMatchObject({ status: 'completed', reason: 'You closed the computer' })
 })
+
+test('command rules look at the command as written, not at values, and cover file steps', async () => {
+  const steps = [
+    { id: 'first', type: 'shell', command: 'git log {{task}}' },
+    { id: 'peek', type: 'file', action: 'read', path: 'config/{{task}}' },
+  ]
+  const rules = (only: string[], never: string[]) => ({ commands: { only, never } })
+  const strict = runs.start(save('Strict', steps, line('first', 'peek'), rules(['git'], [])), '; rm x')
+  await until(strict, 'completed')
+  const banned = runs.start(save('Banned', steps, line('first', 'peek'), rules([], ['*.env'])), '.env')
+  await until(banned, 'failed')
+  expect(store.getRun(banned.id)?.reason).toMatch(/^peek: .*covers reading/)
+  const refused = runs.start(save('Refused', [{ id: 'list', type: 'shell', command: 'ls' }], [], rules(['git'], [])), '')
+  await until(refused, 'failed')
+  expect(commands.filter((command) => command.startsWith('ls'))).toEqual([])
+})
+
+test('code cannot be used to get round a list of allowed commands', () => {
+  const config = { ...defaultBot(providerId), name: 'C', model: { providerId, modelId: 'm' }, kind: 'workflow', workflow: { steps: [{ id: 'c', type: 'code', code: 'return 1' }], edges: [] } }
+  expect(BotConfig.safeParse(config).success).toBe(true)
+  expect(BotConfig.safeParse({ ...config, commands: { only: ['git'], never: [] } }).error?.message).toContain('may only run certain commands')
+})

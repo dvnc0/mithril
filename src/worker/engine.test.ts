@@ -8,7 +8,7 @@ import type { ToolName } from '../shared/policy.ts'
 import type { GateRequest, GateVerdict, PausedState, WorkerStart } from '../shared/worker.ts'
 import { runAgent, type EngineDeps } from './engine.ts'
 import { createModel } from './routing.ts'
-import { xdotool } from './tools.ts'
+import { xdotool } from '../shared/computer.ts'
 
 let close = () => {}
 afterEach(() => close())
