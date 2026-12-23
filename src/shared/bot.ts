@@ -1,4 +1,5 @@
 import { z } from 'zod'
+import { CommandRules, NO_COMMAND_RULES } from './commands.ts'
 import { HostPattern } from './hosts.ts'
 import { costOf, ModelRef, NO_ROUTING, Routing, type ModelInfo } from './model.ts'
 import { BotConnection } from './mcp.ts'
@@ -33,6 +34,8 @@ export const BotConfig = z
   /** MCP servers, by name. */
   connections: z.array(BotConnection).max(50).default([]),
   policy: Policy.default(DEFAULT_POLICY),
+  /** Narrows what the shell policy lets through. */
+  commands: CommandRules.default(NO_COMMAND_RULES),
   /** Runs by itself while Mithril is open. */
   schedule: Schedule.nullable().default(null),
   // Kept while the bot is an agent, so switching back and forth loses nothing.
@@ -49,6 +52,7 @@ export const BotConfig = z
     const problems = workflowProblems(config.workflow ?? { steps: [], edges: [] }, config.secrets, config.connections)
     const uses = (...types: StepType[]) => config.workflow?.steps.some(({ type }) => types.includes(type))
     if (config.policy.shell === 'deny' && uses('shell', 'code')) problems.push('This workflow runs commands or code, but shell commands are blocked for this bot')
+    if (config.commands.only.length > 0 && uses('code')) problems.push('This workflow runs TypeScript, but this bot may only run certain commands')
     if (config.policy.browser === 'deny' && uses('browser')) problems.push('This workflow uses the browser, which is blocked for this bot')
     if (config.policy['mcp.use'] === 'deny' && uses('mcp')) problems.push('This workflow calls connected tools, which are blocked for this bot')
     for (const message of problems) context.addIssue({ code: 'custom', path: ['workflow'], message })
@@ -120,5 +124,6 @@ export const defaultBot = (providerId = ''): BotConfig => ({
   secrets: [],
   connections: [],
   policy: DEFAULT_POLICY,
+  commands: NO_COMMAND_RULES,
   schedule: null,
 })

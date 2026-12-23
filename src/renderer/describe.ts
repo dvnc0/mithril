@@ -1,4 +1,9 @@
+import type { Source } from '../shared/events.ts'
 import type { ApprovalSubject } from '../shared/policy.ts'
+
+export const SOURCE_NAMES: Record<Source, string> = {
+  user: 'you', schedule: 'the schedule', handoff: 'another bot', computer: 'you', cli: 'the command line', mcp: 'an AI assistant (MCP)',
+}
 
 /** One line saying what a tool call does. */
 export function describeCall(name: string, input: unknown): string {

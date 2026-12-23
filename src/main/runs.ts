@@ -1,14 +1,17 @@
+import { randomUUID } from 'node:crypto'
 import { basename, join } from 'node:path'
 import { EgressProxy, type EgressPolicy } from '../egress/proxy.ts'
 import { withPlaceholders, type GrantedSecret } from '../egress/secrets.ts'
 import type { SandboxRuntime } from '../sandbox/runtime.ts'
+import { computerCommand, type ComputerUse } from '../shared/computer.ts'
 import type { Bot, BotConfig } from '../shared/bot.ts'
 import { modelsOf } from '../shared/bot.ts'
 import { errorMessage } from '../shared/errors.ts'
-import { type AuditEvent, type Run, type RunStatus, type RunUpdate, type WorkerEvent } from '../shared/events.ts'
+import { type AuditEvent, type Run, type RunStatus, type RunUpdate, type Source, type WorkerEvent } from '../shared/events.ts'
 import { normalizeHost } from '../shared/hosts.ts'
 import { buildInput, toolsOf } from '../shared/mcp.ts'
 import { costOf, type ModelRef } from '../shared/model.ts'
+import { answerOf, withFiles } from '../shared/report.ts'
 import { TOOL_NAMES } from '../shared/policy.ts'
 import { FromWorker, PausedState, type HostRequest, type ToWorker, type WorkerModel, type WorkerStart } from '../shared/worker.ts'
 import type { BlobStore } from './blobs.ts'
@@ -42,7 +45,7 @@ type Deps = {
   notify?: (title: string, body: string) => void
 }
 
-type StartOptions = { parentRunId?: string | null; trigger?: 'user' | 'schedule' | 'handoff' | 'computer' }
+type StartOptions = { parentRunId?: string | null; trigger?: Source }
 
 type StopReason = Extract<AuditEvent, { type: 'run.stop_requested' }>['by']
 
@@ -156,17 +159,48 @@ export class RunManager {
   }
 
   /** Opens a program on a computer the user controls. */
-  async launchApp(runId: string, app: 'browser' | 'terminal'): Promise<void> {
-    const active = this.active.get(runId)
-    if (!active?.container || active.finished || !active.userControl) throw new Error('Take control of the computer first')
-    const work = app === 'browser'
-      ? { command: BROWSER_COMMAND, stdin: JSON.stringify({ action: 'look' }) }
-      : { command: 'setsid xterm -fa Monospace -fs 12 -bg "#12171a" -fg "#e4eaec" >/dev/null 2>&1 &', stdin: '' }
-    const { exitCode, output } = await this.deps.sandbox.exec(active.container, work.command, { timeoutSec: 60, stdin: work.stdin })
+  async launchApp(runId: string, app: 'browser' | 'terminal' | 'files'): Promise<void> {
+    const { container } = this.controlled(runId)
+    const work = {
+      browser: { command: BROWSER_COMMAND, stdin: JSON.stringify({ action: 'look' }) },
+      terminal: { command: 'setsid xterm -fa Monospace -fs 12 -bg "#12171a" -fg "#e4eaec" >/dev/null 2>&1 &', stdin: '' },
+      files: { command: 'setsid pcmanfm --no-desktop /workspace >/dev/null 2>&1 &', stdin: '' },
+    }[app]
+    const { exitCode, output } = await this.deps.sandbox.exec(container, work.command, { timeoutSec: 60, stdin: work.stdin })
     if (exitCode !== 0) throw new Error(`Could not open it: ${output.slice(0, 300)}`)
   }
 
-  decide(approvalId: string, approved: boolean, answer: string | null = null): void {
+  /** Uses a computer the user controls on their behalf. Logged like a bot's own actions. */
+  async useComputer(runId: string, use: ComputerUse): Promise<{ ok: boolean; text: string; image: Uint8Array | null }> {
+    const { active, container } = this.controlled(runId)
+    const command = { shell: () => (use.tool === 'shell' ? use.input.command : ''), browser: () => BROWSER_COMMAND, computer: () => (use.tool === 'computer' ? computerCommand(use.input) : '') }[use.tool]()
+    const started = Date.now()
+    const toolUseId = `control-${randomUUID()}`
+    this.record(active, { type: 'tool.call', toolUseId, name: use.tool, input: use.input })
+    const done = await this.deps.sandbox.exec(container, command, {
+      timeoutSec: use.tool === 'shell' ? use.timeoutSec : 110,
+      ...(use.tool === 'browser' && { stdin: JSON.stringify(use.input) }),
+      ...(use.tool !== 'shell' && { maxOutput: 8_000_000 }),
+    })
+    if (active.finished) throw new Error('The computer was closed')
+    const picture = use.tool === 'computer' && done.exitCode === 0 ? Buffer.from(done.output, 'base64') : null
+    const reply = use.tool === 'browser' && done.exitCode === 0 ? readBrowserReply(done.output) : { ok: done.exitCode === 0, text: done.output }
+    const status = use.tool === 'shell' ? `\n[${done.timedOut ? 'timed out' : `exit code ${done.exitCode}`}]` : ''
+    const text = redactText(picture ? 'Done. The picture shows the screen now.' : `${reply.text}${status}`.trimStart(), active.hidden)
+    this.record(active, {
+      type: 'tool.result', toolUseId, name: use.tool, status: reply.ok ? 'success' : 'error', output: text,
+      image: picture && this.deps.blobs.save(picture), durationMs: Date.now() - started,
+    })
+    return { ok: reply.ok, text, image: picture }
+  }
+
+  private controlled(runId: string): { active: ActiveRun; container: string } {
+    const active = this.active.get(runId)
+    if (!active?.container || active.finished || !active.userControl) throw new Error('Take control of the computer first')
+    return { active, container: active.container }
+  }
+
+  decide(approvalId: string, approved: boolean, answer: string | null = null, by: Source = 'user'): void {
     const { store } = this.deps
     const approval = store.getApproval(approvalId)
     if (approval?.status !== 'pending') throw new Error('This was already decided')
@@ -175,7 +209,7 @@ export class RunManager {
     const record = store.transaction(() => {
       store.setApprovalStatus(approvalId, status)
       if (answer !== null) store.setApprovalAnswer(approvalId, answer)
-      return store.append(runId, { type: 'approval.decided', approvalId, subject, approved, answer })
+      return store.append(runId, { type: 'approval.decided', approvalId, subject, approved, answer, by })
     })
     this.deps.publish({ type: 'record', record })
     this.deps.publish({ type: 'approval', approval: { ...approval, status } })
@@ -233,18 +267,18 @@ export class RunManager {
   }
 
   /** Lets a run reach a site it was refused, without waiting for the bot to ask. */
-  allowSite(runId: string, name: string): void {
+  allowSite(runId: string, name: string, by: Source = 'user'): void {
     const { store, publish } = this.deps
     const host = normalizeHost(name)
     const status = store.getRun(runId)?.status
     if (!host || (status !== 'running' && status !== 'waiting')) throw new Error('That site cannot be allowed for this run')
     const pending = store.runApprovals(runId).find(({ status, subject }) => status === 'pending' && subject.kind === 'network' && subject.host === host)
-    if (pending) return this.decide(pending.id, true)
+    if (pending) return this.decide(pending.id, true, null, by)
     const subject = { kind: 'network', host } as const
     const record = store.transaction(() => {
       const approval = store.createApproval(runId, subject)
       store.setApprovalStatus(approval.id, 'approved')
-      return store.append(runId, { type: 'approval.decided', approvalId: approval.id, subject, approved: true, answer: null })
+      return store.append(runId, { type: 'approval.decided', approvalId: approval.id, subject, approved: true, answer: null, by })
     })
     publish({ type: 'record', record })
     this.active.get(runId)?.notes.add(`The user allowed access to ${host}`)
@@ -402,7 +436,8 @@ export class RunManager {
         const work = shellCommand(step.command, scope, active.placeholders)
         // What the user approves shows the values that will be used.
         const shown = text(step.command)
-        const verdict = active.gatekeeper.gate({ kind: 'tool', toolUseId: `step:${step.id}`, name: 'shell', input: { command: shown } })
+        // Values cannot run as code, so the rules look at the command as the user wrote it.
+        const verdict = active.gatekeeper.command(step.command) ?? active.gatekeeper.gate({ kind: 'tool', toolUseId: `step:${step.id}`, name: 'shell', input: { command: shown } }, true)
         if (verdict.verdict === 'deny') return failed(verdict.reason)
         if (verdict.verdict === 'pause') return this.pauseStep(active)
         const done = await this.execStep(active, container, 'shell', { command: shown }, work)
@@ -432,7 +467,7 @@ export class RunManager {
       }
       case 'code': {
         // Code can do whatever a command can, so the same permission covers both.
-        const verdict = active.gatekeeper.gate({ kind: 'tool', toolUseId: `step:${step.id}`, name: 'shell', input: { command: step.code } })
+        const verdict = active.gatekeeper.gate({ kind: 'tool', toolUseId: `step:${step.id}`, name: 'shell', input: { command: step.code } }, true)
         if (verdict.verdict === 'deny') return failed(verdict.reason)
         if (verdict.verdict === 'pause') return this.pauseStep(active)
         const done = await this.execStep(active, container, 'code', { code: step.code }, codeCommand(step.code, scope))
@@ -467,6 +502,8 @@ export class RunManager {
           if (done === 'later') return done
           return done.exitCode === 0 ? succeeded(path) : failed(done.output.trim())
         }
+        const refusal = active.gatekeeper.reading(path)
+        if (refusal) return failed(refusal.reason)
         try {
           if (step.action === 'save') return succeeded(await this.saveArtifact(active, path))
           return succeeded((await this.deps.sandbox.readFile(container, path, MAX_STEP_FILE_BYTES)).toString())
@@ -552,8 +589,7 @@ export class RunManager {
         }
       })
       if (active.finished) return 'later'
-      const attached = copied.length > 0 ? `\n\nAttached files:\n${copied.map((path) => `- ${path}`).join('\n')}` : ''
-      const child = this.start(bot, task + attached, { parentRunId: active.run.id, trigger: 'handoff' })
+      const child = this.start(bot, withFiles(task, copied), { parentRunId: active.run.id, trigger: 'handoff' })
       this.record(active, { type: 'handoff.started', stepId, botId: bot.id, botName: name, childRunId: child.id, files: copied })
     } catch (error) {
       return failed(errorMessage(error))
@@ -563,18 +599,8 @@ export class RunManager {
 
   private handoffResult(childRunId: string): StepResult {
     const child = this.deps.store.getRun(childRunId)
-    if (child?.status === 'completed') return succeeded(this.answerOf(childRunId))
+    if (child?.status === 'completed') return succeeded(answerOf(this.deps.store.runEvents(childRunId).map(({ event }) => event)))
     return failed(`${child?.botName ?? 'The other bot'} did not finish (${[child?.status, child?.reason].filter(Boolean).join(': ')})`)
-  }
-
-  /** What a run produced: an agent's last message, or the output of a workflow's last step. */
-  private answerOf(runId: string): string {
-    const last = this.deps.store
-      .runEvents(runId)
-      .map(({ event }) => event)
-      .findLast((event) => (event.type === 'model.result' && event.text !== '') || event.type === 'step.finished')
-    if (last?.type === 'step.finished') return last.values['output'] ?? ''
-    return last?.type === 'model.result' ? last.text : ''
   }
 
   /** Starts an agent worker on a task, optionally continuing from a pause. */

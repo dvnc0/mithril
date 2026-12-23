@@ -15,4 +15,5 @@ export async function call<C extends Channel>(
   return result.value
 }
 
+export const onDataChanged: MithrilApi['onDataChanged'] = (listener) => window.mithril.onDataChanged(listener)
 export const onRunUpdate: MithrilApi['onRunUpdate'] = (listener) => window.mithril.onRunUpdate(listener)

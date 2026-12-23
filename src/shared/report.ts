@@ -1,0 +1,44 @@
+import type { AuditEvent, Run } from './events.ts'
+import type { Approval } from './policy.ts'
+
+/** Where a run stands, for programs that started it and want to know what came of it. */
+export type RunReport = {
+  run: Run
+  /** What the run produced so far: an agent's last message, or the output of a workflow's last step. */
+  answer: string
+  /** Decisions the run needs before it can go on, including those of bots it handed work to. */
+  approvals: Approval[]
+  files: { name: string; hash: string; size: number }[]
+  /** Sites the bot could not reach. */
+  blockedSites: string[]
+  tokens: number
+  /** Dollars. Null when some price is unknown. */
+  costUsd: number | null
+}
+
+export function answerOf(events: AuditEvent[]): string {
+  const last = events.findLast((event) => (event.type === 'model.result' && event.text !== '') || event.type === 'step.finished')
+  if (last?.type === 'step.finished') return last.values['output'] ?? ''
+  return last?.type === 'model.result' ? last.text : ''
+}
+
+export const isOver = ({ status }: Run) => status !== 'running' && status !== 'waiting'
+
+export function reportOn(run: Run, events: AuditEvent[], approvals: Approval[]): RunReport {
+  const calls = events.filter((event) => event.type === 'model.result')
+  const allowed = new Set(events.flatMap((event) => (event.type === 'network.request' && event.allowed ? [event.host] : [])))
+  const blocked = events.flatMap((event) => (event.type === 'network.request' && !event.allowed && !allowed.has(event.host) ? [event.host] : []))
+  return {
+    run,
+    answer: answerOf(events),
+    approvals,
+    files: events.flatMap((event) => (event.type === 'artifact.saved' ? [{ name: event.name, hash: event.hash, size: event.size }] : [])),
+    blockedSites: [...new Set(blocked)],
+    tokens: calls.reduce((sum, { usage }) => sum + (usage?.totalTokens ?? 0), 0),
+    costUsd: calls.some(({ usage, costUsd }) => usage !== null && costUsd === null) ? null : calls.reduce((sum, { costUsd }) => sum + (costUsd ?? 0), 0),
+  }
+}
+
+/** Tells a bot which files came with its task. */
+export const withFiles = (task: string, paths: string[]) =>
+  paths.length > 0 ? `${task}\n\nAttached files:\n${paths.map((path) => `- ${path}`).join('\n')}` : task

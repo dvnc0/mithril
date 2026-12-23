@@ -18,6 +18,7 @@ further, and everything it does is logged.
 - [Secrets](#secrets)
 - [Connections (MCP)](#connections-mcp)
 - [Running a bot](#running-a-bot)
+- [Command line and AI assistants](#command-line-and-ai-assistants)
 - [Bots as YAML](#bots-as-yaml)
 - [Safety](#safety)
 - [Development](#development)
@@ -120,6 +121,22 @@ Types are removed, not checked. Use `await import('node:fs/promises')` for modul
 | Using a secret | Ask | You also choose which secrets the bot has |
 | Using a connected tool | Ask | You also choose which connections and tools the bot has |
 
+**Command rules.** Under Shell commands, **Limit which commands** narrows what a bot may run:
+
+| List | What it does | Example |
+|---|---|---|
+| Only these commands | Nothing else runs, including TypeScript steps | `git`, `cd` |
+| Never these commands | These are refused, even if the first list has them | `*.env`, `git push` |
+
+A rule covers the command and whatever follows it, so `git` covers `git status`. `*` stands for any text, so `*.env` covers
+`cat .env` and `cp config/.env x`. Every part of a line is checked, including what is inside `$(...)`. These rules apply
+before Allow or Ask, and in workflow steps they look at the command as you wrote it, not at the values filled in.
+
+The first list is strict: a line that is too complex to check is refused. The second only stops the usual ways. A bot that
+may run Python can still open a file whose name you banned, so keep files a bot must not read off its computer. Neither list
+covers a terminal that the bot opens with the mouse and keyboard, and allowing a program allows all it can do: `git`, for
+example, can run other programs through its settings.
+
 **Computer.** Memory (2048 MB at first) and CPUs (2).
 
 **Limits per run.** A run stops at 40 agent turns, 500,000 tokens or 30 minutes unless you change them. You can add a cost
@@ -183,12 +200,45 @@ Servers that run as a local command are not supported yet. A bot's allowed sites
   mouse and keyboard.
 - **Answer requests** as they come up. A run waiting for you survives closing the app.
 - **Download** files the bot saves for you.
-- **Open computer** uses the bot's computer between runs, to sign in to a site or look around.
+- **Open computer** uses the bot's computer between runs, to sign in to a site or look around. While you have control you
+  can open its browser, its files or a terminal.
 
 The Memory tab shows what the bot remembers between runs, and lets you delete it.
 
 Run history has every run, with its commands, model calls, costs, network requests and your decisions. **Export log**
 saves one run, and **Verify log** checks that no entry has been changed.
+
+## Command line and AI assistants
+
+Everything you can do in the window, you can do with the `mithril` command, and so can an AI assistant such as Claude Code.
+The app has to be open; `mithril app start` opens it, once you have run `pnpm build`.
+
+```
+ln -s "$PWD/src/cli/index.ts" ~/.local/bin/mithril   # makes the command available
+
+mithril help
+mithril bot save digest.yaml
+mithril run start "Issue digest" --wait-sec 300
+mithril approval list
+```
+
+The app's Help page has these steps with the right paths filled in.
+
+To let Claude Code build and run bots through MCP:
+
+```
+claude mcp add --scope user mithril -- mithril mcp
+```
+
+Then ask it for what you want, such as "build a Mithril bot that sums up my open issues every morning, and test it".
+
+- Changes appear in the window right away, and the log says which were made by a command or an assistant.
+- Values of secrets and API keys are read from a file, or piped in with `-`, so they stay out of chats and command history:
+  `mithril secret save GITHUB_TOKEN --hosts api.github.com --value-file -`
+- An assistant can also approve what a bot asks for, and change what a bot may do. To keep those decisions to yourself, have
+  your assistant ask before it uses `approval_decide`, `run_allow_site` and `bot_save`. In Claude Code, add
+  `mcp__mithril__approval_decide` and the others to `permissions.ask` in its settings.
+- Only your own user account can reach the app this way. Bots cannot.
 
 ## Bots as YAML
 
@@ -206,6 +256,7 @@ limits: { maxTurns: 40, maxTokens: 500000, maxMinutes: 30 }
 network: { allow: [api.github.com] }
 secrets: [GITHUB_TOKEN]
 policy: { shell: allow, network.newDomain: ask, secrets.use: ask }
+commands: { only: [], never: ["*.env"] }
 schedule: { type: times, at: "09:00", days: [1, 2, 3, 4, 5] } # 0 is Sunday
 workflow:
   steps:

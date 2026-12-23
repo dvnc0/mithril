@@ -398,3 +398,32 @@ test('blocking other sites also blocks page parts', async () => {
   await started()
   expect(policy.network('cdn.dev', true).allow).toBe(false)
 })
+
+test('command rules hold whatever the shell policy says, and also cover reading files', async () => {
+  bot = store.saveBot(bot.id, { ...bot.config, commands: { only: ['git', 'cat'], never: ['*.env'] } })
+  await started()
+  const ask = (name: string, input: object) => {
+    emit({ type: 'gate', id: 1, request: { kind: 'tool', toolUseId: 'step:x', name, input } })
+    return sent.at(-1)
+  }
+  expect(ask('shell', { command: 'git status' })).toMatchObject({ verdict: { verdict: 'proceed' } })
+  expect(ask('shell', { command: 'git status; ls' })).toMatchObject({ verdict: { verdict: 'deny', reason: expect.stringContaining('may only run') } })
+  expect(ask('shell', { command: 'cat .env' })).toMatchObject({ verdict: { verdict: 'deny', reason: expect.stringContaining('*.env') } })
+  expect(ask('save_artifact', { path: '/workspace/.env' })).toMatchObject({ verdict: { verdict: 'deny' } })
+  expect(ask('save_artifact', { path: '/workspace/a.pdf' })).toMatchObject({ verdict: { verdict: 'proceed' } })
+  expect(ask('browser', { action: 'open', url: 'file:///workspace/%2Eenv' })).toMatchObject({ verdict: { verdict: 'deny' } })
+  expect(sent[0]).toMatchObject({ type: 'start', briefing: expect.stringContaining('The only shell commands you may run are: git, cat.') })
+})
+
+test('a program can use a computer only while it is under control, and what it does is logged without secrets', async () => {
+  bot = store.saveBot(bot.id, { ...bot.config, secrets: ['TOKEN'] })
+  sandbox.exec = async () => ({ exitCode: 0, output: `x ${SECRET}`, timedOut: false })
+  const run = await started()
+  const use = () => runs.useComputer(run.id, { tool: 'shell', input: { command: 'ls' }, timeoutSec: 5 })
+  await expect(use()).rejects.toThrow('Take control')
+  runs.setControl(run.id, true)
+  expect(await use()).toEqual({ ok: true, text: expect.stringContaining('[exit code 0]'), image: null })
+  const events = store.runEvents(run.id).map(({ event }) => event)
+  expect(events.slice(-2)).toMatchObject([{ type: 'tool.call', name: 'shell' }, { type: 'tool.result', status: 'success' }])
+  expect(JSON.stringify([events, await use()])).not.toContain('canary')
+})

@@ -3,7 +3,7 @@ import type { AuditEvent, AuditRecord } from '../shared/events.ts'
 import { errorMessage } from '../shared/errors.ts'
 import { formatCost } from '../shared/model.ts'
 import { call } from './api.ts'
-import { describeCall, describeSubject } from './describe.ts'
+import { describeCall, describeSubject, SOURCE_NAMES } from './describe.ts'
 import { Icon } from './Icon.tsx'
 import { Markdown } from './Markdown.tsx'
 import { STEP_LABELS } from './steps.ts'
@@ -226,6 +226,9 @@ function Entry({ record, records, live }: { record: AuditRecord; records: AuditR
       )
     case 'sandbox.started':
       return <Note record={record}>Computer started</Note>
+    case 'control.used':
+      // Most of what programs do is logged right after with their name. These say “you”.
+      return event.action === 'runs:stop' || event.action === 'runs:control' ? <Note record={record}>The next step was taken by {SOURCE_NAMES[event.source]}</Note> : null
     case 'schedule.skipped':
     case 'step.started':
     case 'model.call':
@@ -288,7 +291,7 @@ function Entry({ record, records, live }: { record: AuditRecord; records: AuditR
     case 'approval.decided':
       return (
         <Note record={record}>
-          You {event.subject.kind === 'question' ? (event.approved ? 'answered' : 'did not answer') : event.approved ? 'approved' : 'denied'}{' '}
+          {event.by === 'user' ? 'You' : capitalize(SOURCE_NAMES[event.by])} {event.subject.kind === 'question' ? (event.approved ? 'answered' : 'did not answer') : event.approved ? 'approved' : 'denied'}{' '}
           {describeSubject(event.subject)}
         </Note>
       )
@@ -304,6 +307,8 @@ function Entry({ record, records, live }: { record: AuditRecord; records: AuditR
       )
   }
 }
+
+const capitalize = (text: string) => `${text[0]?.toUpperCase()}${text.slice(1)}`
 
 function Note({ record, children }: { record: AuditRecord; children: ReactNode }) {
   return (

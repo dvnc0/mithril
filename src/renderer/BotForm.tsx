@@ -11,7 +11,6 @@ import { Field, NumberField } from './ui.tsx'
 type Props = { config: BotConfig; providers: Provider[]; secrets: Secret[]; servers: McpServer[]; onChange: (config: BotConfig) => void }
 
 export function BotForm({ config, providers, secrets, servers, onChange }: Props) {
-  const [sites, setSites] = useState(() => config.network.allow.join('\n'))
   const update = (patch: Partial<BotConfig>) => onChange({ ...config, ...patch })
   const setPolicy = (patch: Partial<BotConfig['policy']>) => update({ policy: { ...config.policy, ...patch } })
   const setLimit = (patch: Partial<BotConfig['limits']>) => update({ limits: { ...config.limits, ...patch } })
@@ -58,14 +57,7 @@ export function BotForm({ config, providers, secrets, servers, onChange }: Props
         <legend>Access</legend>
         <div className="stack">
           <Field label="Allowed sites" hint="One per line. Use *.example.com to include subdomains.">
-            <textarea
-              rows={3}
-              value={sites}
-              onChange={(event) => {
-                setSites(event.target.value)
-                update({ network: { allow: event.target.value.split(/[\s,]+/).filter(Boolean) } })
-              }}
-            />
+            <LinesInput value={config.network.allow} separator={/[\s,]+/} onChange={(allow) => update({ network: { allow } })} />
           </Field>
           <PolicyField label="Other sites" value={config.policy['network.newDomain']} onChange={(choice) => setPolicy({ 'network.newDomain': choice })} />
           {config.policy['network.newDomain'] === 'ask' && (
@@ -82,6 +74,21 @@ export function BotForm({ config, providers, secrets, servers, onChange }: Props
             </label>
           )}
           <PolicyField label="Shell commands" value={config.policy.shell} onChange={(shell) => setPolicy({ shell })} />
+          {config.policy.shell !== 'deny' && (
+            <details className="nested" open={config.commands.only.length + config.commands.never.length > 0 || undefined}>
+              <summary>Limit which commands</summary>
+              <Field label="Only these commands" hint="One per line. Blank allows any. git covers git status, git push and so on. Add cd if the bot needs to change folders.">
+                <LinesInput value={config.commands.only} separator={/\n/} placeholder={'git\nnpm test'} onChange={(only) => update({ commands: { ...config.commands, only } })} />
+              </Field>
+              <Field label="Never these commands" hint="One per line. * stands for any text, so *.env covers every command that mentions a .env file.">
+                <LinesInput value={config.commands.never} separator={/\n/} placeholder={'*.env\ngit push'} onChange={(never) => update({ commands: { ...config.commands, never } })} />
+              </Field>
+              <p className="hint">
+                Blocking commands stops the usual ways, but a determined bot can often find another. The first list is much stricter.
+                {config.policy.computer !== 'deny' && ' A bot that can use the mouse and keyboard can type in a terminal, which these lists do not cover.'}
+              </p>
+            </details>
+          )}
           <PolicyField label="Web browser" value={config.policy.browser} onChange={(browser) => setPolicy({ browser })} />
           <PolicyField
             label="Mouse and keyboard"
@@ -144,6 +151,22 @@ export function BotForm({ config, providers, secrets, servers, onChange }: Props
         <ScheduleFields config={config} onChange={(schedule) => update({ schedule })} />
       </fieldset>
     </>
+  )
+}
+
+/** A list edited as text. The text is kept as typed, so blank lines do not vanish while editing. */
+function LinesInput({ value, separator, placeholder, onChange }: { value: string[]; separator: RegExp; placeholder?: string; onChange: (value: string[]) => void }) {
+  const [text, setText] = useState(() => value.join('\n'))
+  return (
+    <textarea
+      rows={3}
+      value={text}
+      placeholder={placeholder}
+      onChange={(event) => {
+        setText(event.target.value)
+        onChange(event.target.value.split(separator).map((line) => line.trim()).filter(Boolean))
+      }}
+    />
   )
 }
 

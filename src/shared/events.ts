@@ -5,6 +5,10 @@ import { ApprovalSubject, type Approval } from './policy.ts'
 export const RunStatus = z.enum(['running', 'waiting', 'completed', 'stopped', 'limit', 'failed', 'interrupted'])
 export type RunStatus = z.infer<typeof RunStatus>
 
+/** Who asked for something: the user in the window, a schedule, another bot, or a program using the CLI or MCP server. */
+export const Source = z.enum(['user', 'schedule', 'handoff', 'computer', 'cli', 'mcp'])
+export type Source = z.infer<typeof Source>
+
 const Usage = z.object({ inputTokens: z.number(), outputTokens: z.number(), totalTokens: z.number() })
 
 /** Events the agent worker may report. Everything else is written by the main process itself. */
@@ -38,7 +42,9 @@ export type WorkerEvent = z.infer<typeof WorkerEvent>
 
 export const AuditEvent = z.discriminatedUnion('type', [
   ...WorkerEvent.options,
-  z.object({ type: z.literal('run.started'), botId: z.string(), config: BotConfig, task: z.string(), parentRunId: z.string().nullable().default(null), trigger: z.enum(['user', 'schedule', 'handoff', 'computer']).default('user') }),
+  z.object({ type: z.literal('run.started'), botId: z.string(), config: BotConfig, task: z.string(), parentRunId: z.string().nullable().default(null), trigger: Source.default('user') }),
+  /** Another program changed something. Comes just before what it did. */
+  z.object({ type: z.literal('control.used'), source: Source, action: z.string(), target: z.string().nullable() }),
   z.object({ type: z.literal('schedule.skipped'), botId: z.string(), reason: z.string() }),
   z.object({ type: z.literal('sandbox.started'), container: z.string(), image: z.string() }),
   z.object({
@@ -68,7 +74,7 @@ export const AuditEvent = z.discriminatedUnion('type', [
     type: z.literal('handoff.started'), stepId: z.string(), botId: z.string(), botName: z.string(), childRunId: z.string(), files: z.array(z.string()),
   }),
   z.object({ type: z.literal('approval.requested'), approvalId: z.string(), subject: ApprovalSubject }),
-  z.object({ type: z.literal('approval.decided'), approvalId: z.string(), subject: ApprovalSubject, approved: z.boolean(), answer: z.string().nullable().default(null) }),
+  z.object({ type: z.literal('approval.decided'), approvalId: z.string(), subject: ApprovalSubject, approved: z.boolean(), answer: z.string().nullable().default(null), by: Source.default('user') }),
   z.object({ type: z.literal('run.paused') }),
   z.object({ type: z.literal('run.resumed'), newComputer: z.boolean() }),
   z.object({ type: z.literal('run.stop_requested'), by: z.enum(['user', 'time limit', 'app exit']) }),

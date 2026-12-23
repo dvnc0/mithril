@@ -1,9 +1,10 @@
-import { execFileSync, spawn } from 'node:child_process'
+import { execFile, execFileSync, spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { once } from 'node:events'
 import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { promisify } from 'node:util'
 import electronPath from 'electron'
 import { chromium, expect, test as base, type Page } from '@playwright/test'
 import { startMockMcp } from '../mock-mcp.ts'
@@ -70,6 +71,8 @@ const test = base.extend<{ launch: (replies: Reply[]) => Promise<Session> }>({
       await page.getByRole('combobox', { name: 'Model', exact: true }).fill('mock')
       await page.getByRole('option', { name: 'mock-model' }).click()
       await page.getByRole('button', { name: 'Create bot' }).click()
+      // Until the bot is saved, the form is still there, and its labels also match “Task”.
+      await expect(page.getByRole('button', { name: 'Start run' })).toBeVisible()
       const restart = async () => {
         await app.close()
         app = await openApp(dataDir)
@@ -466,6 +469,10 @@ test('open the bot’s computer without a run, and close it', async ({ launch })
   const { page } = await launch([{ text: 'unused' }])
   await page.getByRole('button', { name: 'Open computer' }).click()
   await expect(page.locator('.screen[data-connected=true]')).toBeVisible({ timeout: 20_000 })
+  await page.screenshot({ path: 'test-results/visit-empty.png' })
+  await page.getByRole('button', { name: 'Open files' }).click()
+  await page.waitForTimeout(1500)
+  await page.screenshot({ path: 'test-results/visit-files.png' })
   await page.getByRole('button', { name: 'Open terminal' }).click()
   await page.getByRole('button', { name: 'Open browser' }).click()
   await expect(page.getByRole('button', { name: 'Open browser' })).toBeEnabled({ timeout: 20_000 })
@@ -504,4 +511,77 @@ test('write TypeScript in a workflow, insert values by clicking, and keep unsave
   await expect(page.locator('.message strong')).toHaveText('42', { timeout: 20_000 })
   await expect(page.locator('.message')).toContainText('for Ada')
   await page.screenshot({ path: 'test-results/code-run.png' })
+})
+
+const cliIn = (dataDir: string) => async (...args: string[]) => {
+  const { stdout } = await promisify(execFile)(process.execPath, ['src/cli/index.ts', ...args], { env: { ...process.env, MITHRIL_DATA_DIR: dataDir } })
+  return stdout
+}
+
+test('build, run, approve and inspect a bot from the command line, with the window keeping up', async ({ launch }) => {
+  const { page, dataDir } = await launch([
+    { command: 'echo secret > .env; cat .env' }, { command: 'echo hello > note.txt' }, { tool: { name: 'save_artifact', input: { path: 'note.txt' } } }, { text: 'All done.' },
+  ])
+  const cli = cliIn(dataDir)
+  const yaml = 'name: Built\nmodel: { provider: Mock, modelId: mock-model }\npolicy: { shell: ask }\ncommands: { never: ["*.env"] }\n'
+  await cli('bot', 'save', '--yaml', yaml)
+  await page.getByRole('button', { name: 'Built' }).click()
+
+  type Report = { run: string; status: string; answer: string; needsDecision?: { approval: string }[]; files?: { name: string }[] }
+  const started = JSON.parse(await cli('run', 'start', 'Built', 'Write a note', '--wait-sec', '60', '--json')) as Report
+  await expect(page.getByLabel('Totals')).toContainText('Started by the command line')
+  // The banned command was refused without asking, and the next one asks.
+  const [decision] = started.needsDecision ?? []
+  expect(decision).toBeTruthy()
+  await expect(page.getByLabel('Approval needed')).toContainText('echo hello > note.txt')
+  await page.screenshot({ path: 'test-results/cli-run.png' })
+  await cli('approval', 'decide', decision?.approval ?? '', 'approve')
+  const done = JSON.parse(await cli('run', 'wait', started.run, '--wait-sec', '60', '--json')) as Report
+  expect(done).toMatchObject({ status: 'completed', answer: 'All done.', files: [{ name: 'note.txt' }] })
+  await expect(page.getByText('The command line approved')).toBeVisible()
+  await expect(page.locator('.timeline')).toContainText('blocked commands matching')
+
+  const saved = join(dataDir, 'saved.txt')
+  await cli('run', 'save-file', started.run, 'note.txt', '--save-to', saved)
+  expect(readFileSync(saved, 'utf8')).toBe('hello\n')
+
+  // A change made elsewhere reaches a bot that is open in the editor.
+  await page.getByRole('button', { name: 'Settings', exact: true }).click()
+  await cli('bot', 'save', '--yaml', `${yaml}instructions: Changed outside\n`, '--bot', 'Built')
+  await expect(page.getByLabel('Instructions')).toHaveValue('Changed outside')
+  await page.screenshot({ path: 'test-results/command-rules.png' })
+  expect(await cli('log', 'verify')).toContain('ok: true')
+})
+
+test('an assistant can use a bot’s computer from the command line', async ({ launch }) => {
+  const { dataDir } = await launch([{ text: 'unused' }])
+  const cli = cliIn(dataDir)
+  const { run } = JSON.parse(await cli('computer', 'open', 'Tester', '--json')) as { run: string }
+  expect(await cli('computer', 'shell', run, 'hostname; pwd')).toContain('bot\n/workspace')
+  await cli('computer', 'launch', run, 'files')
+  const { path } = JSON.parse(await cli('computer', 'screen', run, '--json')) as { path: string }
+  expect(readFileSync(path).subarray(0, 3).toString('hex')).toBe('ffd8ff')
+  await expect(cli('computer', 'browser', run, 'open', '--url', 'https://unlisted.dev/')).rejects.toThrow(/failed/)
+  expect(await cli('run', 'stop', run)).toContain('status: completed')
+})
+
+test('the help page explains the command line and MCP, with commands that work', async ({ launch }) => {
+  const { page, dataDir } = await launch([{ text: 'unused' }])
+  await page.getByRole('button', { name: 'Help', exact: true }).click()
+  const setup = page.getByRole('group', { name: 'Claude Code setup' })
+  await expect(setup).toContainText('claude mcp add --scope user mithril -- node /')
+  await page.screenshot({ path: 'test-results/help.png' })
+  const command = (await setup.locator('pre').innerText()).split(' -- ')[1]?.split(' ') ?? []
+  const child = spawn(command[0] ?? '', command.slice(1), { env: { ...process.env, MITHRIL_DATA_DIR: dataDir }, stdio: ['pipe', 'pipe', 'inherit'] })
+  child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'bot_list', arguments: {} } })}\n`)
+  const [reply] = (await once(child.stdout, 'data')) as [Buffer]
+  child.stdin.end()
+  expect(reply.toString()).toContain('Tester')
+  await page.getByText('run start', { exact: true }).click()
+  await expect(page.getByText('mithril run start <bot> [task]')).toBeVisible()
+  const examples = page.getByRole('group', { name: 'Command examples' })
+  await examples.getByRole('button', { name: 'Copy' }).click()
+  await expect(examples.getByRole('button', { name: 'Copied' })).toBeVisible()
+  await page.getByRole('heading', { name: 'Use the command line' }).scrollIntoViewIfNeeded()
+  await page.screenshot({ path: 'test-results/help-more.png' })
 })

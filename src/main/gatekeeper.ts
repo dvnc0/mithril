@@ -1,5 +1,6 @@
 import type { Verdict } from '../egress/proxy.ts'
 import type { BotConfig } from '../shared/bot.ts'
+import { commandProblem, readProblem } from '../shared/commands.ts'
 import type { AuditRecord } from '../shared/events.ts'
 import { matchesHost, normalizeHost } from '../shared/hosts.ts'
 import { isMcpToolId } from '../shared/mcp.ts'
@@ -25,9 +26,15 @@ export class Gatekeeper {
     private readonly onRequested: (approval: Approval, record: AuditRecord) => void,
   ) {}
 
-  gate(request: GateRequest): GateVerdict {
+  /** Workflow steps check their own commands, since only they know which part is the user's and which is data. */
+  gate(request: GateRequest, isCheckedStep = false): GateVerdict {
     if (request.kind === 'model') return { verdict: this.hasPending() ? 'pause' : 'proceed' }
-    if (request.name === 'save_artifact' || request.name === 'memory') return { verdict: 'proceed' }
+    if (request.name === 'save_artifact') return this.reading(String(field(request.input, 'path'))) ?? { verdict: 'proceed' }
+    if (request.name === 'memory') return { verdict: 'proceed' }
+    if (request.name === 'shell' && !isCheckedStep) {
+      const banned = this.command(String(field(request.input, 'command')))
+      if (banned) return banned
+    }
     if (request.name === 'request_sites') return this.requestSites(request.input)
     if (request.name === 'browser') {
       const page = this.browserPage(request.input)
@@ -47,6 +54,18 @@ export class Gatekeeper {
     if (approval?.status === 'denied') return { verdict: 'deny', reason: 'The user denied this. Do not retry it.' }
     if (!approval) this.request({ kind: 'tool', toolUseId, name, input })
     return { verdict: 'pause' }
+  }
+
+  /** Applies the bot's command rules. Null means they have no objection. */
+  command(text: string): Refusal | null {
+    const reason = commandProblem(this.config.commands, text)
+    return reason === null ? null : { verdict: 'deny', reason }
+  }
+
+  /** The same for reading a file without a command. */
+  reading(path: string): Refusal | null {
+    const reason = readProblem(this.config.commands, path)
+    return reason === null ? null : { verdict: 'deny', reason }
   }
 
   network(host: string, quiet = false): Verdict {
@@ -108,7 +127,8 @@ export class Gatekeeper {
     if (field(input, 'action') !== 'open') return null
     const url = URL.parse(String(field(input, 'url')))
     if (!url) return { verdict: 'deny', reason: 'Give a full address, like https://example.com' }
-    if (url.protocol === 'file:' || ['localhost', '127.0.0.1'].includes(url.hostname)) return null
+    if (url.protocol === 'file:') return this.reading(decodePath(url.pathname))
+    if (['localhost', '127.0.0.1'].includes(url.hostname)) return null
     const host = normalizeHost(url.hostname)
     if (!host || !['http:', 'https:'].includes(url.protocol)) return { verdict: 'deny', reason: 'Only http and https pages on public sites can be opened.' }
     const verdict = this.network(host)
@@ -146,7 +166,17 @@ export class Gatekeeper {
   }
 }
 
+type Refusal = Extract<GateVerdict, { verdict: 'deny' }>
+
 const isToolName = (name: string): name is ToolName => TOOL_NAMES.some((known) => known === name)
+
+function decodePath(path: string): string {
+  try {
+    return decodeURIComponent(path)
+  } catch {
+    return path
+  }
+}
 
 function field(input: unknown, name: string): unknown {
   return typeof input === 'object' && input !== null ? (input as Record<string, unknown>)[name] : undefined

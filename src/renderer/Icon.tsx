@@ -21,6 +21,7 @@ const PATHS = {
   secrets: 'M8 12a4 4 0 1 0 0 .01M12 12h9M18 12v4',
   providers: 'M12 3l9 5-9 5-9-5zM3 13l9 5 9-5',
   computer: 'M3 4h18v12H3zM8 20h8M12 16v4',
+  help: 'M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18zM9.500 9.500a2.500 2.500 0 1 1 3.700 2.200c-.8.500-1.200 1-1.200 1.800M12 17h.01',
   expand: 'M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5',
 } as const satisfies Record<StepType, string> & Record<string, string>
 
