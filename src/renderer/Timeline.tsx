@@ -1,6 +1,7 @@
 import { useContext, useEffect, useRef, useState, type ReactNode } from 'react'
-import type { AuditRecord } from '../shared/events.ts'
+import type { AuditEvent, AuditRecord } from '../shared/events.ts'
 import { errorMessage } from '../shared/errors.ts'
+import { formatCost } from '../shared/model.ts'
 import { call } from './api.ts'
 import { describeCall, describeSubject } from './describe.ts'
 import { STEP_LABELS } from './steps.ts'
@@ -10,41 +11,127 @@ import { formatDuration, formatSize, OpenRun, StatusBadge } from './ui.tsx'
 export type LiveText = { text: string; output: Record<string, string> }
 export const NO_LIVE_TEXT: LiveText = { text: '', output: {} }
 
+const FILTERS = {
+  all: { label: 'Everything', shows: () => true },
+  replies: {
+    label: 'Replies',
+    shows: ({ type }) => type === 'model.result' || type === 'step.finished' || type === 'artifact.saved',
+  },
+  actions: { label: 'Actions', shows: ({ type }) => type === 'tool.call' || type === 'handoff.started' || type === 'secret.used' },
+  network: { label: 'Network', shows: ({ type }) => type === 'network.request' },
+  decisions: { label: 'Your decisions', shows: ({ type }) => type === 'approval.decided' || type === 'user.control' || type === 'run.stop_requested' },
+  problems: { label: 'Problems', shows: (event, records) => isProblem(event, records) },
+} satisfies Record<string, { label: string; shows: (event: AuditEvent, records: AuditRecord[]) => boolean }>
+type Filter = keyof typeof FILTERS
+
+function isProblem(event: AuditEvent, records: AuditRecord[]): boolean {
+  if (event.type === 'model.result') return event.error !== null
+  if (event.type === 'network.request') return !event.allowed
+  if (event.type === 'step.finished') return event.status === 'error'
+  if (event.type === 'run.finished') return event.status !== 'completed'
+  return event.type === 'tool.call' && records.some(({ event: other }) => other.type === 'tool.result' && other.toolUseId === event.toolUseId && other.status === 'error')
+}
+
 export function Timeline({ records, live }: { records: AuditRecord[]; live: LiveText }) {
   const end = useRef<HTMLDivElement>(null)
   const pinned = useRef(true)
+  const [filter, setFilter] = useState<Filter>('all')
 
   useEffect(() => {
     if (pinned.current) end.current?.scrollIntoView({ block: 'end' })
   }, [records, live])
 
+  // Step headings stay under every filter, so it is clear where each entry belongs.
+  const shown = records.filter(({ event }) => event.type === 'step.started' || FILTERS[filter].shows(event, records))
+  const spans = groupSteps(shown).filter(({ step, inside }) => filter === 'all' || !step || inside.length > 0)
   return (
-    <div
-      className="timeline"
-      onScroll={({ currentTarget: el }) => {
-        pinned.current = el.scrollHeight - el.scrollTop - el.clientHeight < 40
-      }}
-    >
-      {groupNetwork(records).map((group) => {
-        const [first] = group
-        if (!first) return null
-        if (group.length === 1) return <Entry key={first.seq} record={first} records={records} live={live} />
-        const blocked = group.filter(({ event }) => event.type === 'network.request' && !event.allowed).length
-        return (
-          <details key={first.seq} className="entry note">
-            <summary>
-              {group.length} network requests{blocked > 0 && `, ${blocked} blocked`}
-            </summary>
-            {group.map((record) => (
-              <Entry key={record.seq} record={record} records={records} live={live} />
-            ))}
-          </details>
-        )
-      })}
-      {live.text && <div className="entry prose">{live.text}</div>}
-      <div ref={end} />
+    <div className="timeline-area">
+      <div className="filters" role="group" aria-label="Show">
+        {(Object.keys(FILTERS) as Filter[]).map((key) => (
+          <button key={key} aria-pressed={filter === key} onClick={() => setFilter(key)}>
+            {FILTERS[key].label}
+          </button>
+        ))}
+      </div>
+      <div
+        className="timeline"
+        onScroll={({ currentTarget: el }) => {
+          pinned.current = el.scrollHeight - el.scrollTop - el.clientHeight < 40
+        }}
+      >
+        {spans.map(({ step, inside }) =>
+          step ? (
+            <StepSpan key={step.seq} step={step} records={records}>
+              <Entries shown={inside} records={records} live={live} />
+            </StepSpan>
+          ) : (
+            <Entries key={inside[0]?.seq} shown={inside} records={records} live={live} />
+          ),
+        )}
+        {filter !== 'all' && spans.every(({ inside }) => inside.length === 0) && <p className="empty">Nothing to show</p>}
+        {live.text && filter === 'all' && <div className="entry prose">{live.text}</div>}
+        <div ref={end} />
+      </div>
     </div>
   )
+}
+
+/** One step of a workflow, with everything that happened during it. */
+function StepSpan({ step, records, children }: { step: AuditRecord; records: AuditRecord[]; children: ReactNode }) {
+  const { event } = step
+  if (event.type !== 'step.started') return null
+  const finish = records.find(({ seq, event: other }) => seq > step.seq && other.type === 'step.finished' && other.stepId === event.stepId)
+  const failed = finish?.event.type === 'step.finished' && finish.event.status === 'error'
+  return (
+    <details className="span" open>
+      <summary>
+        <strong>{event.stepId}</strong> <span className="hint">{STEP_LABELS[event.kind as StepType]?.name ?? event.kind}</span>
+        <span className={failed ? 'error' : 'hint'}>
+          {finish ? `${failed ? 'Failed after ' : ''}${formatDuration(Date.parse(finish.ts) - Date.parse(step.ts))}` : 'Not finished'}
+        </span>
+      </summary>
+      <div className="span-body">{children}</div>
+    </details>
+  )
+}
+
+function Entries({ shown, records, live }: { shown: AuditRecord[]; records: AuditRecord[]; live: LiveText }) {
+  return groupNetwork(shown).map((group) => {
+    const [first] = group
+    if (!first) return null
+    if (group.length === 1) return <Entry key={first.seq} record={first} records={records} live={live} />
+    const blocked = group.filter(({ event }) => event.type === 'network.request' && !event.allowed).length
+    return (
+      <details key={first.seq} className="entry note">
+        <summary>
+          {group.length} network requests{blocked > 0 && `, ${blocked} blocked`}
+        </summary>
+        {group.map((record) => (
+          <Entry key={record.seq} record={record} records={records} live={live} />
+        ))}
+      </details>
+    )
+  })
+}
+
+type Span = { step: AuditRecord | null; inside: AuditRecord[] }
+
+/** Splits a log into workflow steps and what happened outside them. */
+function groupSteps(records: AuditRecord[]): Span[] {
+  const spans: Span[] = []
+  let open = false
+  for (const record of records) {
+    const { type } = record.event
+    if (type === 'step.started') spans.push({ step: record, inside: [] })
+    else if (open && type !== 'run.finished') spans.at(-1)?.inside.push(record)
+    else {
+      const last = spans.at(-1)
+      if (last && !last.step) last.inside.push(record)
+      else spans.push({ step: null, inside: [record] })
+    }
+    open = type === 'step.started' || (open && type !== 'step.finished' && type !== 'run.finished')
+  }
+  return spans
 }
 
 /** Puts runs of network requests together, since one web page can make dozens. */
@@ -106,6 +193,8 @@ function StepOutcome({ record, records }: { record: AuditRecord; records: AuditR
   const start = records.findLast(({ seq, event: other }) => seq < record.seq && other.type === 'step.started')?.event
   const kind = start?.type === 'step.started' ? start.kind : ''
   const output = event.values['output'] ?? ''
+  if (kind === 'message') return <div className="entry prose message">{output}</div>
+  if (['question', 'memory', 'wait', 'pick'].includes(kind) && output) return <div className="entry prose">{output}</div>
   if (kind === 'handoff') return <div className="entry prose">{output}</div>
   if (event.status === 'success' && kind === 'condition') return <Note record={record}>{output === 'true' ? 'Yes' : 'No'}</Note>
   if (event.status === 'success' && kind === 'loop') return <Note record={record}>{output}</Note>
@@ -118,12 +207,6 @@ function Entry({ record, records, live }: { record: AuditRecord; records: AuditR
   switch (event.type) {
     case 'run.started':
       return event.task ? <div className="entry task">{event.task}</div> : null
-    case 'step.started':
-      return (
-        <h2 className="entry step-head">
-          {event.stepId} <span className="hint">{STEP_LABELS[event.kind as StepType]?.name ?? event.kind}</span>
-        </h2>
-      )
     case 'step.finished':
       return <StepOutcome record={record} records={records} />
     case 'handoff.started':
@@ -137,6 +220,8 @@ function Entry({ record, records, live }: { record: AuditRecord; records: AuditR
       )
     case 'sandbox.started':
       return <Note record={record}>Computer started</Note>
+    case 'schedule.skipped':
+    case 'step.started':
     case 'model.call':
     case 'tool.result':
     case 'approval.requested':
@@ -144,17 +229,22 @@ function Entry({ record, records, live }: { record: AuditRecord; records: AuditR
     case 'config.changed':
     case 'file.uploaded':
       return null
-    case 'model.result':
+    case 'model.result': {
+      const request = records.findLast(({ seq, event: other }) => seq < record.seq && other.type === 'model.call')?.event
+      const reason = request?.type === 'model.call' ? request.reason : null
       return (
         <>
           {event.text && <div className="entry prose">{event.text}</div>}
           {event.error && <p className="entry error">Model call failed: {event.error}</p>}
           <Note record={record}>
-            Model replied in {formatDuration(event.durationMs)}
+            {event.modelId || 'Model'} {event.error ? 'failed after' : 'replied in'} {formatDuration(event.durationMs)}
             {event.usage && ` · ${event.usage.totalTokens.toLocaleString()} tokens`}
+            {event.costUsd !== null && ` · ${formatCost(event.costUsd)}`}
+            {reason && ` · Used because ${reason}`}
           </Note>
         </>
       )
+    }
     case 'tool.call': {
       const result = records.find(
         (other) => other.seq > record.seq && other.event.type === 'tool.result' && other.event.toolUseId === event.toolUseId,
@@ -190,7 +280,12 @@ function Entry({ record, records, live }: { record: AuditRecord; records: AuditR
     case 'secret.used':
       return <Note record={record}>Used secret {event.name} with {event.host}</Note>
     case 'approval.decided':
-      return <Note record={record}>You {event.approved ? 'approved' : 'denied'} {describeSubject(event.subject)}</Note>
+      return (
+        <Note record={record}>
+          You {event.subject.kind === 'question' ? (event.approved ? 'answered' : 'did not answer') : event.approved ? 'approved' : 'denied'}{' '}
+          {describeSubject(event.subject)}
+        </Note>
+      )
     case 'run.resumed':
       return <Note record={record}>Resumed{event.newComputer && ' on a restarted computer'}</Note>
     case 'run.stop_requested':

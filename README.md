@@ -17,4 +17,8 @@ export one from the YAML tab.
 Each bot has a shell, a web browser, and a desktop you can watch and take over while it runs. Mouse and
 keyboard control is off by default; turn it on in the bot's settings if its model can read images.
 
+Under Settings, a bot can use several models (switch when one fails, let a small model pick, or use another for
+screenshots), run on a schedule while Mithril is open, and stop at a cost limit. Bots keep facts between runs; see
+them on the Memory tab.
+
 Checks: `pnpm typecheck`, `pnpm lint`, `pnpm test`, `pnpm test:sandbox` (Docker), `pnpm test:e2e` (opens windows).

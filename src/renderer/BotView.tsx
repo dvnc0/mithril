@@ -7,6 +7,7 @@ import type { Provider } from '../shared/provider.ts'
 import type { Secret } from '../shared/secret.ts'
 import { call } from './api.ts'
 import { BotForm } from './BotForm.tsx'
+import { MemoryView } from './MemoryView.tsx'
 import { Canvas } from './Canvas.tsx'
 import { RunView } from './RunView.tsx'
 import { ErrorNote, StatusBadge, useAction } from './ui.tsx'
@@ -28,20 +29,20 @@ type Props = {
 }
 
 type EditorProps = Pick<Props, 'bot' | 'bots' | 'providers' | 'secrets' | 'imported' | 'onSaved' | 'onDeleted'> & {
-  tab: Exclude<Tab, 'run'>
+  tab: Exclude<Tab, 'run' | 'memory'>
   draft: BotConfig
   onDraft: Dispatch<SetStateAction<BotConfig>>
   onValid: (valid: boolean) => void
 }
 
-const TAB_LABELS: Record<Tab, string> = { run: 'Run', settings: 'Settings', steps: 'Steps', yaml: 'YAML' }
+const TAB_LABELS: Record<Tab, string> = { run: 'Run', settings: 'Settings', steps: 'Steps', yaml: 'YAML', memory: 'Memory' }
 
 /** The form, the canvas, and the YAML all edit one draft, so switching between them loses nothing. */
 export function BotView({ bot, bots, imported, providers, secrets, approvals, runs, ready, onSaved, onDeleted }: Props) {
   const [tab, setTab] = useState<Tab>(bot ? 'run' : 'settings')
   const [draft, setDraft] = useState(() => bot?.config ?? imported?.config ?? defaultBot(providers[0]?.id))
   const [valid, setValid] = useState(true)
-  const tabs: Tab[] = [...(bot ? (['run'] as const) : []), 'settings', ...(draft.kind === 'workflow' ? (['steps'] as const) : []), 'yaml']
+  const tabs: Tab[] = [...(bot ? (['run'] as const) : []), 'settings', ...(draft.kind === 'workflow' ? (['steps'] as const) : []), 'yaml', ...(bot ? (['memory'] as const) : [])]
   return (
     <>
       <header className="page-head">
@@ -55,7 +56,8 @@ export function BotView({ bot, bots, imported, providers, secrets, approvals, ru
         </nav>
       </header>
       {bot && tab === 'run' && <RunTab bot={bot} runs={runs} approvals={approvals} ready={ready} />}
-      {tab !== 'run' && (
+      {bot && tab === 'memory' && <MemoryView botId={bot.id} />}
+      {tab !== 'run' && tab !== 'memory' && (
         <EditorTabs
           {...{ tab, draft, bot, bots, providers, secrets, imported, onSaved, onDeleted }}
           onDraft={setDraft}
@@ -158,7 +160,7 @@ function RunTab({ bot, runs, approvals, ready }: { bot: Bot; runs: Run[]; approv
   )
 }
 
-type Tab = 'run' | 'settings' | 'steps' | 'yaml'
+type Tab = 'run' | 'settings' | 'steps' | 'yaml' | 'memory'
 
 function EditorTabs({ tab, draft, onDraft, bot, bots, providers, secrets, imported, onSaved, onDeleted, onValid }: EditorProps) {
   const [saved, setSaved] = useState(false)
@@ -189,6 +191,7 @@ function EditorTabs({ tab, draft, onDraft, bot, bots, providers, secrets, import
           workflow={draft.workflow ?? { steps: [], edges: [] }}
           secrets={draft.secrets}
           botNames={botNames}
+          providers={providers}
           onChange={(edit) => change((current) => ({ ...current, workflow: edit(current.workflow ?? { steps: [], edges: [] }) }))}
         />
       )}

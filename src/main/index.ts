@@ -1,17 +1,18 @@
 import { createHash } from 'node:crypto'
 import { chmodSync, mkdirSync, rmSync } from 'node:fs'
-import { copyFile } from 'node:fs/promises'
+import { copyFile, writeFile } from 'node:fs/promises'
 import { basename, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
-import { app, BrowserWindow, dialog, session, utilityProcess } from 'electron'
+import { app, BrowserWindow, dialog, Notification, session, utilityProcess } from 'electron'
 import { DockerRuntime } from '../sandbox/docker.ts'
 import { errorMessage } from '../shared/errors.ts'
 import { BlobStore } from './blobs.ts'
 import { DesktopViews } from './desktop.ts'
-import { botProblems, handoffTargets } from '../shared/bot.ts'
+import { botProblems, handoffTargets, modelProblems, modelsOf, type BotConfig } from '../shared/bot.ts'
 import { registerIpc } from './ipc.ts'
 import { fetchModels } from './models.ts'
 import { RunManager, type SpawnWorker } from './runs.ts'
+import { Scheduler } from './scheduler.ts'
 import { Store } from './store.ts'
 import { decryptSecret, encryptSecret, vaultProblem } from './vault.ts'
 
@@ -83,6 +84,26 @@ async function main(): Promise<void> {
     const encrypted = store.getProvider(providerId)?.keyEnc
     return encrypted ? decryptSecret(encrypted) : null
   }
+  const refreshModels = async (providerId: string) => {
+    const provider = store.getProvider(providerId)
+    if (!provider) throw new Error('That provider no longer exists')
+    const models = await fetchModels(provider.baseUrl, await apiKeyFor(providerId))
+    store.saveModels(providerId, models)
+    return models.map((info) => store.modelInfo({ providerId, modelId: info.id }) ?? info)
+  }
+  /** Loads prices and abilities once per provider. A provider that lists nothing leaves them unknown. */
+  const learnModels = (config: BotConfig) =>
+    Promise.all(
+      [...new Set(modelsOf(config).map(({ providerId }) => providerId))]
+        .filter((id) => !store.hasModels(id))
+        .map((id) => refreshModels(id).catch((error: unknown) => console.error('Could not load models:', errorMessage(error)))),
+    )
+  const notify = (title: string, body: string) => {
+    if (!Notification.isSupported()) return
+    const notification = new Notification({ title, body: body.slice(0, 300) })
+    notification.on('click', () => window?.show())
+    notification.show()
+  }
   const secretsFor = (names: string[]) =>
     Promise.all(
       names.map(async (name) => {
@@ -99,7 +120,11 @@ async function main(): Promise<void> {
     apiKeyFor,
     secretsFor,
     egressRoot,
+    notify,
     publish: (update) => {
+      if (update.type === 'approval' && update.approval.status === 'pending' && !window?.isFocused()) {
+        notify('A bot is waiting for you', store.getRun(update.approval.runId)?.botName ?? '')
+      }
       if (window && !window.isDestroyed()) window.webContents.send('run:update', update)
     },
   })
@@ -111,12 +136,24 @@ async function main(): Promise<void> {
     .removeOrphans()
     .catch((error: unknown) => console.error('Could not clean up old containers:', errorMessage(error)))
     .then(() => runs.resumeWaiting())
+  const scheduler = new Scheduler({
+    bots: () => store.listBots(),
+    start: (bot, task) => void runs.start(bot, task, { trigger: 'schedule' }),
+    skipped: (bot, reason) => {
+      store.append(null, { type: 'schedule.skipped', botId: bot.id, reason })
+      notify(`${bot.config.name} did not run on schedule`, reason)
+    },
+  })
+  void cleanup.then(() => scheduler.run())
 
   registerIpc(
     {
       'bots:list': () => store.listBots(),
-      'bots:save': ({ id, config }) => {
-        if (!store.getProvider(config.model.providerId)) throw new Error('Choose a provider')
+      'bots:save': async ({ id, config }) => {
+        if (modelsOf(config).some(({ providerId }) => !store.getProvider(providerId))) throw new Error('Choose a provider for every model')
+        await learnModels(config)
+        const [modelProblem] = modelProblems(config, (model) => store.modelInfo(model))
+        if (modelProblem) throw new Error(modelProblem)
         const missing = config.secrets.find((name) => !store.getSecret({ name }))
         if (missing) throw new Error(`There is no secret named ${missing}`)
         const [problem] = botProblems(id, config, store.listBots())
@@ -145,15 +182,24 @@ async function main(): Promise<void> {
         return store.saveProvider(id, { ...rest, keyEnc })
       },
       'providers:delete': (id) => {
-        const user = store.listBots().find((bot) => bot.config.model.providerId === id)
+        const user = store.listBots().find((bot) => modelsOf(bot.config).some(({ providerId }) => providerId === id))
         if (user) throw new Error(`"${user.config.name}" still uses this provider`)
         store.deleteProvider(id)
         return null
       },
-      'providers:models': async (id) => {
-        const provider = store.getProvider(id)
-        if (!provider) throw new Error('That provider no longer exists')
-        return fetchModels(provider.baseUrl, await apiKeyFor(id))
+      'providers:models': refreshModels,
+      'models:info': (model) => store.modelInfo(model),
+      'models:setPrice': ({ model, input, output }) => {
+        store.setPrice(model, input, output)
+        return null
+      },
+      'memory:list': (id) => store.listMemories(id),
+      'memory:delete': ({ botId, key }) => {
+        store.transaction(() => {
+          store.forget(botId, key)
+          store.append(null, { type: 'config.changed', entity: 'memory', entityId: botId, action: 'deleted', detail: { key } })
+        })
+        return null
       },
       'secrets:list': () => store.listSecrets(),
       'secrets:save': async ({ id, name, hosts, value }) => {
@@ -172,9 +218,9 @@ async function main(): Promise<void> {
         return null
       },
       'approvals:pending': () => store.pendingApprovals(),
-      'approvals:decide': async ({ id, approved }) => {
+      'approvals:decide': async ({ id, approved, answer }) => {
         await cleanup
-        runs.decide(id, approved)
+        runs.decide(id, approved, answer)
         return null
       },
       'runs:list': () => store.listRuns(),
@@ -184,11 +230,23 @@ async function main(): Promise<void> {
         const bot = store.getBot(botId)
         if (!bot) throw new Error('That bot no longer exists')
         if (!task && bot.config.kind === 'agent') throw new Error('Describe the task')
+        // Without this, runs of bots saved before prices were known would show no cost.
+        void learnModels(bot.config)
         return runs.start(bot, task)
       },
       'runs:stop': async (id) => {
         await runs.stop(id)
         return null
+      },
+      'runs:export': async (id) => {
+        const run = store.getRun(id)
+        if (!run || !window) throw new Error('That run no longer exists')
+        const { canceled, filePath } = await dialog.showSaveDialog(window, {
+          defaultPath: join(app.getPath('downloads'), safeFileName(`${run.botName}-${run.startedAt.slice(0, 19).replaceAll(':', '-')}.jsonl`)),
+        })
+        if (canceled) return false
+        await writeFile(filePath, store.runEvents(id).map((record) => `${JSON.stringify(record)}\n`).join(''), { mode: 0o600 })
+        return true
       },
       'runs:control': ({ runId, taken }) => {
         runs.setControl(runId, taken)
@@ -267,6 +325,7 @@ async function main(): Promise<void> {
   app.on('before-quit', (event) => {
     if (readyToQuit) return
     event.preventDefault()
+    scheduler.stop()
     void runs.stopAll().finally(() => {
       readyToQuit = true
       store.close()

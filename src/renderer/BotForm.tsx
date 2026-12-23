@@ -3,7 +3,8 @@ import type { BotConfig } from '../shared/bot.ts'
 import type { PolicyChoice } from '../shared/policy.ts'
 import type { Provider } from '../shared/provider.ts'
 import type { Secret } from '../shared/secret.ts'
-import { ModelPicker } from './ModelPicker.tsx'
+import { ModelChoice, RoutingFields } from './ModelFields.tsx'
+import { ScheduleFields } from './ScheduleFields.tsx'
 import { Field, NumberField } from './ui.tsx'
 
 type Props = { config: BotConfig; providers: Provider[]; secrets: Secret[]; onChange: (config: BotConfig) => void }
@@ -11,7 +12,6 @@ type Props = { config: BotConfig; providers: Provider[]; secrets: Secret[]; onCh
 export function BotForm({ config, providers, secrets, onChange }: Props) {
   const [sites, setSites] = useState(() => config.network.allow.join('\n'))
   const update = (patch: Partial<BotConfig>) => onChange({ ...config, ...patch })
-  const setModel = (patch: Partial<BotConfig['model']>) => update({ model: { ...config.model, ...patch } })
   const setPolicy = (patch: Partial<BotConfig['policy']>) => update({ policy: { ...config.policy, ...patch } })
   const setLimit = (patch: Partial<BotConfig['limits']>) => update({ limits: { ...config.limits, ...patch } })
   const setSandbox = (patch: Partial<BotConfig['sandbox']>) => update({ sandbox: { ...config.sandbox, ...patch } })
@@ -44,26 +44,8 @@ export function BotForm({ config, providers, secrets, onChange }: Props) {
       >
         <textarea rows={7} value={config.instructions} onChange={(event) => update({ instructions: event.target.value })} />
       </Field>
-      <div className="row">
-        <Field label="Provider">
-          <select
-            value={config.model.providerId}
-            onChange={(event) => setModel({ providerId: event.target.value })}
-          >
-            <option value="">Choose…</option>
-            {providers.map((provider) => (
-              <option key={provider.id} value={provider.id}>
-                {provider.name}
-              </option>
-            ))}
-          </select>
-        </Field>
-        <div className="field">
-          <span className="field-label">Model</span>
-          <ModelPicker providerId={config.model.providerId} value={config.model.modelId} onChange={(modelId) => setModel({ modelId })} />
-          <span className="hint">Must support tool calling</span>
-        </div>
-      </div>
+      <ModelChoice value={config.model} providers={providers} onChange={(model) => update({ model })} />
+      <RoutingFields config={config} providers={providers} onChange={(routing) => update({ routing })} />
       <fieldset>
         <legend>Computer</legend>
         <div className="row">
@@ -131,7 +113,19 @@ export function BotForm({ config, providers, secrets, onChange }: Props) {
           <NumberField label="Steps" value={config.limits.maxTurns} step={1} onChange={(maxTurns) => setLimit({ maxTurns })} />
           <NumberField label="Tokens" value={config.limits.maxTokens} step={1000} onChange={(maxTokens) => setLimit({ maxTokens })} />
           <NumberField label="Minutes" value={config.limits.maxMinutes} step={1} onChange={(maxMinutes) => setLimit({ maxMinutes })} />
+          <Field label="Cost ($)" hint="Blank for no limit">
+            <input
+              type="number"
+              step="any"
+              value={config.limits.maxCostUsd ?? ''}
+              onChange={(event) => setLimit({ maxCostUsd: Number.isNaN(event.target.valueAsNumber) ? null : event.target.valueAsNumber })}
+            />
+          </Field>
         </div>
+      </fieldset>
+      <fieldset>
+        <legend>Schedule</legend>
+        <ScheduleFields config={config} onChange={(schedule) => update({ schedule })} />
       </fieldset>
     </>
   )

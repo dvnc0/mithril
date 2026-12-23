@@ -8,7 +8,7 @@ const MAX_TIMEOUT_SEC = 600
 const BROWSER_SOCKET = '/tmp/mithril/browser.sock'
 const SCREENSHOT = '/tmp/mithril/screen.jpg'
 
-type ToolDeps = Pick<EngineDeps, 'exec' | 'saveArtifact' | 'onDelta' | 'signal'>
+type ToolDeps = Pick<EngineDeps, 'exec' | 'host' | 'onDelta' | 'signal'>
 
 /** Every tool acts through `exec`, inside the bot's container, or through the main process. */
 export function createTools(enabled: ToolName[], deps: ToolDeps, gateNotes: Map<string, string>): Tool[] {
@@ -17,7 +17,7 @@ export function createTools(enabled: ToolName[], deps: ToolDeps, gateNotes: Map<
     browser: () => browserTool(deps),
     computer: () => computerTool(deps),
   }
-  return [...enabled.map((name) => optional[name]()), requestSitesTool(gateNotes), saveArtifactTool(deps)]
+  return [...enabled.map((name) => optional[name]()), requestSitesTool(gateNotes), saveArtifactTool(deps), memoryTool(deps)]
 }
 
 function shellTool({ exec, onDelta, signal }: ToolDeps): Tool {
@@ -150,11 +150,24 @@ function requestSitesTool(gateNotes: Map<string, string>): Tool {
   })
 }
 
-function saveArtifactTool({ saveArtifact }: ToolDeps): Tool {
+function memoryTool({ host }: ToolDeps): Tool {
+  return tool({
+    name: 'memory',
+    description: 'Keep short facts between runs. Actions: remember (key, value), recall (key), forget (key). Your briefing lists the keys you have. Never store passwords or other secrets.',
+    inputSchema: z.object({
+      action: z.enum(['remember', 'recall', 'forget']),
+      key: z.string().min(1).max(200),
+      value: z.string().max(50_000).optional(),
+    }),
+    callback: ({ action, key, value = '' }) => host({ kind: 'memory', action, key, value }),
+  })
+}
+
+function saveArtifactTool({ host }: ToolDeps): Tool {
   return tool({
     name: 'save_artifact',
     description: 'Give the user a finished file from your computer, such as a report or a spreadsheet. They see it in Mithril and can download it.',
     inputSchema: z.object({ path: z.string().min(1).describe('Path of the file, like /workspace/report.pdf') }),
-    callback: ({ path }) => saveArtifact(path),
+    callback: ({ path }) => host({ kind: 'artifact', path }),
   })
 }

@@ -1,29 +1,37 @@
+import { Message, TextBlock, type Model } from '@strands-agents/sdk'
 import { afterEach, expect, test } from 'vitest'
 import { startMockOpenAI, type Reply } from '../../tests/mock-openai.ts'
 import type { ExecResult } from '../sandbox/runtime.ts'
 import type { Delta, WorkerEvent } from '../shared/events.ts'
+import type { Routing } from '../shared/model.ts'
 import type { ToolName } from '../shared/policy.ts'
 import type { GateRequest, GateVerdict, PausedState } from '../shared/worker.ts'
 import { runAgent, type EngineDeps } from './engine.ts'
+import { createModel } from './routing.ts'
 import { xdotool } from './tools.ts'
 
 let close = () => {}
 afterEach(() => close())
 
-async function run(replies: Reply[], options: Partial<EngineDeps> & { maxTurns?: number; resume?: PausedState; tools?: ToolName[] } = {}) {
+async function run(replies: Reply[], options: Partial<EngineDeps> & { maxTurns?: number; resume?: PausedState; tools?: ToolName[]; strategy?: Routing['strategy']; others?: string[] } = {}) {
   const mock = await startMockOpenAI(replies)
   close = mock.close
   const events: WorkerEvent[] = []
   const deltas: Delta[] = []
   const commands: string[] = []
-  const { maxTurns = 10, resume = null, tools = ['shell'], ...deps } = options
+  const { maxTurns = 10, resume = null, tools = ['shell'], strategy = 'single', others = [], ...deps } = options
+  const connection = { baseUrl: mock.baseUrl, api: 'chat', apiKey: 'sk-test-key' } as const
   const outcome = await runAgent(
     {
       type: 'start',
       container: 'box',
       task: 'Do it',
       instructions: 'Be brief',
-      model: { baseUrl: mock.baseUrl, api: 'chat', apiKey: 'sk-test-key', modelId: 'mock-model' },
+      models: {
+        strategy,
+        candidates: ['mock-model', ...others].map((modelId) => ({ ...connection, modelId, use: '' })),
+        classifier: strategy === 'classifier' ? { ...connection, modelId: 'picker', use: '' } : null,
+      },
       limits: { maxTurns, maxTokens: 100_000 },
       briefing: resume ? '- The user approved it.' : '- Nothing yet.',
       resume,
@@ -39,7 +47,7 @@ async function run(replies: Reply[], options: Partial<EngineDeps> & { maxTurns?:
         return event
       },
       gate: async () => ({ verdict: 'proceed' }),
-      saveArtifact: async (path) => `Saved ${path}`,
+      host: async () => 'done',
       onDelta: (delta) => deltas.push(delta),
       signal: new AbortController().signal,
       ...deps,
@@ -68,8 +76,8 @@ test('the model is offered only Mithril’s own tools, and only the ones this bo
     close()
     return (requests[0]?.body['tools'] as { function: { name: string } }[]).map((tool) => tool.function.name).sort()
   }
-  expect(await offered([])).toEqual(['request_sites', 'save_artifact'])
-  expect(await offered(['shell', 'browser', 'computer'])).toEqual(['browser', 'computer', 'request_sites', 'save_artifact', 'shell'])
+  expect(await offered([])).toEqual(['memory', 'request_sites', 'save_artifact'])
+  expect(await offered(['shell', 'browser', 'computer'])).toEqual(['browser', 'computer', 'memory', 'request_sites', 'save_artifact', 'shell'])
 })
 
 test('a command does not run until its log entry is confirmed', async () => {
@@ -176,4 +184,69 @@ test('text typed on the desktop cannot escape into the shell', () => {
   expect(xdotool({ action: 'type', text: `it's $(id); rm` })).toBe(`xdotool type --delay 8 -- 'it'\\''s $(id); rm'`)
   expect(xdotool({ action: 'click', x: 5, y: 6, button: 'right' })).toBe('xdotool mousemove --sync 5 6 click 3')
   expect(() => xdotool({ action: 'click', x: 5 })).toThrow('click needs y')
+})
+
+const modelsUsed = (events: WorkerEvent[]) => events.flatMap((event) => (event.type === 'model.call' ? [`${event.modelId} (${event.reason})`] : []))
+
+test('when a model fails, the run continues on the next one and the log says why', async () => {
+  const { outcome, events, requests } = await run(
+    [{ status: 401, body: '{"error":{"message":"out of credit"}}' }, { command: 'ls' }, { text: 'Done' }],
+    { strategy: 'fallback', others: ['backup'] },
+  )
+  expect(outcome).toMatchObject({ status: 'completed' })
+  expect(requests.map(({ body }) => body['model'])).toEqual(['mock-model', 'backup', 'backup'])
+  expect(events[1]).toMatchObject({ type: 'model.result', modelId: 'mock-model', error: expect.stringContaining('out of credit') })
+  expect(modelsUsed(events).slice(0, 2)).toEqual(['mock-model (null)', expect.stringMatching(/^backup \(mock-model failed: .*out of credit/)])
+})
+
+test('a run fails when every model fails', async () => {
+  const { outcome, requests } = await run([{ status: 401, body: '{"error":{"message":"no"}}' }], { strategy: 'fallback', others: ['backup'] })
+  expect(outcome).toMatchObject({ status: 'failed' })
+  expect(new Set(requests.map(({ body }) => body['model']))).toEqual(new Set(['mock-model', 'backup']))
+})
+
+test('a small model picks which model does the task', async () => {
+  const { outcome, events } = await run([{ text: '1' }, { text: 'Done' }], { strategy: 'classifier', others: ['clever'] })
+  expect(outcome).toMatchObject({ status: 'completed' })
+  expect(modelsUsed(events)[0]).toBe('picker (it picks the model for this task)')
+  expect(modelsUsed(events)).toHaveLength(2)
+})
+
+test('screenshots go to the model that can read them', async () => {
+  const jpeg = Buffer.from('/9j/4AAQ', 'base64').toString('base64')
+  const { events } = await run([{ tool: { name: 'computer', input: { action: 'screenshot' } } }, { text: 'Done' }], {
+    strategy: 'images', others: ['seeing'], tools: ['computer'],
+    exec: async () => ({ exitCode: 0, output: jpeg, timedOut: false }),
+  })
+  expect(modelsUsed(events)).toEqual(['mock-model (null)', 'seeing (the conversation has a screenshot)'])
+})
+
+test('an agent can use its memory', async () => {
+  const asked: unknown[] = []
+  const { requests } = await run([{ tool: { name: 'memory', input: { action: 'recall', key: 'city' } } }, { text: 'ok' }], {
+    host: async (request) => {
+      asked.push(request)
+      return 'Paris'
+    },
+  })
+  expect(asked).toEqual([{ kind: 'memory', action: 'recall', key: 'city', value: '' }])
+  expect(JSON.stringify(requests[1]?.body)).toContain('Paris')
+})
+
+test('a model is not called until the call is logged', async () => {
+  const mock = await startMockOpenAI([{ text: 'ok' }])
+  let confirm = () => {}
+  const { model } = createModel(
+    { strategy: 'single', candidates: [{ baseUrl: mock.baseUrl, api: 'chat', apiKey: null, modelId: 'm', use: '' }], classifier: null },
+    (event) => (event.type === 'model.call' ? new Promise((resolve) => (confirm = () => resolve(event))) : Promise.resolve(event)),
+  )
+  close = mock.close
+  const reading = (async () => {
+    for await (const _event of (model as Model).stream([new Message({ role: 'user', content: [new TextBlock('hi')] })])) void _event
+  })()
+  await new Promise((resolve) => setTimeout(resolve, 200))
+  expect(mock.requests).toHaveLength(0)
+  confirm()
+  await reading
+  expect(mock.requests).toHaveLength(1)
 })

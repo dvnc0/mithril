@@ -5,11 +5,12 @@ import {
 import '@xyflow/react/dist/style.css'
 import { useState } from 'react'
 import { firstStep, PORTS, workflowProblems, type Port, type Step, type StepType, type Workflow } from '../shared/workflow.ts'
+import type { Provider } from '../shared/provider.ts'
 import { StepFields } from './StepFields.tsx'
 import { addStep, connect, incomplete, layout, removeSteps, STEP_LABELS, summary, updateStep } from './steps.ts'
 
 type StepNode = Node<{ step: Step; problem: string | undefined; first: boolean }, 'step'>
-type Props = { workflow: Workflow; secrets: string[]; botNames: string[]; onChange: (update: (workflow: Workflow) => Workflow) => void }
+type Props = { workflow: Workflow; secrets: string[]; botNames: string[]; providers: Provider[]; onChange: (update: (workflow: Workflow) => Workflow) => void }
 
 const DRAG_TYPE = 'application/x-mithril-step'
 const NODE_TYPES = { step: StepCard }
@@ -21,7 +22,7 @@ export const Canvas = (props: Props) => (
   </ReactFlowProvider>
 )
 
-function Editor({ workflow, secrets, botNames, onChange }: Props) {
+function Editor({ workflow, secrets, botNames, providers, onChange }: Props) {
   const flow = useReactFlow()
   /** What the canvas tracks about each step that is not part of the workflow, such as its size. */
   const [view, setView] = useState<Record<string, Partial<StepNode>>>({})
@@ -135,6 +136,7 @@ function Editor({ workflow, secrets, botNames, onChange }: Props) {
               workflow={workflow}
               secrets={secrets}
               botNames={botNames}
+              providers={providers}
               onChange={(changed) => onChange((current) => updateStep(current, changed))}
               onRenamed={(renamed, id) => {
                 onChange(() => renamed)

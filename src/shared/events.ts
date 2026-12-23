@@ -9,12 +9,16 @@ const Usage = z.object({ inputTokens: z.number(), outputTokens: z.number(), tota
 
 /** Events the agent worker may report. Everything else is written by the main process itself. */
 export const WorkerEvent = z.discriminatedUnion('type', [
-  z.object({ type: z.literal('model.call'), modelId: z.string() }),
+  z.object({ type: z.literal('model.call'), modelId: z.string(), reason: z.string().nullable().default(null) }),
   z.object({
     type: z.literal('model.result'),
     text: z.string(),
     stopReason: z.string().nullable(),
     usage: Usage.nullable(),
+    /** Empty in logs from before bots could use several models. */
+    modelId: z.string().default(''),
+    /** Dollars, from the price when it was used. Null when the price is unknown. */
+    costUsd: z.number().nullable().default(null),
     durationMs: z.number(),
     error: z.string().nullable(),
   }),
@@ -34,7 +38,8 @@ export type WorkerEvent = z.infer<typeof WorkerEvent>
 
 export const AuditEvent = z.discriminatedUnion('type', [
   ...WorkerEvent.options,
-  z.object({ type: z.literal('run.started'), botId: z.string(), config: BotConfig, task: z.string(), parentRunId: z.string().nullable().default(null) }),
+  z.object({ type: z.literal('run.started'), botId: z.string(), config: BotConfig, task: z.string(), parentRunId: z.string().nullable().default(null), trigger: z.enum(['user', 'schedule', 'handoff']).default('user') }),
+  z.object({ type: z.literal('schedule.skipped'), botId: z.string(), reason: z.string() }),
   z.object({ type: z.literal('sandbox.started'), container: z.string(), image: z.string() }),
   z.object({
     type: z.literal('network.request'),
@@ -63,14 +68,14 @@ export const AuditEvent = z.discriminatedUnion('type', [
     type: z.literal('handoff.started'), stepId: z.string(), botId: z.string(), botName: z.string(), childRunId: z.string(), files: z.array(z.string()),
   }),
   z.object({ type: z.literal('approval.requested'), approvalId: z.string(), subject: ApprovalSubject }),
-  z.object({ type: z.literal('approval.decided'), approvalId: z.string(), subject: ApprovalSubject, approved: z.boolean() }),
+  z.object({ type: z.literal('approval.decided'), approvalId: z.string(), subject: ApprovalSubject, approved: z.boolean(), answer: z.string().nullable().default(null) }),
   z.object({ type: z.literal('run.paused') }),
   z.object({ type: z.literal('run.resumed'), newComputer: z.boolean() }),
   z.object({ type: z.literal('run.stop_requested'), by: z.enum(['user', 'time limit', 'app exit']) }),
   z.object({ type: z.literal('run.finished'), status: RunStatus, reason: z.string().nullable() }),
   z.object({
     type: z.literal('config.changed'),
-    entity: z.enum(['bot', 'provider', 'computer', 'secret']),
+    entity: z.enum(['bot', 'provider', 'computer', 'secret', 'memory', 'price']),
     entityId: z.string(),
     action: z.enum(['created', 'updated', 'deleted', 'reset']),
     detail: z.unknown(),
@@ -92,6 +97,9 @@ export type Run = {
   startedAt: string
   finishedAt: string | null
 }
+
+/** A fact a bot keeps between runs. */
+export type Memory = { key: string; value: string; updatedAt: string }
 
 export type VerifyResult = { ok: true; count: number } | { ok: false; seq: number; problem: string }
 

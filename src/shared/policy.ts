@@ -37,6 +37,8 @@ export const ApprovalSubject = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('network'), host: z.string() }),
   z.object({ kind: z.literal('secret'), name: z.string(), host: z.string() }),
   z.object({ kind: z.literal('step'), stepId: z.string(), message: z.string() }),
+  /** Approving a question means answering it. */
+  z.object({ kind: z.literal('question'), stepId: z.string(), message: z.string() }),
 ])
 export type ApprovalSubject = z.infer<typeof ApprovalSubject>
 
@@ -44,4 +46,4 @@ export type ApprovalSubject = z.infer<typeof ApprovalSubject>
 export const ApprovalStatus = z.enum(['pending', 'approved', 'denied', 'used', 'cancelled'])
 export type ApprovalStatus = z.infer<typeof ApprovalStatus>
 
-export type Approval = { id: string; runId: string; subject: ApprovalSubject; status: ApprovalStatus; createdAt: string }
+export type Approval = { id: string; runId: string; subject: ApprovalSubject; status: ApprovalStatus; answer: string | null; createdAt: string }

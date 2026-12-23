@@ -98,3 +98,18 @@ export function readHttpOutput(output: string): { output: string; status: string
   const at = output.lastIndexOf(STATUS_MARK)
   return at < 0 ? { output, status: '0' } : { output: output.slice(0, at), status: output.slice(at + STATUS_MARK.length).trim() }
 }
+
+/** Reads a value out of JSON by a path like `items[0].name`. An empty path gives the whole document. */
+export function pick(source: string, path: string): StepResult {
+  let value: unknown
+  try {
+    value = JSON.parse(source)
+  } catch {
+    return failed('the source is not valid JSON')
+  }
+  for (const key of path.match(/[^.[\]]+/g) ?? []) {
+    if (typeof value !== 'object' || value === null || !Object.hasOwn(value, key)) return failed(`there is no ${key} in the JSON at ${path}`)
+    value = (value as Record<string, unknown>)[key]
+  }
+  return succeeded(typeof value === 'string' ? value : JSON.stringify(value))
+}

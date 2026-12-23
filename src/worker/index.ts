@@ -8,7 +8,7 @@ const FLUSH_MS = 40
 
 const abort = new AbortController()
 const pendingLogs = new Map<number, (event: WorkerEvent) => void>()
-const pendingArtifacts = new Map<number, (message: string) => void>()
+const pendingRequests = new Map<number, (message: string) => void>()
 const pendingGates = new Map<number, (verdict: GateVerdict) => void>()
 let nextId = 1
 let buffered: Delta[] = []
@@ -46,11 +46,11 @@ async function start(message: WorkerStart): Promise<void> {
           pendingLogs.set(id, resolve)
           send({ type: 'audit', id, event, ...(image !== undefined && { image }) })
         }),
-      saveArtifact: (path) =>
+      host: (request) =>
         new Promise((resolve) => {
           const id = nextId++
-          pendingArtifacts.set(id, resolve)
-          send({ type: 'artifact', id, path })
+          pendingRequests.set(id, resolve)
+          send({ type: 'host', id, request })
         }),
       gate: (request) =>
         new Promise((resolve) => {
@@ -72,9 +72,9 @@ process.parentPort.on('message', ({ data }: { data: ToWorker }) => {
   else if (data.type === 'logged') {
     pendingLogs.get(data.id)?.(data.event)
     pendingLogs.delete(data.id)
-  } else if (data.type === 'artifact') {
-    pendingArtifacts.get(data.id)?.(data.message)
-    pendingArtifacts.delete(data.id)
+  } else if (data.type === 'host') {
+    pendingRequests.get(data.id)?.(data.message)
+    pendingRequests.delete(data.id)
   } else {
     pendingGates.get(data.id)?.(data.verdict)
     pendingGates.delete(data.id)

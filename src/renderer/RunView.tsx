@@ -1,5 +1,6 @@
 import { useContext, useEffect, useState } from 'react'
 import type { AuditRecord, Run } from '../shared/events.ts'
+import { formatCost } from '../shared/model.ts'
 import type { Approval } from '../shared/policy.ts'
 import { call, onRunUpdate } from './api.ts'
 import { describeCall } from './describe.ts'
@@ -83,6 +84,11 @@ export function RunView({ run, approvals }: { run: Run; approvals: Approval[] })
             Started by a handoff
           </button>
         )}
+        <Totals records={records} />
+        <span className="spacer" />
+        <button disabled={busy} onClick={() => void act(async () => void (await call('runs:export', run.id)))}>
+          Export log
+        </button>
         {(run.status === 'running' || run.status === 'waiting') && (
           <button
             className="danger"
@@ -101,10 +107,29 @@ export function RunView({ run, approvals }: { run: Run; approvals: Approval[] })
       {sites.length > 1 && <SitesCard approvals={sites} />}
       {pending
         .filter((approval) => sites.length < 2 || !sites.includes(approval))
-        .map((approval) => (
-          <ApprovalCard key={approval.id} approval={approval} />
-        ))}
+        .map((approval) =>
+          approval.subject.kind === 'question' ? (
+            <QuestionCard key={approval.id} approval={approval} />
+          ) : (
+            <ApprovalCard key={approval.id} approval={approval} />
+          ),
+        )}
     </div>
+  )
+}
+
+function Totals({ records }: { records: AuditRecord[] }) {
+  const results = records.flatMap(({ event }) => (event.type === 'model.result' ? [event] : []))
+  const started = records.find(({ event }) => event.type === 'run.started')?.event
+  const tokens = results.reduce((sum, { usage }) => sum + (usage?.totalTokens ?? 0), 0)
+  const cost = results.reduce((sum, { costUsd }) => sum + (costUsd ?? 0), 0)
+  const unpriced = results.some(({ usage, costUsd }) => usage !== null && costUsd === null)
+  return (
+    <span className="hint" aria-label="Totals">
+      {started?.type === 'run.started' && started.trigger === 'schedule' && 'Scheduled · '}
+      {results.length} model {results.length === 1 ? 'call' : 'calls'} · {tokens.toLocaleString()} tokens
+      {tokens > 0 && ` · ${unpriced ? (cost > 0 ? `at least ${formatCost(cost)}` : 'cost unknown') : `about ${formatCost(cost)}`}`}
+    </span>
   )
 }
 
@@ -188,6 +213,35 @@ function SitesCard({ approvals }: { approvals: Approval[] }) {
         Allow selected
       </button>
     </section>
+  )
+}
+
+function QuestionCard({ approval }: { approval: Approval }) {
+  const { busy, error, run: act } = useAction()
+  const [answer, setAnswer] = useState('')
+  const decide = (approved: boolean) =>
+    act(async () => void (await call('approvals:decide', { id: approval.id, approved, ...(approved && { answer }) })))
+  return (
+    <form
+      className="approval"
+      aria-label="Question"
+      onSubmit={(event) => {
+        event.preventDefault()
+        void decide(true)
+      }}
+    >
+      <div className="approval-text">
+        <strong className="prose">{approval.subject.kind === 'question' && approval.subject.message}</strong>
+        <textarea aria-label="Your answer" rows={2} autoFocus value={answer} onChange={(event) => setAnswer(event.target.value)} />
+        <ErrorNote message={error} />
+      </div>
+      <button type="button" disabled={busy} onClick={() => void decide(false)}>
+        Stop the run
+      </button>
+      <button className="primary" disabled={busy || !answer.trim()}>
+        Answer
+      </button>
+    </form>
   )
 }
 

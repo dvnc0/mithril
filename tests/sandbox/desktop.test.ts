@@ -25,7 +25,7 @@ const sh = async (command: string) => (await runtime.exec(box, command, { timeou
 const use = async (name: 'browser' | 'computer', input: object) => {
   const tools = createTools(
     ['browser', 'computer'],
-    { exec: (command, options) => runtime.exec(box, command, options), saveArtifact: async () => '', onDelta: () => {}, signal: new AbortController().signal },
+    { exec: (command, options) => runtime.exec(box, command, options), host: async () => '', onDelta: () => {}, signal: new AbortController().signal },
     new Map(),
   )
   return (tools.find((tool) => tool.name === name) as InvokableTool<unknown, unknown>).invoke(input)
