@@ -1,0 +1,177 @@
+import { useCallback, useEffect, useState } from 'react'
+import type { Bot } from '../shared/bot.ts'
+import type { Run, VerifyResult } from '../shared/events.ts'
+import type { SystemStatus } from '../shared/ipc.ts'
+import type { Provider } from '../shared/provider.ts'
+import { call, onRunUpdate } from './api.ts'
+import { BotView, RunList } from './BotView.tsx'
+import { ProvidersView } from './ProvidersView.tsx'
+import { RunView } from './RunView.tsx'
+import { ErrorNote, useAction } from './ui.tsx'
+
+type View = { page: 'bot'; id: string | null } | { page: 'runs'; runId: string | null } | { page: 'providers' }
+
+export function App() {
+  const [bots, setBots] = useState<Bot[]>([])
+  const [providers, setProviders] = useState<Provider[]>([])
+  const [runs, setRuns] = useState<Run[]>([])
+  const [status, setStatus] = useState<SystemStatus | null>(null)
+  const [view, setView] = useState<View | null>(null)
+  const { error, run: act } = useAction()
+
+  const refreshBots = useCallback(async () => setBots(await call('bots:list')), [])
+  const refreshProviders = useCallback(async () => setProviders(await call('providers:list')), [])
+  const refreshStatus = useCallback(async () => setStatus(await call('system:status')), [])
+
+  useEffect(() => {
+    const unsubscribe = onRunUpdate((update) => {
+      if (update.type !== 'run') return
+      setRuns((current) =>
+        current.some((run) => run.id === update.run.id)
+          ? current.map((run) => (run.id === update.run.id ? update.run : run))
+          : [update.run, ...current],
+      )
+    })
+    void act(async () => {
+      const [botList, providerList, runList] = await Promise.all([call('bots:list'), call('providers:list'), call('runs:list')])
+      setBots(botList)
+      setProviders(providerList)
+      setRuns(runList)
+      setView(providerList.length === 0 ? { page: 'providers' } : { page: 'bot', id: botList[0]?.id ?? null })
+      await refreshStatus()
+    })
+    return unsubscribe
+  }, [])
+
+  const activeBot = view?.page === 'bot' ? (bots.find((bot) => bot.id === view.id) ?? null) : null
+  const ready = status !== null && status.docker.ok && status.imageReady
+
+  return (
+    <div className="app">
+      <aside>
+        <div className="brand">Mithril</div>
+        <div className="side-head">
+          <h2>Bots</h2>
+          <button aria-label="New bot" disabled={providers.length === 0} onClick={() => setView({ page: 'bot', id: null })}>
+            New
+          </button>
+        </div>
+        <nav>
+          {bots.map((bot) => (
+            <button
+              key={bot.id}
+              aria-current={view?.page === 'bot' && view.id === bot.id ? 'page' : undefined}
+              onClick={() => setView({ page: 'bot', id: bot.id })}
+            >
+              <span className="clip">{bot.config.name}</span>
+              {runs.some((run) => run.botId === bot.id && run.status === 'running') && <span className="dot" title="Running" />}
+            </button>
+          ))}
+        </nav>
+        <nav className="side-foot">
+          <button aria-current={view?.page === 'runs' ? 'page' : undefined} onClick={() => setView({ page: 'runs', runId: null })}>
+            Run history
+          </button>
+          <button aria-current={view?.page === 'providers' ? 'page' : undefined} onClick={() => setView({ page: 'providers' })}>
+            Providers
+          </button>
+        </nav>
+      </aside>
+      <main>
+        <ErrorNote message={error} />
+        {status && <SetupNotice status={status} onRefresh={refreshStatus} />}
+        {view?.page === 'providers' && <ProvidersView providers={providers} onChanged={refreshProviders} />}
+        {view?.page === 'runs' && (
+          <HistoryView runs={runs} runId={view.runId} onOpen={(runId) => setView({ page: 'runs', runId })} />
+        )}
+        {view?.page === 'bot' && (
+          <BotView
+            key={view.id ?? 'new'}
+            bot={activeBot}
+            providers={providers}
+            runs={runs.filter((run) => run.botId === view.id)}
+            ready={ready}
+            onSaved={(bot) => {
+              void refreshBots()
+              if (!view.id) {
+                setBots((current) => [...current, bot])
+                setView({ page: 'bot', id: bot.id })
+              }
+            }}
+            onDeleted={() => {
+              setView({ page: 'bot', id: null })
+              void refreshBots()
+            }}
+          />
+        )}
+      </main>
+    </div>
+  )
+}
+
+function SetupNotice({ status, onRefresh }: { status: SystemStatus; onRefresh: () => Promise<void> }) {
+  const { busy, error, run } = useAction()
+  if (status.docker.ok && status.imageReady && status.vault.ok) return null
+  return (
+    <div className="notice">
+      {!status.docker.ok && <p>{status.docker.error} Bots need Docker to run.</p>}
+      {status.docker.ok && !status.imageReady && (
+        <p>
+          The bots’ computer image has not been built yet.{' '}
+          <button
+            disabled={busy}
+            onClick={() =>
+              void run(async () => {
+                await call('system:buildImage')
+                await onRefresh()
+              })
+            }
+          >
+            {busy ? 'Building… this can take a few minutes' : 'Build it'}
+          </button>
+        </p>
+      )}
+      {!status.vault.ok && <p>{status.vault.error}</p>}
+      <ErrorNote message={error} />
+      {!status.docker.ok && (
+        <button disabled={busy} onClick={() => void run(onRefresh)}>
+          Check again
+        </button>
+      )}
+    </div>
+  )
+}
+
+function HistoryView({ runs, runId, onOpen }: { runs: Run[]; runId: string | null; onOpen: (id: string | null) => void }) {
+  const [result, setResult] = useState<VerifyResult | null>(null)
+  const { busy, error, run: act } = useAction()
+  const selected = runs.find((run) => run.id === runId)
+  if (selected) {
+    return (
+      <>
+        <header className="page-head">
+          <h1>{selected.botName}</h1>
+          <button onClick={() => onOpen(null)}>All runs</button>
+        </header>
+        <RunView key={selected.id} run={selected} />
+      </>
+    )
+  }
+  return (
+    <>
+      <header className="page-head">
+        <h1>Run history</h1>
+        <button disabled={busy} onClick={() => void act(async () => setResult(await call('audit:verify')))}>
+          Verify log
+        </button>
+      </header>
+      <ErrorNote message={error} />
+      {result && (
+        <p className={result.ok ? 'ok' : 'error'} role="status">
+          {result.ok ? `All ${result.count} log entries are intact.` : `Entry ${result.seq}: ${result.problem}.`}
+        </p>
+      )}
+      <RunList runs={runs} onOpen={(run) => onOpen(run.id)} />
+    </>
+  )
+}

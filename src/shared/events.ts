@@ -1,0 +1,69 @@
+import { z } from 'zod'
+import { BotConfig } from './bot.ts'
+
+export const RunStatus = z.enum(['running', 'completed', 'stopped', 'limit', 'failed', 'interrupted'])
+export type RunStatus = z.infer<typeof RunStatus>
+
+const Usage = z.object({ inputTokens: z.number(), outputTokens: z.number(), totalTokens: z.number() })
+
+/** Events the agent worker may report. Everything else is written by the main process itself. */
+export const WorkerEvent = z.discriminatedUnion('type', [
+  z.object({ type: z.literal('model.call'), modelId: z.string() }),
+  z.object({
+    type: z.literal('model.result'),
+    text: z.string(),
+    stopReason: z.string().nullable(),
+    usage: Usage.nullable(),
+    durationMs: z.number(),
+    error: z.string().nullable(),
+  }),
+  z.object({ type: z.literal('tool.call'), toolUseId: z.string(), name: z.string(), input: z.unknown() }),
+  z.object({
+    type: z.literal('tool.result'),
+    toolUseId: z.string(),
+    name: z.string(),
+    status: z.enum(['success', 'error']),
+    output: z.string(),
+    durationMs: z.number(),
+  }),
+])
+export type WorkerEvent = z.infer<typeof WorkerEvent>
+
+export const AuditEvent = z.discriminatedUnion('type', [
+  ...WorkerEvent.options,
+  z.object({ type: z.literal('run.started'), botId: z.string(), config: BotConfig, task: z.string() }),
+  z.object({ type: z.literal('sandbox.started'), container: z.string(), image: z.string() }),
+  z.object({ type: z.literal('run.stop_requested'), by: z.enum(['user', 'time limit', 'app exit']) }),
+  z.object({ type: z.literal('run.finished'), status: RunStatus, reason: z.string().nullable() }),
+  z.object({
+    type: z.literal('config.changed'),
+    entity: z.enum(['bot', 'provider', 'computer']),
+    entityId: z.string(),
+    action: z.enum(['created', 'updated', 'deleted', 'reset']),
+    detail: z.unknown(),
+  }),
+])
+export type AuditEvent = z.infer<typeof AuditEvent>
+
+export type AuditRecord = { seq: number; runId: string | null; ts: string; event: AuditEvent }
+
+export type Run = {
+  id: string
+  botId: string
+  botName: string
+  task: string
+  status: RunStatus
+  reason: string | null
+  startedAt: string
+  finishedAt: string | null
+}
+
+export type VerifyResult = { ok: true; count: number } | { ok: false; seq: number; problem: string }
+
+/** Live text that is shown while streaming but not audited; the finished text is. */
+export type Delta = { kind: 'text'; text: string } | { kind: 'output'; toolUseId: string; text: string }
+
+export type RunUpdate =
+  | { type: 'record'; record: AuditRecord }
+  | { type: 'delta'; runId: string; delta: Delta }
+  | { type: 'run'; run: Run }

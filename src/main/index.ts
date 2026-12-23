@@ -1,0 +1,179 @@
+import { createHash } from 'node:crypto'
+import { chmodSync } from 'node:fs'
+import { join } from 'node:path'
+import { pathToFileURL } from 'node:url'
+import { app, BrowserWindow, session, utilityProcess } from 'electron'
+import { DockerRuntime } from '../sandbox/docker.ts'
+import { errorMessage } from '../shared/errors.ts'
+import { registerIpc } from './ipc.ts'
+import { fetchModels } from './models.ts'
+import { RunManager, type SpawnWorker } from './runs.ts'
+import { Store } from './store.ts'
+import { decryptSecret, encryptSecret, vaultProblem } from './vault.ts'
+
+const devUrl = app.isPackaged ? undefined : process.env['ELECTRON_RENDERER_URL']
+const pageUrl = devUrl ?? pathToFileURL(join(import.meta.dirname, '../renderer/index.html')).href
+
+/** The worker gets only what the docker client needs, not the user's whole environment. */
+const WORKER_ENV = ['PATH', 'HOME', 'XDG_RUNTIME_DIR', 'DOCKER_HOST', 'DOCKER_CONTEXT', 'DOCKER_CONFIG', 'NODE_EXTRA_CA_CERTS']
+
+const spawnWorker: SpawnWorker = ({ onMessage, onExit }) => {
+  const env = Object.fromEntries(
+    WORKER_ENV.flatMap((name) => (process.env[name] === undefined ? [] : [[name, process.env[name]]])),
+  )
+  const child = utilityProcess.fork(join(import.meta.dirname, 'worker.js'), [], { env, serviceName: 'mithril-agent' })
+  child.on('message', onMessage)
+  child.on('exit', onExit)
+  return { send: (message) => child.postMessage(message), kill: () => void child.kill() }
+}
+
+function createWindow(): BrowserWindow {
+  const window = new BrowserWindow({
+    width: 1280,
+    height: 840,
+    minWidth: 860,
+    minHeight: 560,
+    title: 'Mithril',
+    backgroundColor: '#12171a',
+    autoHideMenuBar: true,
+    webPreferences: {
+      preload: join(import.meta.dirname, '../preload/index.cjs'),
+      contextIsolation: true,
+      sandbox: true,
+      nodeIntegration: false,
+    },
+  })
+  window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
+  window.webContents.on('will-navigate', (event) => {
+    // Reloading the app's own page is fine (hot reload does this); going anywhere else is not.
+    if (new URL(event.url).href !== new URL(pageUrl).href) event.preventDefault()
+  })
+  void window.loadURL(pageUrl)
+  return window
+}
+
+async function main(): Promise<void> {
+  await app.whenReady()
+  session.defaultSession.setPermissionRequestHandler((_contents, _permission, callback) => callback(false))
+
+  const dataDir = app.getPath('userData')
+  const dbPath = join(dataDir, 'mithril.db')
+  const store = new Store(dbPath)
+  chmodSync(dbPath, 0o600)
+  const sandbox = new DockerRuntime(createHash('sha256').update(dataDir).digest('hex').slice(0, 8))
+
+  let window: BrowserWindow | null = null
+  const apiKeyFor = async (providerId: string): Promise<string | null> => {
+    const encrypted = store.getProvider(providerId)?.keyEnc
+    return encrypted ? decryptSecret(encrypted) : null
+  }
+  const runs = new RunManager({
+    store,
+    sandbox,
+    spawnWorker,
+    apiKeyFor,
+    publish: (update) => {
+      if (window && !window.isDestroyed()) window.webContents.send('run:update', update)
+    },
+  })
+  runs.recover()
+  const cleanup = sandbox
+    .removeOrphans()
+    .catch((error: unknown) => console.error('Could not clean up old containers:', errorMessage(error)))
+
+  registerIpc(
+    {
+      'bots:list': () => store.listBots(),
+      'bots:save': ({ id, config }) => {
+        if (!store.getProvider(config.model.providerId)) throw new Error('Choose a provider')
+        return store.saveBot(id, config)
+      },
+      'bots:delete': (id) =>
+        runs.whileIdle(id, async () => {
+          await sandbox.resetWorkspace(id)
+          store.deleteBot(id)
+          return null
+        }),
+      'bots:resetComputer': (id) =>
+        runs.whileIdle(id, async () => {
+          store.append(null, { type: 'config.changed', entity: 'computer', entityId: id, action: 'reset', detail: null })
+          await sandbox.resetWorkspace(id)
+          return null
+        }),
+      'providers:list': () => store.listProviders(),
+      'providers:save': async ({ id, apiKey, ...rest }) => {
+        const existing = id ? store.getProvider(id) : null
+        const keyEnc = apiKey === undefined ? (existing?.keyEnc ?? null) : apiKey === null ? null : await encryptSecret(apiKey)
+        return store.saveProvider(id, { ...rest, keyEnc })
+      },
+      'providers:delete': (id) => {
+        const user = store.listBots().find((bot) => bot.config.model.providerId === id)
+        if (user) throw new Error(`"${user.config.name}" still uses this provider`)
+        store.deleteProvider(id)
+        return null
+      },
+      'providers:models': async (id) => {
+        const provider = store.getProvider(id)
+        if (!provider) throw new Error('That provider no longer exists')
+        return fetchModels(provider.baseUrl, await apiKeyFor(id))
+      },
+      'runs:list': () => store.listRuns(),
+      'runs:events': (id) => store.runEvents(id),
+      'runs:start': async ({ botId, task }) => {
+        await cleanup
+        const bot = store.getBot(botId)
+        if (!bot) throw new Error('That bot no longer exists')
+        return runs.start(bot, task)
+      },
+      'runs:stop': async (id) => {
+        await runs.stop(id)
+        return null
+      },
+      'audit:verify': () => store.verify(),
+      'system:status': async () => {
+        const dockerProblem = await sandbox.problem()
+        const keyringProblem = await vaultProblem()
+        return {
+          docker: dockerProblem ? { ok: false, error: dockerProblem } : { ok: true },
+          imageReady: dockerProblem ? false : await sandbox.imageReady(),
+          vault: keyringProblem ? { ok: false, error: keyringProblem } : { ok: true },
+        }
+      },
+      'system:buildImage': async () => {
+        await sandbox.buildImage(join(app.getAppPath(), 'sandbox-image'))
+        return null
+      },
+    },
+    ({ senderFrame }) => {
+      if (!window || senderFrame !== window.webContents.mainFrame) return false
+      return devUrl ? new URL(senderFrame.url).origin === new URL(devUrl).origin : senderFrame.url.split('#')[0] === pageUrl
+    },
+  )
+
+  window = createWindow()
+  app.on('second-instance', () => {
+    if (window?.isMinimized()) window.restore()
+    window?.focus()
+  })
+  app.on('window-all-closed', () => app.quit())
+
+  let readyToQuit = false
+  app.on('before-quit', (event) => {
+    if (readyToQuit) return
+    event.preventDefault()
+    void runs.stopAll().finally(() => {
+      readyToQuit = true
+      store.close()
+      app.quit()
+    })
+  })
+}
+
+if (app.requestSingleInstanceLock()) {
+  main().catch((error: unknown) => {
+    console.error('Mithril failed to start:', error)
+    app.exit(1)
+  })
+} else {
+  app.quit()
+}

@@ -1,0 +1,261 @@
+# Spec: Mithril
+
+Status: approved 2026-12-23 · Milestone 1 built
+
+## Objective
+
+A desktop app for building and running isolated AI bots. Each bot owns its workflow and its own
+computer: a sandboxed Linux desktop with a browser, shell, and filesystem. Bots do not share state.
+The only path between two bots is an explicit handoff.
+
+User: one person, on Linux. Other platforms should not be ruled out, but get no work in v1.
+
+### Decisions made
+
+| Topic | Decision |
+|---|---|
+| Isolation | Hardened Docker container per bot, behind a `SandboxRuntime` interface so a microVM backend can be added |
+| Bot kinds | `agent` (freeform: the LLM picks the steps) and `workflow` (a graph, including handoffs to other bots). Both are first-class |
+| Approvals | Per-bot policy: `allow`, `ask`, or `deny` per capability |
+| Agent engine | Strands Agents TS SDK |
+
+### Assumptions (correct any that are wrong)
+
+1. "OpenAPI AI providers" means OpenAI-compatible APIs (Azure, OpenRouter, Fireworks, custom base URL).
+2. Single user, no accounts, no cloud backend, no telemetry leaving the machine.
+3. Bots run only while the app is running. v1 triggers are manual and scheduled.
+4. A bot's workspace persists between runs. "Reset computer" wipes it.
+
+## Tech Stack
+
+TypeScript (strict), pnpm, Electron 45, electron-vite 6, React, `@xyflow/react` 13 (builder),
+`@strands-agents/sdk` 1.29 (pinned exactly: its routing API is marked provisional), Zod 4,
+Node's built-in `node:sqlite`, the `docker` CLI, noVNC (live desktop view), Vitest, Playwright.
+
+## Architecture
+
+```
+Renderer (React, sandboxed, no Node)
+   │ typed, Zod-validated IPC
+Main process: bot store · vault · audit store · approvals · scheduler
+   │ process messages                         │ docker CLI
+Run worker (utilityProcess, one per run)      │
+   Strands Agent or Graph + tools             │
+   │ docker exec                              │
+Bot container (--network none) ◄──────────────┘
+   Xvfb + window manager + VNC · Chromium · shell · /workspace
+   │ /run/mithril/egress.sock  (the only way out)
+Egress proxy (host, one per bot): allowlist · secret injection · audit
+```
+
+The agent loop runs on the host, outside the container. A compromised sandbox therefore has no
+access to the loop, the policy, the audit log, or provider keys.
+
+### Sandbox
+
+- Flags: `--network none --cap-drop ALL --security-opt no-new-privileges --read-only`, non-root,
+  custom seccomp profile, CPU/memory/PID limits, tmpfs for `/tmp`, one named volume at `/workspace`.
+- Never mounted: the Docker socket, host home, or any host path except the bot's own socket directory.
+- Processes inside use a loopback forwarder to the egress socket. VNC also uses a Unix socket, so no
+  ports are published.
+- Tools: `shell`, `file_*`, `computer` (screenshot, click, type, key, scroll), `browser`
+  (Playwright over CDP in the same visible Chromium), `save_artifact`.
+
+Validated in a spike: a container with these restrictions (default seccomp) cannot open direct
+connections (`ENETUNREACH`), but reaches the host proxy through the mounted socket.
+
+### Secrets
+
+The LLM and the sandbox see only a placeholder such as `mst_7f3a…`, never the value.
+
+1. Values are encrypted with Electron's async `safeStorage` API. If Linux has no keyring and Electron falls back
+   to `basic_text`, Mithril refuses to store secrets instead of storing them weakly.
+2. Each secret is bound to allowed hosts and granted to specific bots.
+3. The bot uses the placeholder normally, e.g. `curl -H "Authorization: Bearer $GITHUB_TOKEN"`.
+4. The egress proxy substitutes the real value only in request headers, and only for a bound host.
+   A placeholder sent to any other host is blocked and audited.
+5. Known secret values are redacted from responses, tool results, and logs.
+
+TLS is intercepted (per-bot CA) only for hosts with a bound secret. Other allowed hosts are tunnelled,
+and only host and byte counts are logged.
+
+**Known limit:** website logins need the real value typed into a page. A host-side `fill_secret` tool
+does this without showing the LLM the value, and only on a bound origin, but the value then exists
+inside that container's browser. It defaults to `ask`. Prefer API tokens.
+
+### Egress policy
+
+Default deny with a per-bot domain allowlist; unknown domains follow the bot's `network.newDomain`
+policy. Private, loopback, and link-local addresses are always blocked after DNS resolution, so a bot
+cannot reach the LAN or host services. "Allow all public" is an explicit per-bot option.
+
+### Providers and routing
+
+- One provider form: preset (OpenAI, Azure, OpenRouter, Fireworks, custom), base URL, key, extra
+  headers, Chat Completions or Responses, with a "Test connection" button.
+- Each model records capabilities (tools, vision, context size) and price. Saving a bot that uses
+  `computer` with a non-vision model is an error.
+- Routing per bot: `single`, `fallback`, `classifier` (a cheap model picks), or `rules` (e.g. a vision
+  model when screenshots are present). Workflow steps can override it. The first three use
+  Strands' `ModelRouter`; `rules` is a custom `RoutingStrategy`.
+- Per-run limits on steps, tokens, cost, and time.
+
+### Bot definition
+
+One Zod schema is the source of truth. The form, the YAML/JSON import, and the canvas all edit the
+same document, so switching views loses nothing.
+
+```yaml
+schemaVersion: 1
+name: release-notes
+kind: workflow            # or: agent
+models: { strategy: fallback, candidates: [openrouter/model-a, azure/model-b] }
+sandbox: { memoryMb: 4096, cpus: 2 }
+network: { allow: [api.github.com] }
+secrets: [GITHUB_TOKEN]   # names only; values never appear in config
+policy: { shell: allow, secrets.use: ask, network.newDomain: ask, files.export: ask }
+limits: { maxSteps: 60, maxCostUsd: 2 }
+workflow:
+  nodes:
+    - { id: fetch, type: agent, prompt: "Collect PRs merged since the last tag" }
+    - { id: check, type: approval, message: "Publish these notes?" }
+    - { id: publish, type: handoff, bot: publisher, input: { notes: "{{fetch.output}}" } }
+  edges: [[fetch, check], [check, publish]]
+```
+
+- **Node types:** `agent`, `shell`, `http`, `condition`, `loop`, `approval`, `file`, `handoff`.
+- **Handoff:** the target bot runs in its own sandbox with its own secrets and policy. Only declared
+  inputs and files cross, and both sides are audited. Handoff cycles are rejected at save time.
+- **Conditions** use a small expression language, never `eval`.
+- **Import is untrusted input:** it is validated, then shown as a review of requested domains, secrets,
+  and `allow` policies. Nothing is granted until confirmed.
+
+### Files
+
+Uploads are copied into `/workspace/uploads`. Files the bot publishes with `save_artifact` appear in the
+run's Artifacts panel. Copying one to the host follows `files.export`. Paths and symlinks are resolved
+and checked, so a bot cannot read or write outside its workspace.
+
+### Audit and tracing
+
+- Append-only SQLite events: run, step, model call (model, tokens, cost, routing reason), tool call
+  (arguments, result, duration), approval, secret use (name and host only), network request, file
+  transfer, and config change.
+- Each event stores the hash of the previous one; "Verify log" detects edits. This is tamper-evident,
+  not tamper-proof: someone controlling the host account could rebuild the chain.
+- Screenshots and large outputs are stored as content-addressed blobs.
+- UI: run timeline with nested spans, per-step screenshots, filters, JSONL export.
+- If an audit write fails, the run stops.
+
+### Screens
+
+Bots · Bot editor (Form / Canvas / YAML tabs) · Live run (desktop, transcript, approvals, stop,
+take control) · Runs and audit · Secrets · Providers
+
+## Commands
+
+```
+Dev:        pnpm dev
+Build:      pnpm build
+Typecheck:  pnpm typecheck
+Lint:       pnpm lint
+Unit:       pnpm test
+Sandbox:    pnpm test:sandbox      # needs Docker
+E2E:        pnpm test:e2e
+Image:      pnpm sandbox:build
+```
+
+## Project Structure
+
+```
+src/shared/     Zod schemas, IPC contract, event types
+src/main/       bots, vault, audit, approvals, scheduler, IPC handlers
+src/worker/     Strands agent/graph compiler, tools, routing
+src/egress/     proxy, allowlist, secret substitution
+src/sandbox/    SandboxRuntime interface, Docker implementation
+src/preload/    contextBridge API
+src/renderer/   React UI
+sandbox-image/  Dockerfile, seccomp profile, entrypoint
+tests/          sandbox/ and e2e/ (unit tests sit beside source)
+```
+
+## Code Style
+
+Named exports, no `any`, types inferred from Zod, validation at every process boundary, expected
+failures returned as values.
+
+```ts
+export const SecretBinding = z.object({
+  name: z.string().regex(/^[A-Z][A-Z0-9_]*$/),
+  hosts: z.array(Hostname).min(1),
+})
+export type SecretBinding = z.infer<typeof SecretBinding>
+
+export function canInject(binding: SecretBinding, host: string): boolean {
+  return binding.hosts.includes(host.toLowerCase())
+}
+```
+
+## Testing Strategy
+
+- **Unit:** schema, policy, routing, expression language, redaction, hash chain, graph compiler.
+- **Sandbox (real Docker):** escape and egress attempts, cross-bot access, secret leakage, limits.
+- **E2E (Playwright + Electron):** a mock OpenAI-compatible server makes runs deterministic and free.
+- Security controls are written test-first. Each needs a test that fails when the control is removed.
+
+## Boundaries
+
+- **Always:** validate IPC and imports; audit before acting; keep `contextIsolation` and renderer
+  `sandbox` on; run typecheck, lint, and tests before calling a task done.
+- **Ask first:** new runtime dependencies, bot schema changes after v1, any loosening of sandbox flags.
+- **Never:** put secret values in config, logs, prompts, container env, or process arguments; mount the
+  Docker socket or host home; publish container ports; run bot commands on the host.
+
+## Success Criteria
+
+1. A new freeform bot can be created from the form and be running in under a minute, once the image is built.
+2. The same bot round-trips Form → YAML → Canvas → Form without changes.
+3. Two bots running at once cannot see each other's files, processes, or network.
+4. A bot makes an authenticated API call while its secret value appears nowhere in the container's
+   environment or filesystem, the model traffic, SQLite, or the logs (checked by searching for a canary value).
+5. Requests to unlisted domains, the LAN, and `169.254.169.254` fail and are audited.
+6. A bot completes a task in the visible browser, and the user can watch and take control.
+7. When the primary provider returns errors, the run continues on the fallback and the timeline says why.
+8. An `ask` action pauses the run, survives an app restart, and resumes on approval.
+9. A workflow hands off to a second bot, and the audit log links both runs.
+10. Editing any audit row makes "Verify log" fail and identify the row.
+
+## Build Order
+
+Each milestone ends in something runnable.
+
+1. **Walking skeleton:** app shell, bot schema, one provider, Docker sandbox with shell, streamed run, audit events.
+2. **Security core:** egress proxy, allowlist, vault, secret injection, policy and approvals.
+3. **Computer:** desktop image, live view, `computer` and `browser` tools, uploads and artifacts.
+4. **Builder:** form, YAML import/export with review, canvas, graph compiler, handoffs.
+5. **Operations:** routing strategies, limits and cost, schedules, timeline UI, log verification.
+
+### Milestone 1 notes
+
+- `node:sqlite` replaced better-sqlite3 (no native rebuild), and the `docker` CLI replaced dockerode.
+- Mithril runs `docker exec` itself instead of using Strands' `DockerSandbox`, because cancelling that
+  kills only the host-side client and leaves the command running in the container.
+- Strands agents are always created with `sandbox: false`; otherwise its default tools could run on the host.
+- E2E tests attach over DevTools because Playwright's Electron launcher forces the insecure password store.
+- Workspace volumes have no disk quota: Docker's default volume driver cannot enforce one.
+
+## Risks
+
+| Risk | Mitigation |
+|---|---|
+| Docker shares the host kernel | Hardened flags now; microVM backend behind `SandboxRuntime` later |
+| Chromium's own sandbox conflicts with dropped capabilities | Custom seccomp profile that permits user namespaces; settle this at the start of milestone 3 |
+| Web pages can prompt-inject a bot | Assume it happens: egress, secret, and export controls sit outside the LLM |
+| A bot can leak data to a domain it is allowed to use | Narrow allowlists and audit; cannot be fully prevented |
+| Clients that pin certificates or need UDP will fail | Documented; such hosts work only without secret injection, and UDP is unsupported |
+| Strands API changes | Exact pin, and all use confined to `src/worker` |
+
+## Out of Scope for v1
+
+MicroVM backend, macOS/Windows, installers and auto-update, multi-user, bot marketplace, webhook
+triggers, running while the app is closed.

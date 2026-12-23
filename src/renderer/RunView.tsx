@@ -1,0 +1,68 @@
+import { useEffect, useState } from 'react'
+import type { AuditRecord, Run } from '../shared/events.ts'
+import { call, onRunUpdate } from './api.ts'
+import { NO_LIVE_TEXT, Timeline, type LiveText } from './Timeline.tsx'
+import { ErrorNote, StatusBadge, useAction } from './ui.tsx'
+
+export function RunView({ run }: { run: Run }) {
+  const [records, setRecords] = useState<AuditRecord[]>([])
+  const [live, setLive] = useState<LiveText>(NO_LIVE_TEXT)
+  const { busy, error, run: act } = useAction()
+
+  useEffect(() => {
+    let current = true
+    const add = (incoming: AuditRecord[]) =>
+      setRecords((existing) => {
+        const bySeq = new Map([...existing, ...incoming].map((record) => [record.seq, record]))
+        return [...bySeq.values()].sort((a, b) => a.seq - b.seq)
+      })
+    const unsubscribe = onRunUpdate((update) => {
+      if (update.type === 'record' && update.record.runId === run.id) {
+        add([update.record])
+        if (update.record.event.type === 'model.result') setLive((previous) => ({ ...previous, text: '' }))
+      } else if (update.type === 'delta' && update.runId === run.id) {
+        const { delta } = update
+        setLive((previous) =>
+          delta.kind === 'text'
+            ? { ...previous, text: previous.text + delta.text }
+            : {
+                ...previous,
+                output: {
+                  ...previous.output,
+                  [delta.toolUseId]: ((previous.output[delta.toolUseId] ?? '') + delta.text).slice(-20_000),
+                },
+              },
+        )
+      }
+    })
+    void act(async () => {
+      const stored = await call('runs:events', run.id)
+      if (current) add(stored)
+    })
+    return () => {
+      current = false
+      unsubscribe()
+    }
+    // The parent remounts this component for each run.
+  }, [run.id])
+
+  return (
+    <div className="run">
+      <div className="run-bar">
+        <StatusBadge status={run.status} />
+        <span className="hint">{new Date(run.startedAt).toLocaleString()}</span>
+        {run.status === 'running' && (
+          <button
+            className="danger"
+            disabled={busy}
+            onClick={() => void act(async () => void (await call('runs:stop', run.id)))}
+          >
+            Stop
+          </button>
+        )}
+      </div>
+      <ErrorNote message={error} />
+      <Timeline records={records} live={live} />
+    </div>
+  )
+}

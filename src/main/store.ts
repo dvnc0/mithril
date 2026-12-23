@@ -1,0 +1,246 @@
+import { createHash, randomUUID } from 'node:crypto'
+import { DatabaseSync } from 'node:sqlite'
+import { BotConfig, type Bot } from '../shared/bot.ts'
+import { AuditEvent, RunStatus, type AuditRecord, type Run, type VerifyResult } from '../shared/events.ts'
+import type { Provider } from '../shared/provider.ts'
+
+const SCHEMA = `
+  CREATE TABLE IF NOT EXISTS bots (id TEXT PRIMARY KEY, config TEXT NOT NULL, updated_at TEXT NOT NULL) STRICT;
+  CREATE TABLE IF NOT EXISTS providers (
+    id TEXT PRIMARY KEY, name TEXT NOT NULL, base_url TEXT NOT NULL, api TEXT NOT NULL, key_enc BLOB
+  ) STRICT;
+  CREATE TABLE IF NOT EXISTS runs (
+    id TEXT PRIMARY KEY, bot_id TEXT NOT NULL, bot_name TEXT NOT NULL, task TEXT NOT NULL,
+    status TEXT NOT NULL, reason TEXT, started_at TEXT NOT NULL, finished_at TEXT
+  ) STRICT;
+  CREATE TABLE IF NOT EXISTS audit (
+    seq INTEGER PRIMARY KEY, run_id TEXT, ts TEXT NOT NULL, event TEXT NOT NULL, hash TEXT NOT NULL
+  ) STRICT;
+  CREATE INDEX IF NOT EXISTS audit_run ON audit (run_id, seq);
+  CREATE TABLE IF NOT EXISTS audit_head (
+    id INTEGER PRIMARY KEY CHECK (id = 1), seq INTEGER NOT NULL, hash TEXT NOT NULL
+  ) STRICT;
+  INSERT OR IGNORE INTO audit_head VALUES (1, 0, '');
+  CREATE TRIGGER IF NOT EXISTS audit_no_update BEFORE UPDATE ON audit
+    BEGIN SELECT RAISE(ABORT, 'audit log is append-only'); END;
+  CREATE TRIGGER IF NOT EXISTS audit_no_delete BEFORE DELETE ON audit
+    BEGIN SELECT RAISE(ABORT, 'audit log is append-only'); END;
+`
+
+type Row = Record<string, unknown>
+type StoredProvider = Omit<Provider, 'id' | 'hasKey'> & { keyEnc: Uint8Array | null }
+
+export class Store {
+  private readonly db: DatabaseSync
+
+  constructor(path: string) {
+    this.db = new DatabaseSync(path)
+    this.db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;')
+    this.db.exec(SCHEMA)
+  }
+
+  close(): void {
+    this.db.close()
+  }
+
+  transaction<T>(work: () => T): T {
+    this.db.exec('BEGIN IMMEDIATE')
+    try {
+      const result = work()
+      this.db.exec('COMMIT')
+      return result
+    } catch (error) {
+      this.db.exec('ROLLBACK')
+      throw error
+    }
+  }
+
+  listBots(): Bot[] {
+    return this.db.prepare('SELECT * FROM bots ORDER BY rowid').all().map(toBot)
+  }
+
+  getBot(id: string): Bot | null {
+    const row = this.db.prepare('SELECT * FROM bots WHERE id = ?').get(id)
+    return row ? toBot(row) : null
+  }
+
+  saveBot(id: string | undefined, config: BotConfig): Bot {
+    if (id !== undefined && !this.getBot(id)) throw new Error('That bot no longer exists')
+    const bot: Bot = { id: id ?? shortId(), config, updatedAt: new Date().toISOString() }
+    this.transaction(() => {
+      this.db
+        .prepare(
+          `INSERT INTO bots VALUES (?, ?, ?)
+           ON CONFLICT (id) DO UPDATE SET config = excluded.config, updated_at = excluded.updated_at`,
+        )
+        .run(bot.id, JSON.stringify(config), bot.updatedAt)
+      this.append(null, change('bot', bot.id, id ? 'updated' : 'created', config))
+    })
+    return bot
+  }
+
+  deleteBot(id: string): void {
+    this.transaction(() => {
+      this.db.prepare('DELETE FROM bots WHERE id = ?').run(id)
+      this.append(null, change('bot', id, 'deleted', null))
+    })
+  }
+
+  listProviders(): Provider[] {
+    return this.db.prepare('SELECT * FROM providers ORDER BY rowid').all().map(toProvider)
+  }
+
+  getProvider(id: string): (Provider & { keyEnc: Uint8Array | null }) | null {
+    const row = this.db.prepare('SELECT * FROM providers WHERE id = ?').get(id)
+    if (!row) return null
+    return { ...toProvider(row), keyEnc: row['key_enc'] instanceof Uint8Array ? row['key_enc'] : null }
+  }
+
+  saveProvider(id: string | undefined, provider: StoredProvider): Provider {
+    if (id !== undefined && !this.getProvider(id)) throw new Error('That provider no longer exists')
+    const providerId = id ?? shortId()
+    const { name, baseUrl, api, keyEnc } = provider
+    this.transaction(() => {
+      this.db
+        .prepare(
+          `INSERT INTO providers VALUES (?, ?, ?, ?, ?)
+           ON CONFLICT (id) DO UPDATE SET name = excluded.name, base_url = excluded.base_url,
+             api = excluded.api, key_enc = excluded.key_enc`,
+        )
+        .run(providerId, name, baseUrl, api, keyEnc)
+      const detail = { name, baseUrl, api, hasKey: keyEnc !== null }
+      this.append(null, change('provider', providerId, id ? 'updated' : 'created', detail))
+    })
+    return { id: providerId, name, baseUrl, api, hasKey: keyEnc !== null }
+  }
+
+  deleteProvider(id: string): void {
+    this.transaction(() => {
+      this.db.prepare('DELETE FROM providers WHERE id = ?').run(id)
+      this.append(null, change('provider', id, 'deleted', null))
+    })
+  }
+
+  createRun(bot: Bot, task: string): Run {
+    const run: Run = {
+      id: shortId(),
+      botId: bot.id,
+      botName: bot.config.name,
+      task,
+      status: 'running',
+      reason: null,
+      startedAt: new Date().toISOString(),
+      finishedAt: null,
+    }
+    this.db
+      .prepare('INSERT INTO runs VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
+      .run(run.id, run.botId, run.botName, run.task, run.status, run.reason, run.startedAt, run.finishedAt)
+    return run
+  }
+
+  finishRun(id: string, status: RunStatus, reason: string | null): Run {
+    this.db
+      .prepare('UPDATE runs SET status = ?, reason = ?, finished_at = ? WHERE id = ?')
+      .run(status, reason, new Date().toISOString(), id)
+    const row = this.db.prepare('SELECT * FROM runs WHERE id = ?').get(id)
+    if (!row) throw new Error(`Unknown run ${id}`)
+    return toRun(row)
+  }
+
+  listRuns(limit = 200): Run[] {
+    return this.db.prepare('SELECT * FROM runs ORDER BY rowid DESC LIMIT ?').all(limit).map(toRun)
+  }
+
+  unfinishedRuns(): Run[] {
+    return this.db.prepare("SELECT * FROM runs WHERE status = 'running'").all().map(toRun)
+  }
+
+  append(runId: string | null, event: AuditEvent): AuditRecord {
+    const head = this.head()
+    const seq = head.seq + 1
+    const ts = new Date().toISOString()
+    const json = JSON.stringify(event)
+    const hash = chainHash(head.hash, seq, runId, ts, json)
+    const write = () => {
+      this.db.prepare('INSERT INTO audit VALUES (?, ?, ?, ?, ?)').run(seq, runId, ts, json, hash)
+      this.db.prepare('UPDATE audit_head SET seq = ?, hash = ? WHERE id = 1').run(seq, hash)
+    }
+    if (this.db.isTransaction) write()
+    else this.transaction(write)
+    return { seq, runId, ts, event }
+  }
+
+  runEvents(runId: string): AuditRecord[] {
+    return this.db
+      .prepare('SELECT * FROM audit WHERE run_id = ? ORDER BY seq')
+      .all(runId)
+      .map((row) => ({
+        seq: Number(row['seq']),
+        runId,
+        ts: String(row['ts']),
+        event: AuditEvent.parse(JSON.parse(String(row['event']))),
+      }))
+  }
+
+  verify(): VerifyResult {
+    let previous = ''
+    let expected = 1
+    for (const row of this.db.prepare('SELECT * FROM audit ORDER BY seq').iterate()) {
+      const seq = Number(row['seq'])
+      if (seq !== expected) return { ok: false, seq: expected, problem: 'This entry is missing' }
+      const runId = row['run_id'] === null ? null : String(row['run_id'])
+      const hash = chainHash(previous, seq, runId, String(row['ts']), String(row['event']))
+      if (hash !== row['hash']) return { ok: false, seq, problem: 'This entry was changed after it was written' }
+      previous = hash
+      expected += 1
+    }
+    const head = this.head()
+    if (head.seq !== expected - 1 || head.hash !== previous) {
+      return { ok: false, seq: expected, problem: 'Entries were removed from the end of the log' }
+    }
+    return { ok: true, count: expected - 1 }
+  }
+
+  private head(): { seq: number; hash: string } {
+    const row = this.db.prepare('SELECT seq, hash FROM audit_head WHERE id = 1').get()
+    if (!row) throw new Error('Audit log head is missing')
+    return { seq: Number(row['seq']), hash: String(row['hash']) }
+  }
+}
+
+function chainHash(previous: string, seq: number, runId: string | null, ts: string, event: string): string {
+  return createHash('sha256').update(JSON.stringify([previous, seq, runId, ts, event])).digest('hex')
+}
+
+type ConfigChange = Extract<AuditEvent, { type: 'config.changed' }>
+
+function change(entity: ConfigChange['entity'], entityId: string, action: ConfigChange['action'], detail: unknown): ConfigChange {
+  return { type: 'config.changed', entity, entityId, action, detail }
+}
+
+const shortId = () => randomUUID().replaceAll('-', '').slice(0, 16)
+
+const toBot = (row: Row): Bot => ({
+  id: String(row['id']),
+  config: BotConfig.parse(JSON.parse(String(row['config']))),
+  updatedAt: String(row['updated_at']),
+})
+
+const toProvider = (row: Row): Provider => ({
+  id: String(row['id']),
+  name: String(row['name']),
+  baseUrl: String(row['base_url']),
+  api: row['api'] === 'responses' ? 'responses' : 'chat',
+  hasKey: row['key_enc'] !== null,
+})
+
+const toRun = (row: Row): Run => ({
+  id: String(row['id']),
+  botId: String(row['bot_id']),
+  botName: String(row['bot_name']),
+  task: String(row['task']),
+  status: RunStatus.parse(row['status']),
+  reason: row['reason'] === null ? null : String(row['reason']),
+  startedAt: String(row['started_at']),
+  finishedAt: row['finished_at'] === null ? null : String(row['finished_at']),
+})

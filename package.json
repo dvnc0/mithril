@@ -1,0 +1,43 @@
+{
+  "name": "mithril",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Isolated AI bots, each with its own sandboxed computer",
+  "main": "./out/main/index.js",
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "dev": "electron-vite dev",
+    "build": "electron-vite build",
+    "typecheck": "tsc --noEmit",
+    "lint": "eslint .",
+    "test": "vitest run src",
+    "test:sandbox": "vitest run tests/sandbox",
+    "test:e2e": "electron-vite build && playwright test",
+    "sandbox:build": "docker build -t mithril-sandbox:1 sandbox-image"
+  },
+  "dependencies": {
+    "@opentelemetry/api": "1.10.0",
+    "@strands-agents/sdk": "1.29.0",
+    "openai": "^6.49.0",
+    "react": "19.3.1",
+    "react-dom": "19.3.1",
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.66.1",
+    "@types/node": "^24.19.5",
+    "@types/react": "19.3.4",
+    "@types/react-dom": "19.3.0",
+    "@vitejs/plugin-react": "6.3.1",
+    "electron": "45.8.2",
+    "electron-vite": "^6.0.0",
+    "eslint": "10.17.0",
+    "typescript": "^6.0.3",
+    "typescript-eslint": "8.77.0",
+    "vite": "8.4.5",
+    "vitest": "5.1.2"
+  }
+}
