@@ -7,7 +7,8 @@ import { afterAll, beforeAll, expect, test } from 'vitest'
 import { EgressProxy } from '../../src/egress/proxy.ts'
 import { withPlaceholders } from '../../src/egress/secrets.ts'
 import { DockerRuntime } from '../../src/sandbox/docker.ts'
-import { httpCommand, readHttpOutput, shellCommand } from '../../src/main/steps.ts'
+import { codeCommand, httpCommand, readCodeOutput, readHttpOutput, shellCommand } from '../../src/main/steps.ts'
+import { BROWSER_COMMAND, readBrowserReply } from '../../src/shared/browser.ts'
 import { Step } from '../../src/shared/workflow.ts'
 import { createTools } from '../../src/worker/tools.ts'
 import { startUpstream } from '../upstream.ts'
@@ -36,6 +37,7 @@ const refOf = (page: unknown, label: RegExp) => {
 }
 
 let loopLoads = 0
+const busy: string[] = []
 const LOOP = `<title>Loop</title><h1>Front page</h1><script>document.body.replaceChildren(); setTimeout(() => location.reload(), 150)</script>`
 const PAGE = `<title>Form</title><h1>Order</h1><label>Name <input></label>
 <button onclick="document.querySelector('p').textContent = 'Hello ' + document.querySelector('input').value">Greet</button><p></p>
@@ -49,6 +51,11 @@ beforeAll(async () => {
       response.statusCode = 201
       request.pipe(response.setHeader('x-seen', String(request.headers.authorization === 'Bearer canary-secret-value')))
       return
+    }
+    if (request.url?.startsWith('/busy')) {
+      busy.push(request.url)
+      response.statusCode = busy.length < 3 ? 503 : 200
+      return void response.end(busy.length < 3 ? 'try later' : '{"ok":true}')
     }
     if (request.url === '/loop') loopLoads++
     response.setHeader('content-type', 'text/html').end(request.url === '/loop' ? LOOP : PAGE)
@@ -68,7 +75,7 @@ beforeAll(async () => {
       logSecret: () => {},
     },
   })
-  box = await runtime.start({ botId: 'd', runId: 'd', memoryMb: 2048, cpus: 2, egressDir, env: {} })
+  box = await runtime.start({ botId: 'd', runId: 'd', memoryMb: 2048, cpus: 2, egressDir, env: { API_TOKEN: placeholder } })
 }, 60_000)
 afterAll(async () => {
   await runtime.removeOrphans()
@@ -157,4 +164,53 @@ test('uploads arrive, odd names included, and cannot follow links out of the com
   expect((await runtime.readFile(box, 'link', 100)).toString()).toBe('bot\n')
   await expect(runtime.readFile(box, '/dev/zero', 1000)).rejects.toThrow(/larger than/)
   await expect(runtime.readFile(box, 'missing', 100)).rejects.toThrow(/No such file/)
+})
+
+const runCode = async (code: string, scope = new Map<string, string>()) => {
+  const { command, stdin } = codeCommand(code, scope)
+  const { output, exitCode } = await runtime.exec(box, command, { timeoutSec: 20, stdin })
+  return { exitCode, output: readCodeOutput(output) }
+}
+
+test('a code step runs TypeScript on earlier output, as data', async () => {
+  const nasty = '`; process.exit(9) //\n${1}'
+  const scope = new Map([['task', 'Ada'], ['first-step.output', nasty]])
+  const typed = `interface Out { who: string; text?: string }\nconst out: Out = { who: task, text: steps['first-step']?.output }\nconsole.log('noise')\nreturn out`
+  const done = await runCode(typed, scope)
+  expect(JSON.parse(done.output)).toEqual({ who: 'Ada', text: nasty })
+  expect(await runCode(`console.log('only printed')`)).toEqual({ exitCode: 0, output: 'only printed' })
+  expect((await runCode(`import { hostname } from 'node:os'\nexport default () => hostname()`)).output).toBe('bot')
+})
+
+test('an error in a code step gives the line, and leaves nothing behind', async () => {
+  const { exitCode, output } = await runCode('const a = 1\nthrow new Error("no luck")')
+  expect(exitCode).toBe(1)
+  expect(output).toContain('no luck')
+  expect(output).toMatch(/line:2/)
+  expect(await sh('ls -d /tmp/step-* 2>/dev/null | wc -l')).toContain('0')
+})
+
+test('code reaches only allowed sites, and never sees the secret', async () => {
+  const send = `const r = await fetch('https://site.dev/api', { method: 'POST', headers: { Authorization: 'Bearer ' + process.env.API_TOKEN } })\nreturn [r.headers.get('x-seen'), process.env.API_TOKEN]`
+  const [seen, token] = JSON.parse((await runCode(send)).output) as string[]
+  expect(seen).toBe('true')
+  expect(token).toBe(placeholder)
+  expect((await runCode(`return (await fetch('https://unlisted.dev/').then((r) => r.status, () => 'blocked'))`)).output).toMatch(/blocked|403/)
+})
+
+test('an API step escapes its query and tries again while the site is busy', async () => {
+  const step = Step.parse({ id: 'a', type: 'http', url: 'https://site.dev/busy', query: { q: '{{task}}' }, retries: 3 }) as Extract<Step, { type: 'http' }>
+  const { command, stdin } = httpCommand(step, (text) => text.replace('{{task}}', 'a&b=c d'))
+  const { output } = await runtime.exec(box, command, { timeoutSec: 25, stdin })
+  expect(readHttpOutput(output)).toEqual({ output: '{"ok":true}', status: '200' })
+  expect(busy).toHaveLength(3)
+  expect(new URL(busy[0] ?? '', 'https://site.dev').searchParams.get('q')).toBe('a&b=c d')
+})
+
+test('browser steps find things by the words on the page', async () => {
+  const act = async (action: object) => readBrowserReply((await runtime.exec(box, BROWSER_COMMAND, { timeoutSec: 30, stdin: JSON.stringify(action), maxOutput: 400_000 })).output)
+  await act({ action: 'open', url: 'https://site.dev/' })
+  await act({ action: 'type', name: 'Name', text: 'Grace' })
+  expect((await act({ action: 'click', name: 'Greet' })).text).toContain('Hello Grace')
+  expect(await act({ action: 'click', name: 'Nowhere' })).toMatchObject({ ok: false, text: expect.stringContaining('Nothing on the page is called') })
 })

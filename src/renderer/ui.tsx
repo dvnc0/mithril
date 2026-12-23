@@ -65,7 +65,7 @@ const STATUS_LABELS: Record<RunStatus, string> = {
 }
 
 export function StatusBadge({ status, needsUser = false }: { status: RunStatus; needsUser?: boolean }) {
-  return <span className={`badge badge-${status}`}>{needsUser ? 'Needs approval' : STATUS_LABELS[status]}</span>
+  return <span className={`badge badge-${status}`}>{needsUser ? 'Needs you' : STATUS_LABELS[status]}</span>
 }
 
 export const formatSize = (bytes: number) =>

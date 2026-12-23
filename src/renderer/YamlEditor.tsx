@@ -48,8 +48,8 @@ export function YamlEditor({ config, providers, onChange, onValid }: Props) {
 }
 
 /** What an imported bot would be able to do, so the user can judge it before creating it. */
-export function ImportReview({ config, missingProvider, secretNames, botNames }: {
-  config: BotConfig; missingProvider: string | null; secretNames: string[]; botNames: string[]
+export function ImportReview({ config, missingProvider, secretNames, botNames, serverNames }: {
+  config: BotConfig; missingProvider: string | null; secretNames: string[]; botNames: string[]; serverNames: string[]
 }) {
   const { policy, network, secrets } = config
   const safest = defaultBot().policy
@@ -59,9 +59,11 @@ export function ImportReview({ config, missingProvider, secretNames, botNames }:
     policy['network.newDomain'] === 'allow' && 'Reach any public website without asking',
     policy['network.pageContent'] === 'allow' && policy['network.newDomain'] === 'ask' && 'Load page content from any public website without asking',
     policy['secrets.use'] === 'allow' && secrets.length > 0 && 'Use its secrets without asking',
+    policy['mcp.use'] === 'allow' && config.connections.length > 0 && 'Use its connected tools without asking',
   ].filter((line) => line !== false)
-  const risky = policy['network.newDomain'] === 'allow' || policy['network.pageContent'] !== safest['network.pageContent'] || policy['secrets.use'] === 'allow'
+  const risky = policy['network.newDomain'] === 'allow' || policy['network.pageContent'] !== safest['network.pageContent'] || policy['secrets.use'] === 'allow' || (policy['mcp.use'] === 'allow' && config.connections.length > 0)
   const missingSecrets = secrets.filter((name) => !secretNames.includes(name))
+  const missingServers = config.connections.map(({ server }) => server).filter((name) => !serverNames.includes(name))
   const missingBots = [...new Set(handoffTargets(config))].filter((name) => !botNames.includes(name))
   const steps = config.kind === 'workflow' ? (config.workflow?.steps.length ?? 0) : 0
   return (
@@ -73,6 +75,12 @@ export function ImportReview({ config, missingProvider, secretNames, botNames }:
         <dd>{network.allow.join(', ') || 'None listed'}</dd>
         <dt>Secrets it may use</dt>
         <dd>{secrets.join(', ') || 'None'}</dd>
+        {config.connections.length > 0 && (
+          <>
+            <dt>Connections it may use</dt>
+            <dd>{config.connections.map(({ server, tools }) => (tools ? `${server} (${tools.join(', ')})` : `${server} (all tools)`)).join(', ')}</dd>
+          </>
+        )}
         <dt>Allowed without asking</dt>
         <dd className={risky ? 'error' : undefined}>{open.join('. ') || 'Nothing'}</dd>
         {config.schedule && (
@@ -90,6 +98,7 @@ export function ImportReview({ config, missingProvider, secretNames, botNames }:
       </dl>
       {missingProvider !== null && <p className="error">You have no provider called “{missingProvider}”. Choose one below.</p>}
       {missingSecrets.length > 0 && <p className="error">Add these secrets first, or remove them on the YAML tab: {missingSecrets.join(', ')}.</p>}
+      {missingServers.length > 0 && <p className="error">Add these connections first, or remove them on the YAML tab: {missingServers.join(', ')}.</p>}
       {missingBots.length > 0 && <p className="error">Create or import these bots first: {missingBots.join(', ')}.</p>}
     </section>
   )

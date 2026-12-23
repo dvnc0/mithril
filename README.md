@@ -14,7 +14,14 @@ A bot is either an **agent**, which works out its own steps, or a **workflow**, 
 Edit it as a form, on a canvas, or as YAML; all three show the same bot. Import a bot file from the sidebar and
 export one from the YAML tab.
 
-Each bot has a shell, a web browser, and a desktop you can watch and take over while it runs. Mouse and
+Workflow steps can run commands or TypeScript on the bot's computer, drive its browser, call APIs and connected tools,
+ask you questions, and more.
+
+Add MCP servers on the Connections page, with no sign-in, an API key, or a sign-in in your browser. Then choose in each
+bot's settings which of their tools it may use.
+
+Each bot has a shell, a web browser, and a desktop you can watch and take over while it runs, or open yourself between
+runs to sign in to a site or look around. Mouse and
 keyboard control is off by default; turn it on in the bot's settings if its model can read images.
 
 Under Settings, a bot can use several models (switch when one fails, let a small model pick, or use another for

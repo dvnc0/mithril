@@ -5,7 +5,7 @@ import type { ExecResult } from '../sandbox/runtime.ts'
 import type { Delta, WorkerEvent } from '../shared/events.ts'
 import type { Routing } from '../shared/model.ts'
 import type { ToolName } from '../shared/policy.ts'
-import type { GateRequest, GateVerdict, PausedState } from '../shared/worker.ts'
+import type { GateRequest, GateVerdict, PausedState, WorkerStart } from '../shared/worker.ts'
 import { runAgent, type EngineDeps } from './engine.ts'
 import { createModel } from './routing.ts'
 import { xdotool } from './tools.ts'
@@ -13,13 +13,13 @@ import { xdotool } from './tools.ts'
 let close = () => {}
 afterEach(() => close())
 
-async function run(replies: Reply[], options: Partial<EngineDeps> & { maxTurns?: number; resume?: PausedState; tools?: ToolName[]; strategy?: Routing['strategy']; others?: string[] } = {}) {
+async function run(replies: Reply[], options: Partial<EngineDeps> & { maxTurns?: number; resume?: PausedState; tools?: ToolName[]; strategy?: Routing['strategy']; others?: string[]; connected?: WorkerStart['connected'] } = {}) {
   const mock = await startMockOpenAI(replies)
   close = mock.close
   const events: WorkerEvent[] = []
   const deltas: Delta[] = []
   const commands: string[] = []
-  const { maxTurns = 10, resume = null, tools = ['shell'], strategy = 'single', others = [], ...deps } = options
+  const { maxTurns = 10, resume = null, tools = ['shell'], strategy = 'single', others = [], connected = [], ...deps } = options
   const connection = { baseUrl: mock.baseUrl, api: 'chat', apiKey: 'sk-test-key' } as const
   const outcome = await runAgent(
     {
@@ -36,6 +36,7 @@ async function run(replies: Reply[], options: Partial<EngineDeps> & { maxTurns?:
       briefing: resume ? '- The user approved it.' : '- Nothing yet.',
       resume,
       tools,
+      connected,
     },
     {
       exec: async (command): Promise<ExecResult> => {

@@ -1,4 +1,5 @@
 import { z } from 'zod'
+import type { BotConnection } from './mcp.ts'
 import { ModelRef } from './model.ts'
 import { errorMessage } from './errors.ts'
 import { expressionReferences, templateReferences } from './expression.ts'
@@ -28,7 +29,30 @@ export const Step = z.discriminatedUnion('type', [
     method: z.enum(['GET', 'POST', 'PUT', 'PATCH', 'DELETE']).default('GET'),
     url: z.string().min(1, 'Enter an address').max(4000),
     headers: z.record(z.string().regex(/^[\w-]+$/, 'Header names use letters, numbers and -'), z.string().max(4000)).default({}),
+    /** Added to the address, with special characters escaped. */
+    query: z.record(z.string().min(1).max(200), z.string().max(4000)).default({}),
     body: Text.default(''),
+    /** Tries again when the site is busy or down. */
+    retries: z.number().int().min(0).max(5).default(0),
+    /** Takes one value out of a JSON answer, like `items[0].name`. */
+    pick: z.string().max(500).default(''),
+    allowFailure,
+  }),
+  /** TypeScript that runs in the bot's container, never in Mithril itself. */
+  step('code', { code: Text.min(1, 'Write some code'), allowFailure }),
+  /** One action in the bot's browser. Elements are found by the words a person would see. */
+  step('browser', {
+    action: z.enum(['open', 'read', 'click', 'type', 'press', 'screenshot']),
+    url: z.string().max(4000).default(''),
+    target: z.string().max(500).default(''),
+    text: Text.default(''),
+    allowFailure,
+  }),
+  /** Calls one tool of an MCP server. Values are text, turned into what the tool expects. */
+  step('mcp', {
+    server: z.string().min(1, 'Choose a connection').max(24),
+    tool: z.string().min(1, 'Choose a tool').max(200),
+    input: z.record(z.string(), Text).default({}),
     allowFailure,
   }),
   step('condition', { if: z.string().min(1, 'Enter a condition') }),
@@ -53,6 +77,7 @@ export type StepType = Step['type']
 /** The ways out of a step. Most have one, called `next`. */
 export const PORTS: Record<StepType, readonly Port[]> = {
   agent: ['next'], shell: ['next'], http: ['next'], approval: ['next'], file: ['next'], handoff: ['next'],
+  code: ['next'], browser: ['next'], mcp: ['next'],
   message: ['next'], question: ['next'], memory: ['next'], wait: ['next'], pick: ['next'],
   condition: ['true', 'false'],
   loop: ['again', 'done'],
@@ -69,6 +94,7 @@ export type Workflow = z.infer<typeof Workflow>
 /** Named values each kind of step leaves behind for later steps. */
 const VALUES: Record<StepType, readonly string[]> = {
   agent: ['output'], shell: ['output', 'exitCode'], http: ['output', 'status'], condition: ['output'], loop: ['output'],
+  code: ['output'], browser: ['output'], mcp: ['output'],
   approval: ['output'], file: ['output'], handoff: ['output'],
   message: ['output'], question: ['output'], memory: ['output'], wait: ['output'], pick: ['output'],
 }
@@ -80,7 +106,7 @@ export function firstStep({ steps, edges }: Workflow): Step | undefined {
 }
 
 /** Everything that would stop a workflow from running as drawn, in words for the user. */
-export function workflowProblems(workflow: Workflow, secrets: string[] = []): string[] {
+export function workflowProblems(workflow: Workflow, secrets: string[] = [], connections: BotConnection[] = []): string[] {
   const { steps, edges } = workflow
   if (steps.length === 0) return ['Add at least one step']
   const problems: string[] = []
@@ -96,6 +122,18 @@ export function workflowProblems(workflow: Workflow, secrets: string[] = []): st
     used.add(`${from} ${when}`)
   }
   if (problems.length > 0) return problems
+
+  for (const item of steps) {
+    if (item.type === 'mcp') {
+      const allowed = connections.find(({ server }) => server === item.server)
+      if (!allowed) problems.push(`${item.id} uses ${item.server}, a connection this bot may not use`)
+      else if (allowed.tools && !allowed.tools.includes(item.tool)) problems.push(`${item.id} uses ${item.tool}, a tool this bot may not use`)
+    }
+    if (item.type !== 'browser') continue
+    if (item.action === 'open' && !item.url) problems.push(`${item.id}: Enter an address`)
+    if ((item.action === 'click' || item.action === 'type') && !item.target) problems.push(`${item.id}: Say which element to use`)
+    if (item.action === 'press' && !item.text) problems.push(`${item.id}: Enter a key`)
+  }
 
   const forward = edges.filter(({ when }) => when !== 'again')
   const entered = new Set(forward.map(({ to }) => to))
@@ -126,7 +164,11 @@ const texts = (item: Step): string[] => {
     case 'shell':
       return [item.command]
     case 'http':
-      return [item.url, item.body, ...Object.values(item.headers)]
+      return [item.url, item.body, ...Object.values(item.headers), ...Object.values(item.query)]
+    case 'mcp':
+      return Object.values(item.input)
+    case 'browser':
+      return [item.url, item.target, item.text]
     case 'approval':
       return [item.message]
     case 'file':
@@ -163,12 +205,17 @@ function hasCycle(ids: string[], edges: Edge[]): boolean {
   }
 }
 
+/** How code in a `code` step refers to a step. */
+export const codeReference = (id: string) => (id.includes('-') ? `steps['${id}']` : `steps.${id}`)
+
 /** Renames a step everywhere it is mentioned. */
 export function renameStep({ steps, edges }: Workflow, from: string, to: string): Workflow {
   const escaped = from.replace(/[-]/g, '\\-')
   const inTemplate = new RegExp(`(\\{\\{\\s*)${escaped}(?=\\.)`, 'g')
   const inExpression = new RegExp(`("(?:[^"\\\\]|\\\\.)*"|'(?:[^'\\\\]|\\\\.)*')|(?<![\\w.-])${escaped}(?=\\.)`, 'g')
+  const inCode = new RegExp(`\\bsteps(?:\\.${escaped}(?![\\w$-])|\\[(['"])${escaped}\\1\\])`, 'g')
   const template = (text: string) => text.replace(inTemplate, `$1${to}`)
+  const each = (record: Record<string, string>) => Object.fromEntries(Object.entries(record).map(([name, value]) => [name, template(value)]))
   const expression = (text: string) => text.replace(inExpression, (_match, quoted?: string) => quoted ?? to)
   const mapped = steps.map((item): Step => {
     const id = item.id === from ? to : item.id
@@ -178,9 +225,14 @@ export function renameStep({ steps, edges }: Workflow, from: string, to: string)
       case 'shell':
         return { ...item, id, command: template(item.command) }
       case 'http': {
-        const headers = Object.fromEntries(Object.entries(item.headers).map(([name, value]) => [name, template(value)]))
-        return { ...item, id, url: template(item.url), body: template(item.body), headers }
+        return { ...item, id, url: template(item.url), body: template(item.body), headers: each(item.headers), query: each(item.query) }
       }
+      case 'mcp':
+        return { ...item, id, input: each(item.input) }
+      case 'code':
+        return { ...item, id, code: item.code.replace(inCode, codeReference(to)) }
+      case 'browser':
+        return { ...item, id, url: template(item.url), target: template(item.target), text: template(item.text) }
       case 'condition':
         return { ...item, id, if: expression(item.if) }
       case 'loop':

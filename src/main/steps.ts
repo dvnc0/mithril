@@ -80,24 +80,78 @@ export function shellCommand(command: string, scope: Scope, secrets: ReadonlyMap
 const STATUS_MARK = '\nmithril-status:'
 
 export function httpCommand(step: Extract<Step, { type: 'http' }>, text: (template: string) => string): ContainerCommand & { url: string } {
-  const url = text(step.url)
+  const address = URL.parse(text(step.url))
+  for (const [name, value] of Object.entries(step.query)) address?.searchParams.append(name, text(value))
+  const url = Object.keys(step.query).length > 0 ? (address?.href ?? '') : text(step.url)
   const oneLine = (value: string) => value.replace(/[\r\n]+/g, ' ')
   const headers = Object.entries(step.headers).map(([name, value]) => `--header ${quote(`${name}: ${oneLine(text(value))}`)}`)
   const parts = [
     'curl --silent --show-error --location --max-time 120 --proto =http,https',
+    ...(step.retries > 0 ? [`--retry ${step.retries} --retry-connrefused --retry-max-time 300`] : []),
     `--request ${step.method}`,
     ...headers,
     ...(step.body ? ['--data-binary @-'] : []),
-    `--write-out ${quote(`${STATUS_MARK}%{http_code}`)}`,
+    // To a file, since curl cannot take back what a failed attempt already printed.
+    '--output "$BODY" --write-out "%{http_code}"',
     `--url ${quote(url)}`,
   ]
-  return { url, command: parts.join(' '), stdin: step.body ? text(step.body) : '' }
+  const command = `BODY=$(mktemp); trap 'rm -f "$BODY"' EXIT; STATUS=$(${parts.join(' ')}); CODE=$?; cat "$BODY"; printf ${quote(`${STATUS_MARK.replace('\n', '\\n')}%s`)} "$STATUS"; exit $CODE`
+  return { url, command, stdin: step.body ? text(step.body) : '' }
 }
 
 export function readHttpOutput(output: string): { output: string; status: string } {
   const at = output.lastIndexOf(STATUS_MARK)
   return at < 0 ? { output, status: '0' } : { output: output.slice(0, at), status: output.slice(at + STATUS_MARK.length).trim() }
 }
+
+const RESULT_MARK = '\nmithril-result:'
+
+/**
+ * Runs inside the container. The code becomes the body of an async function, on the first line so that
+ * errors give the right line numbers. Code with its own `export default` is used as it is.
+ */
+const CODE_RUNNER = `
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+const { code, input } = JSON.parse(readFileSync(0, 'utf8'))
+const dir = mkdtempSync('/tmp/step-')
+const file = dir + '/step.ts'
+const open = 'export default async ({ task, steps }: { task: string; steps: Record<string, Record<string, string>> }) => { '
+writeFileSync(file, /^\\s*export\\s+default\\b/m.test(code) ? code : open + code + '\\n}')
+process.on('exit', () => rmSync(dir, { recursive: true, force: true }))
+let text = ''
+let failed = false
+try {
+  const { default: run } = await import(file)
+  const value = await run(input)
+  if (value !== undefined) text = '\\nmithril-result:' + (typeof value === 'string' ? value : JSON.stringify(value))
+} catch (error) {
+  failed = true
+  text = String(error?.stack ?? error).replaceAll('file://' + file, 'line').replaceAll(file, 'line').split('\\n').filter((line) => !/node:internal|\\[eval/.test(line)).join('\\n')
+}
+process.stdout.write(text, () => process.exit(failed ? 1 : 0))
+`
+
+/** Earlier output reaches the code as data, and secrets only as stand-ins in the environment. */
+export function codeCommand(code: string, scope: Scope): ContainerCommand {
+  const steps: Record<string, Record<string, string>> = {}
+  for (const [name, value] of scope) {
+    const [id = '', field] = name.split('.')
+    if (field) (steps[id] ??= {})[field] = value
+  }
+  return {
+    command: `node --disable-warning=ExperimentalWarning --input-type=module -e ${quote(CODE_RUNNER)}`,
+    stdin: JSON.stringify({ code, input: { task: scope.get('task') ?? '', steps } }),
+  }
+}
+
+/** What the code returned, or what it printed if it returned nothing. */
+export function readCodeOutput(output: string): string {
+  const at = output.lastIndexOf(RESULT_MARK)
+  return at < 0 ? output.trimEnd() : output.slice(at + RESULT_MARK.length)
+}
+
+/** The same output for people to read. */
+export const tidy = (output: string) => output.replace(/\nmithril-(status|result):(?![^]*\nmithril-(?:status|result):)/, '\n[$1] ').trimStart()
 
 /** Reads a value out of JSON by a path like `items[0].name`. An empty path gives the whole document. */
 export function pick(source: string, path: string): StepResult {

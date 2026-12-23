@@ -127,13 +127,36 @@ const target = (current, ref) => {
   return current.locator(`aria-ref=${ref}`)
 }
 
+const CLICKABLE = ['button', 'link', 'checkbox', 'radio', 'tab', 'menuitem', 'option', 'switch']
+
+/** Finds an element by its visible name, waiting for the page to show it. An exact match wins. */
+async function named(current, name, typing) {
+  const until = Date.now() + 10_000
+  do {
+    for (const exact of [true, false]) {
+      const options = typing
+        ? [current.getByLabel(name, { exact }), current.getByPlaceholder(name, { exact }), current.getByRole('textbox', { name, exact })]
+        : [...CLICKABLE.map((role) => current.getByRole(role, { name, exact })), current.getByText(name, { exact })]
+      for (const option of options) {
+        const visible = option.filter({ visible: true })
+        if ((await visible.count()) > 0) return visible.first()
+      }
+    }
+    await current.waitForTimeout(250)
+  } while (Date.now() < until)
+  throw new Error(`Nothing on the page is called “${name}”`)
+}
+
+const find = (current, { ref, name }, typing = false) => (name ? named(current, name, typing) : target(current, ref))
+
 const ACTIONS = {
   open: (current, { url }) => current.goto(url, { waitUntil: 'domcontentloaded', timeout: 30_000 }),
   look: async () => {},
-  click: (current, { ref }) => target(current, ref).click(),
-  type: async (current, { ref, text, submit }) => {
-    await target(current, ref).fill(text ?? '')
-    if (submit) await target(current, ref).press('Enter')
+  click: async (current, action) => (await find(current, action)).click(),
+  type: async (current, action) => {
+    const field = await find(current, action, true)
+    await field.fill(action.text ?? '')
+    if (action.submit) await field.press('Enter')
   },
   select: (current, { ref, text }) => target(current, ref).selectOption({ label: text }),
   press: (current, { text }) => current.keyboard.press(text),

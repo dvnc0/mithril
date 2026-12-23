@@ -1,7 +1,8 @@
-import { useState, type Dispatch, type SetStateAction } from 'react'
+import { useEffect, useState, type Dispatch, type SetStateAction } from 'react'
 import { defaultBot, type Bot, type BotConfig } from '../shared/bot.ts'
 import type { Run } from '../shared/events.ts'
 import { MAX_UPLOAD_BYTES } from '../shared/ipc.ts'
+import type { McpServer } from '../shared/mcp.ts'
 import type { Approval } from '../shared/policy.ts'
 import type { Provider } from '../shared/provider.ts'
 import type { Secret } from '../shared/secret.ts'
@@ -9,6 +10,7 @@ import { call } from './api.ts'
 import { BotForm } from './BotForm.tsx'
 import { MemoryView } from './MemoryView.tsx'
 import { Canvas } from './Canvas.tsx'
+import { Icon } from './Icon.tsx'
 import { RunView } from './RunView.tsx'
 import { ErrorNote, StatusBadge, useAction } from './ui.tsx'
 import { ImportReview, YamlEditor } from './YamlEditor.tsx'
@@ -21,26 +23,38 @@ type Props = {
   imported: ImportedBot | null
   providers: Provider[]
   secrets: Secret[]
+  servers: McpServer[]
   approvals: Approval[]
   runs: Run[]
   ready: boolean
   onSaved: (bot: Bot) => void
   onDeleted: () => void
+  /** Whether leaving now would lose edits. */
+  onDirty: (dirty: boolean) => void
 }
 
-type EditorProps = Pick<Props, 'bot' | 'bots' | 'providers' | 'secrets' | 'imported' | 'onSaved' | 'onDeleted'> & {
+type EditorProps = Pick<Props, 'bot' | 'bots' | 'providers' | 'secrets' | 'servers' | 'imported' | 'onSaved' | 'onDeleted'> & {
   tab: Exclude<Tab, 'run' | 'memory'>
   draft: BotConfig
   onDraft: Dispatch<SetStateAction<BotConfig>>
   onValid: (valid: boolean) => void
+  dirty: boolean
+  onDiscard: () => void
 }
 
 const TAB_LABELS: Record<Tab, string> = { run: 'Run', settings: 'Settings', steps: 'Steps', yaml: 'YAML', memory: 'Memory' }
 
 /** The form, the canvas, and the YAML all edit one draft, so switching between them loses nothing. */
-export function BotView({ bot, bots, imported, providers, secrets, approvals, runs, ready, onSaved, onDeleted }: Props) {
+export function BotView({ bot, bots, imported, providers, secrets, servers, approvals, runs, ready, onSaved, onDeleted, onDirty }: Props) {
   const [tab, setTab] = useState<Tab>(bot ? 'run' : 'settings')
-  const [draft, setDraft] = useState(() => bot?.config ?? imported?.config ?? defaultBot(providers[0]?.id))
+  const [original, setOriginal] = useState(() => bot?.config ?? imported?.config ?? defaultBot(providers[0]?.id))
+  const [draft, setDraft] = useState(original)
+  const [version, setVersion] = useState(0)
+  const dirty = JSON.stringify(draft) !== JSON.stringify(original)
+  useEffect(() => {
+    onDirty(dirty || (imported !== null && !bot))
+    return () => onDirty(false)
+  }, [dirty])
   const [valid, setValid] = useState(true)
   const tabs: Tab[] = [...(bot ? (['run'] as const) : []), 'settings', ...(draft.kind === 'workflow' ? (['steps'] as const) : []), 'yaml', ...(bot ? (['memory'] as const) : [])]
   return (
@@ -51,6 +65,7 @@ export function BotView({ bot, bots, imported, providers, secrets, approvals, ru
           {tabs.map((name) => (
             <button key={name} aria-pressed={tab === name} disabled={!valid && tab !== name} onClick={() => setTab(name)}>
               {TAB_LABELS[name]}
+              {dirty && bot && tab !== name && name === 'settings' && <span className="dot dot-waiting" title="Unsaved changes" />}
             </button>
           ))}
         </nav>
@@ -59,7 +74,23 @@ export function BotView({ bot, bots, imported, providers, secrets, approvals, ru
       {bot && tab === 'memory' && <MemoryView botId={bot.id} />}
       {tab !== 'run' && tab !== 'memory' && (
         <EditorTabs
-          {...{ tab, draft, bot, bots, providers, secrets, imported, onSaved, onDeleted }}
+          key={version}
+          {...{ tab, draft, bot, bots, providers, secrets, servers, imported, dirty }}
+          onDeleted={() => {
+            onDirty(false)
+            onDeleted()
+          }}
+          onSaved={(next) => {
+            setOriginal(next.config)
+            setDraft(next.config)
+            onDirty(false)
+            onSaved(next)
+          }}
+          onDiscard={() => {
+            setDraft(original)
+            setValid(true)
+            setVersion((count) => count + 1)
+          }}
           onDraft={setDraft}
           onValid={setValid}
         />
@@ -112,11 +143,15 @@ function RunTab({ bot, runs, approvals, ready }: { bot: Bot; runs: Run[]; approv
       >
         <textarea
           aria-label="Task"
+          onKeyDown={(event) => {
+            if (event.key === 'Enter' && (event.ctrlKey || event.metaKey)) event.currentTarget.form?.requestSubmit()
+          }}
           placeholder={isWorkflow ? 'Input for the workflow, available to its steps as {{task}} (optional)' : `What should ${bot.config.name} do?`}
-          rows={3}
+          rows={2}
           value={task}
           onChange={(event) => setTask(event.target.value)}
         />
+        <div className="composer-actions">
         <label className="button" aria-disabled={busy || !ready}>
           Attach files
           <input
@@ -129,9 +164,20 @@ function RunTab({ bot, runs, approvals, ready }: { bot: Bot; runs: Run[]; approv
             }}
           />
         </label>
+        <button
+          type="button"
+          disabled={busy || running || waiting || !ready}
+          title="Use this bot’s computer yourself"
+          onClick={() => void act(async () => setSelectedId((await call('computer:open', bot.id)).id))}
+        >
+          <Icon name="computer" /> Open computer
+        </button>
+        <span className="spacer" />
+        <span className="hint">Ctrl+Enter</span>
         <button className="primary" disabled={busy || running || waiting || !ready || (!isWorkflow && !task.trim())}>
           {running ? 'Running…' : waiting ? (needsUser ? 'Waiting for you' : 'Waiting…') : 'Start run'}
         </button>
+        </div>
       </form>
       {files.length > 0 && (
         <p className="hint">
@@ -152,7 +198,7 @@ function RunTab({ bot, runs, approvals, ready }: { bot: Bot; runs: Run[]; approv
         </select>
       )}
       {selected ? (
-        <RunView key={selected.id} run={selected} approvals={approvals} />
+        <RunView key={selected.id} run={selected} approvals={approvals} onRepeat={setTask} />
       ) : (
         <p className="empty">No runs yet. Describe a task above and the bot will work on it in its own computer.</p>
       )}
@@ -162,7 +208,7 @@ function RunTab({ bot, runs, approvals, ready }: { bot: Bot; runs: Run[]; approv
 
 type Tab = 'run' | 'settings' | 'steps' | 'yaml' | 'memory'
 
-function EditorTabs({ tab, draft, onDraft, bot, bots, providers, secrets, imported, onSaved, onDeleted, onValid }: EditorProps) {
+function EditorTabs({ tab, draft, onDraft, dirty, onDiscard, bot, bots, providers, secrets, servers, imported, onSaved, onDeleted, onValid }: EditorProps) {
   const [saved, setSaved] = useState(false)
   const [valid, setValid] = useState(true)
   const { busy, error, run: act } = useAction()
@@ -183,13 +229,15 @@ function EditorTabs({ tab, draft, onDraft, bot, bots, providers, secrets, import
       }}
     >
       {imported && !bot && (
-        <ImportReview config={draft} missingProvider={imported.missingProvider} secretNames={secrets.map(({ name }) => name)} botNames={botNames} />
+        <ImportReview config={draft} missingProvider={imported.missingProvider} secretNames={secrets.map(({ name }) => name)} botNames={botNames} serverNames={servers.map(({ name }) => name)} />
       )}
-      {tab === 'settings' && <BotForm config={draft} providers={providers} secrets={secrets} onChange={change} />}
+      {tab === 'settings' && <BotForm config={draft} providers={providers} secrets={secrets} servers={servers} onChange={change} />}
       {tab === 'steps' && (
         <Canvas
           workflow={draft.workflow ?? { steps: [], edges: [] }}
           secrets={draft.secrets}
+          servers={servers}
+          connections={draft.connections}
           botNames={botNames}
           providers={providers}
           onChange={(edit) => change((current) => ({ ...current, workflow: edit(current.workflow ?? { steps: [], edges: [] }) }))}
@@ -207,16 +255,25 @@ function EditorTabs({ tab, draft, onDraft, bot, bots, providers, secrets, import
         />
       )}
       <ErrorNote message={error} />
-      <div className="actions">
+      <div className="actions save-bar">
         <button className="primary" disabled={busy || !valid}>
           {bot ? 'Save changes' : 'Create bot'}
         </button>
-        {saved && <span className="hint">Saved</span>}
-        {bot && (
+        {saved && !dirty && <span className="hint">Saved</span>}
+        {dirty && bot && (
+          <>
+            <span className="warn">Unsaved changes</span>
+            <button type="button" className="quiet" onClick={onDiscard}>
+              Discard
+            </button>
+          </>
+        )}
+        {bot && tab === 'settings' && (
           <>
             <span className="spacer" />
             <button
               type="button"
+              className="quiet"
               disabled={busy}
               onClick={() => {
                 if (confirm('Delete every file on this bot’s computer? This cannot be undone.')) {
@@ -228,7 +285,7 @@ function EditorTabs({ tab, draft, onDraft, bot, bots, providers, secrets, import
             </button>
             <button
               type="button"
-              className="danger"
+              className="danger quiet"
               disabled={busy}
               onClick={() => {
                 if (confirm(`Delete ${bot.config.name} and all files on its computer? Its run history is kept.`)) {

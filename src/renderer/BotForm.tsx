@@ -1,5 +1,6 @@
 import { useState } from 'react'
 import type { BotConfig } from '../shared/bot.ts'
+import type { BotConnection, McpServer } from '../shared/mcp.ts'
 import type { PolicyChoice } from '../shared/policy.ts'
 import type { Provider } from '../shared/provider.ts'
 import type { Secret } from '../shared/secret.ts'
@@ -7,9 +8,9 @@ import { ModelChoice, RoutingFields } from './ModelFields.tsx'
 import { ScheduleFields } from './ScheduleFields.tsx'
 import { Field, NumberField } from './ui.tsx'
 
-type Props = { config: BotConfig; providers: Provider[]; secrets: Secret[]; onChange: (config: BotConfig) => void }
+type Props = { config: BotConfig; providers: Provider[]; secrets: Secret[]; servers: McpServer[]; onChange: (config: BotConfig) => void }
 
-export function BotForm({ config, providers, secrets, onChange }: Props) {
+export function BotForm({ config, providers, secrets, servers, onChange }: Props) {
   const [sites, setSites] = useState(() => config.network.allow.join('\n'))
   const update = (patch: Partial<BotConfig>) => onChange({ ...config, ...patch })
   const setPolicy = (patch: Partial<BotConfig['policy']>) => update({ policy: { ...config.policy, ...patch } })
@@ -46,14 +47,14 @@ export function BotForm({ config, providers, secrets, onChange }: Props) {
       </Field>
       <ModelChoice value={config.model} providers={providers} onChange={(model) => update({ model })} />
       <RoutingFields config={config} providers={providers} onChange={(routing) => update({ routing })} />
-      <fieldset>
+      <fieldset className="card">
         <legend>Computer</legend>
         <div className="row">
           <NumberField label="Memory (MB)" value={config.sandbox.memoryMb} step={256} onChange={(memoryMb) => setSandbox({ memoryMb })} />
           <NumberField label="CPUs" value={config.sandbox.cpus} step={0.25} onChange={(cpus) => setSandbox({ cpus })} />
         </div>
       </fieldset>
-      <fieldset>
+      <fieldset className="card">
         <legend>Access</legend>
         <div className="stack">
           <Field label="Allowed sites" hint="One per line. Use *.example.com to include subdomains.">
@@ -107,10 +108,25 @@ export function BotForm({ config, providers, secrets, onChange }: Props) {
           </div>
         </div>
       </fieldset>
-      <fieldset>
+      <fieldset className="card">
+        <legend>Connections</legend>
+        <div className="stack">
+          {servers.length === 0 && <p className="hint">Add MCP servers on the Connections page to give this bot more tools.</p>}
+          {servers.map((server) => (
+            <ConnectionChoice
+              key={server.id}
+              server={server}
+              value={config.connections.find((other) => other.server === server.name)}
+              onChange={(value) => update({ connections: [...config.connections.filter((other) => other.server !== server.name), ...(value ? [value] : [])] })}
+            />
+          ))}
+          {servers.length > 0 && <PolicyField label="Using a connected tool" value={config.policy['mcp.use']} onChange={(choice) => setPolicy({ 'mcp.use': choice })} />}
+        </div>
+      </fieldset>
+      <fieldset className="card">
         <legend>Limits per run</legend>
         <div className="row">
-          <NumberField label="Steps" value={config.limits.maxTurns} step={1} onChange={(maxTurns) => setLimit({ maxTurns })} />
+          <NumberField label="Agent turns" value={config.limits.maxTurns} step={1} onChange={(maxTurns) => setLimit({ maxTurns })} />
           <NumberField label="Tokens" value={config.limits.maxTokens} step={1000} onChange={(maxTokens) => setLimit({ maxTokens })} />
           <NumberField label="Minutes" value={config.limits.maxMinutes} step={1} onChange={(maxMinutes) => setLimit({ maxMinutes })} />
           <Field label="Cost ($)" hint="Blank for no limit">
@@ -123,11 +139,39 @@ export function BotForm({ config, providers, secrets, onChange }: Props) {
           </Field>
         </div>
       </fieldset>
-      <fieldset>
+      <fieldset className="card">
         <legend>Schedule</legend>
         <ScheduleFields config={config} onChange={(schedule) => update({ schedule })} />
       </fieldset>
     </>
+  )
+}
+
+function ConnectionChoice({ server, value, onChange }: { server: McpServer; value: BotConnection | undefined; onChange: (value: BotConnection | null) => void }) {
+  const all = server.tools.map(({ name }) => name)
+  const chosen = value?.tools ?? all
+  const toggle = (name: string, on: boolean) => {
+    const tools = all.filter((other) => (other === name ? on : chosen.includes(other)))
+    onChange({ server: server.name, tools: tools.length === all.length ? null : tools })
+  }
+  return (
+    <div>
+      <label className="check">
+        <input type="checkbox" checked={value !== undefined} onChange={(event) => onChange(event.target.checked ? { server: server.name, tools: null } : null)} />
+        <strong>{server.name}</strong> <span className="hint">{all.length === 0 ? 'no tools loaded yet' : value ? `${chosen.length} of ${all.length} tools` : `${all.length} tools`}</span>
+      </label>
+      {value && all.length > 0 && (
+        <details className="nested">
+          <summary>Choose tools</summary>
+          {server.tools.map(({ name, description }) => (
+            <label key={name} className="check" title={description}>
+              <input type="checkbox" checked={chosen.includes(name)} onChange={(event) => toggle(name, event.target.checked)} />
+              <code>{name}</code> <span className="hint clip">{description.split('\n')[0]}</span>
+            </label>
+          ))}
+        </details>
+      )}
+    </div>
   )
 }
 

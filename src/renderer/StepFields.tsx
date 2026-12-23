@@ -1,6 +1,8 @@
-import { useState } from 'react'
-import { type Step, type Workflow } from '../shared/workflow.ts'
+import { useRef, useState } from 'react'
+import { inputFields, type BotConnection, type McpServer } from '../shared/mcp.ts'
+import { codeReference, type Step, type Workflow } from '../shared/workflow.ts'
 import type { Provider } from '../shared/provider.ts'
+import { Icon } from './Icon.tsx'
 import { ModelChoice } from './ModelFields.tsx'
 import { STEP_LABELS, tryRename } from './steps.ts'
 import { ErrorNote, Field, NumberField } from './ui.tsx'
@@ -9,6 +11,8 @@ type Props = {
   step: Step
   workflow: Workflow
   secrets: string[]
+  servers: McpServer[]
+  connections: BotConnection[]
   botNames: string[]
   providers: Provider[]
   onChange: (step: Step) => void
@@ -17,26 +21,46 @@ type Props = {
 }
 
 const OUTPUTS: Partial<Record<Step['type'], string[]>> = { shell: ['output', 'exitCode'], http: ['output', 'status'] }
+/** What the step's own text fields accept. */
+type Style = 'template' | 'plain' | 'code'
 
-export function StepFields({ step, workflow, secrets, botNames, providers, onChange, onRenamed, onDelete }: Props) {
+function written(value: string, style: Style): string {
+  if (style === 'template') return `{{${value}}}`
+  const [owner = '', field] = value.split('.')
+  if (style === 'plain' || !field) return value
+  return owner === 'secrets' ? `process.env.${field}` : `${codeReference(owner)}.${field}`
+}
+
+export function StepFields({ step, workflow, secrets, servers, connections, botNames, providers, onChange, onRenamed, onDelete }: Props) {
   const [name, setName] = useState(step.id)
   const [error, setError] = useState<string | null>(null)
+  const lastField = useRef<HTMLInputElement | HTMLTextAreaElement | null>(null)
+  const area = useRef<HTMLDivElement>(null)
   const rename = () => {
     const result = tryRename(workflow, step.id, name)
     setError(typeof result === 'string' ? result : null)
     if (typeof result !== 'string' && name !== step.id) onRenamed(result, name)
   }
-  const plain = step.type === 'condition' || step.type === 'loop'
+  const style: Style = step.type === 'condition' || step.type === 'loop' ? 'plain' : step.type === 'code' ? 'code' : 'template'
   const values = [
     'task',
     ...workflow.steps.filter(({ id }) => id !== step.id).flatMap(({ id, type }) => (OUTPUTS[type] ?? ['output']).map((value) => `${id}.${value}`)),
-    ...(plain ? [] : secrets.map((secret) => `secrets.${secret}`)),
+    ...(style === 'plain' ? [] : secrets.map((secret) => `secrets.${secret}`)),
   ]
+  const insert = (text: string) => {
+    const field = lastField.current?.isConnected ? lastField.current : area.current?.querySelector<HTMLTextAreaElement>('textarea, input:not([type])')
+    field?.focus()
+    // Typing it this way keeps undo working.
+    if (field) document.execCommand('insertText', false, text)
+  }
   return (
     <>
       <div className="run-bar">
-        <h2>{STEP_LABELS[step.type].name}</h2>
-        <button type="button" className="danger" onClick={onDelete}>
+        <h2 className="step-title">
+          <Icon name={step.type} /> {STEP_LABELS[step.type].name}
+        </h2>
+        <span className="spacer" />
+        <button type="button" className="danger quiet" onClick={onDelete}>
           Delete step
         </button>
       </div>
@@ -44,22 +68,37 @@ export function StepFields({ step, workflow, secrets, botNames, providers, onCha
         <input value={name} onChange={(event) => setName(event.target.value)} onBlur={rename} onKeyDown={(event) => event.key === 'Enter' && rename()} />
       </Field>
       <ErrorNote message={error} />
-      <Details step={step} botNames={botNames} providers={providers} onChange={onChange} />
-      <p className="hint">
-        {plain ? 'Values you can test: ' : 'Values you can use: '}
-        {values.map((value) => (
-          <span key={value}>
-            <code>{plain ? value : `{{${value}}}`}</code>{' '}
-          </span>
-        ))}
-        {step.type === 'shell' && 'Put double quotes around values.'}
-        {plain && 'Compare with ==, !=, <, >, contains, and, or, not.'}
-      </p>
+      <div
+        ref={area}
+        className="stack"
+        onFocus={({ target }) => {
+          const typed = target instanceof HTMLTextAreaElement || (target instanceof HTMLInputElement && target.type === 'text')
+          if (typed) lastField.current = target
+        }}
+      >
+        <Details {...{ step, servers, connections, botNames, providers, secrets, onChange }} />
+      </div>
+      {step.type !== 'wait' && (
+        <div className="stack-tight">
+          <span className="field-label">Insert</span>
+          <div className="chips">
+            {values.map((value) => (
+              <button key={value} type="button" className="chip" onMouseDown={(event) => event.preventDefault()} onClick={() => insert(written(value, style))}>
+                {value}
+              </button>
+            ))}
+          </div>
+          <p className="hint">
+            {step.type === 'shell' && 'Put double quotes around values.'}
+            {style === 'plain' && 'Compare with ==, !=, <, >, contains, and, or, not.'}
+          </p>
+        </div>
+      )}
     </>
   )
 }
 
-function Details({ step, botNames, providers, onChange }: Pick<Props, 'step' | 'botNames' | 'providers' | 'onChange'>) {
+function Details({ step, servers, connections, botNames, providers, secrets, onChange }: Omit<Props, 'workflow' | 'onRenamed' | 'onDelete'>) {
   switch (step.type) {
     case 'agent':
       return (
@@ -99,19 +138,123 @@ function Details({ step, botNames, providers, onChange }: Pick<Props, 'step' | '
           <Field label="Address">
             <input value={step.url} onChange={(event) => onChange({ ...step, url: event.target.value })} />
           </Field>
-          <LinesField
+          <PairsField label="Query" hint="One per line, like page = 2" separator="=" pairs={step.query} onChange={(query) => onChange({ ...step, query })} />
+          {secrets.length > 0 && (
+            <Field label="Sign in with">
+              <select
+                value={secrets.find((name) => step.headers['Authorization'] === `Bearer {{secrets.${name}}}`) ?? ''}
+                onChange={(event) => {
+                  const headers = Object.fromEntries(Object.entries(step.headers).filter(([header]) => header !== 'Authorization'))
+                  onChange({ ...step, headers: { ...headers, ...(event.target.value && { Authorization: `Bearer {{secrets.${event.target.value}}}` }) } })
+                }}
+              >
+                <option value="">Nothing, or a header below</option>
+                {secrets.map((name) => (
+                  <option key={name}>{name}</option>
+                ))}
+              </select>
+            </Field>
+          )}
+          <PairsField
+            key={secrets.find((name) => step.headers['Authorization'] === `Bearer {{secrets.${name}}}`) ?? ''}
             label="Headers"
             hint="One per line, like Accept: application/json"
-            lines={Object.entries(step.headers).map(([header, value]) => `${header}: ${value}`)}
-            onChange={(lines) => {
-              const pairs = lines.map((line) => [line.split(':')[0]?.trim() ?? '', line.split(':').slice(1).join(':').trim()])
-              onChange({ ...step, headers: Object.fromEntries(pairs) as Record<string, string> })
-            }}
+            separator=":"
+            pairs={step.headers}
+            onChange={(headers) => onChange({ ...step, headers })}
           />
           {step.method !== 'GET' && <TextField label="Body" rows={5} value={step.body} onChange={(body) => onChange({ ...step, body })} />}
+          <Field label="Take from the answer" hint="A value in JSON, like items[0].name. Blank for the whole answer.">
+            <input value={step.pick} onChange={(event) => onChange({ ...step, pick: event.target.value })} />
+          </Field>
+          <NumberField label="Extra tries if the site is busy" value={step.retries} step={1} onChange={(retries) => onChange({ ...step, retries })} />
           <FailureField checked={step.allowFailure} onChange={(allowFailure) => onChange({ ...step, allowFailure })} />
         </>
       )
+    case 'code':
+      return (
+        <>
+          <TextField code label="Code" rows={14} value={step.code} placeholder={CODE_EXAMPLE} onChange={(code) => onChange({ ...step, code })} />
+          <p className="hint">
+            Runs with Node 24 in the bot’s container, never on your computer. Use <code>return</code> to pass a value on, <code>await import('node:fs/promises')</code> for modules,
+            and <code>fetch</code> for sites this bot may reach.
+          </p>
+          <FailureField checked={step.allowFailure} onChange={(allowFailure) => onChange({ ...step, allowFailure })} />
+        </>
+      )
+    case 'browser':
+      return (
+        <>
+          <Field label="Action">
+            <select value={step.action} onChange={(event) => onChange({ ...step, action: event.target.value as typeof step.action })}>
+              <option value="open">Open a page</option>
+              <option value="read">Read the page</option>
+              <option value="click">Click something</option>
+              <option value="type">Type into a field</option>
+              <option value="press">Press a key</option>
+              <option value="screenshot">Take a picture</option>
+            </select>
+          </Field>
+          {step.action === 'open' && (
+            <Field label="Address">
+              <input value={step.url} onChange={(event) => onChange({ ...step, url: event.target.value })} />
+            </Field>
+          )}
+          {(step.action === 'click' || step.action === 'type') && (
+            <Field label={step.action === 'click' ? 'What to click' : 'Which field'} hint="The words shown on the page, like Sign in">
+              <input value={step.target} onChange={(event) => onChange({ ...step, target: event.target.value })} />
+            </Field>
+          )}
+          {step.action === 'type' && <TextField label="Text" rows={4} value={step.text} onChange={(text) => onChange({ ...step, text })} />}
+          {step.action === 'press' && (
+            <Field label="Key" hint="Like Enter or Control+a">
+              <input value={step.text} onChange={(event) => onChange({ ...step, text: event.target.value })} />
+            </Field>
+          )}
+          <FailureField checked={step.allowFailure} onChange={(allowFailure) => onChange({ ...step, allowFailure })} />
+        </>
+      )
+    case 'mcp': {
+      const allowed = connections.find(({ server }) => server === step.server)
+      const tools = (servers.find(({ name }) => name === step.server)?.tools ?? []).filter(({ name }) => !allowed?.tools || allowed.tools.includes(name))
+      const tool = tools.find(({ name }) => name === step.tool)
+      return (
+        <>
+          {connections.length === 0 && <p className="warn">Choose which connections this bot may use in Settings first.</p>}
+          <Field label="Connection">
+            <select value={step.server} onChange={(event) => onChange({ ...step, server: event.target.value, tool: '', input: {} })}>
+              <option value="">Choose…</option>
+              {connections.map(({ server }) => (
+                <option key={server}>{server}</option>
+              ))}
+            </select>
+          </Field>
+          <Field label="Tool" hint={tool?.description.split('\n')[0]?.slice(0, 300)}>
+            <select value={step.tool} onChange={(event) => onChange({ ...step, tool: event.target.value, input: {} })}>
+              <option value="">Choose…</option>
+              {step.tool && !tool && <option value={step.tool}>{step.tool} (missing)</option>}
+              {tools.map(({ name }) => (
+                <option key={name}>{name}</option>
+              ))}
+            </select>
+          </Field>
+          {tool &&
+            inputFields(tool).map(({ name, type, required, about }) => (
+              <Field key={`${step.tool} ${name}`} label={`${name}${required ? '' : ' (optional)'}`} hint={[about, type !== 'string' && type !== 'any' && `Type: ${type}`].filter(Boolean).join(' ')}>
+                <textarea
+                  rows={type === 'string' || type === 'object' || type === 'array' ? 2 : 1}
+                  value={step.input[name] ?? ''}
+                  onChange={(event) => {
+                    const { [name]: _, ...others } = step.input
+                    onChange({ ...step, input: { ...others, ...((event.target.value || (_ && required)) && { [name]: event.target.value }) } })
+                  }}
+                />
+              </Field>
+            ))}
+          <FailureField checked={step.allowFailure} onChange={(allowFailure) => onChange({ ...step, allowFailure })} />
+        </>
+      )
+    }
     case 'condition':
       return <TextField label="Condition" rows={3} value={step.if} onChange={(value) => onChange({ ...step, if: value })} />
     case 'loop':
@@ -202,11 +345,31 @@ function Details({ step, botNames, providers, onChange }: Pick<Props, 'step' | '
   }
 }
 
-function TextField(props: { label: string; rows: number; value: string; onChange: (value: string) => void }) {
+const CODE_EXAMPLE = `const items = JSON.parse(steps.fetch.output)
+return items.filter((item: { open: boolean }) => item.open).length`
+
+function TextField(props: { label: string; rows: number; value: string; code?: boolean; placeholder?: string; onChange: (value: string) => void }) {
   return (
     <Field label={props.label}>
-      <textarea rows={props.rows} value={props.value} onChange={(event) => props.onChange(event.target.value)} />
+      <textarea className={props.code ? 'code' : undefined} spellCheck={!props.code} placeholder={props.placeholder} rows={props.rows} value={props.value} onChange={(event) => props.onChange(event.target.value)} />
     </Field>
+  )
+}
+
+/** Names and values, one pair on each line. */
+function PairsField(props: { label: string; hint: string; separator: string; pairs: Record<string, string>; onChange: (pairs: Record<string, string>) => void }) {
+  const { separator } = props
+  const split = (line: string) => {
+    const at = line.indexOf(separator)
+    return at < 0 ? [line, ''] : [line.slice(0, at).trim(), line.slice(at + 1).trim()]
+  }
+  return (
+    <LinesField
+      label={props.label}
+      hint={props.hint}
+      lines={Object.entries(props.pairs).map(([name, value]) => `${name}${separator === '=' ? ' = ' : ': '}${value}`)}
+      onChange={(lines) => props.onChange(Object.fromEntries(lines.map(split)) as Record<string, string>)}
+    />
   )
 }
 

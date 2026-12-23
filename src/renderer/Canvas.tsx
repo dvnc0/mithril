@@ -3,14 +3,16 @@ import {
   type Edge as FlowEdge, type Node, type NodeChange, type NodeProps, type OnNodesChange,
 } from '@xyflow/react'
 import '@xyflow/react/dist/style.css'
-import { useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { firstStep, PORTS, workflowProblems, type Port, type Step, type StepType, type Workflow } from '../shared/workflow.ts'
+import type { BotConnection, McpServer } from '../shared/mcp.ts'
 import type { Provider } from '../shared/provider.ts'
+import { Icon } from './Icon.tsx'
 import { StepFields } from './StepFields.tsx'
-import { addStep, connect, incomplete, layout, removeSteps, STEP_LABELS, summary, updateStep } from './steps.ts'
+import { addStep, connect, incomplete, layout, removeSteps, STEP_GROUPS, STEP_LABELS, summary, updateStep } from './steps.ts'
 
 type StepNode = Node<{ step: Step; problem: string | undefined; first: boolean }, 'step'>
-type Props = { workflow: Workflow; secrets: string[]; botNames: string[]; providers: Provider[]; onChange: (update: (workflow: Workflow) => Workflow) => void }
+type Props = { workflow: Workflow; secrets: string[]; servers: McpServer[]; connections: BotConnection[]; botNames: string[]; providers: Provider[]; onChange: (update: (workflow: Workflow) => Workflow) => void }
 
 const DRAG_TYPE = 'application/x-mithril-step'
 const NODE_TYPES = { step: StepCard }
@@ -22,11 +24,19 @@ export const Canvas = (props: Props) => (
   </ReactFlowProvider>
 )
 
-function Editor({ workflow, secrets, botNames, providers, onChange }: Props) {
+function Editor({ workflow, secrets, servers, connections, botNames, providers, onChange }: Props) {
   const flow = useReactFlow()
   /** What the canvas tracks about each step that is not part of the workflow, such as its size. */
   const [view, setView] = useState<Record<string, Partial<StepNode>>>({})
   const [selected, setSelected] = useState<string | null>(null)
+  /** A step added by clicking, to bring into view once its size is known. */
+  const showWhenDrawn = useRef<string | null>(null)
+  useEffect(() => {
+    if (!showWhenDrawn.current || !view[showWhenDrawn.current]?.measured) return
+    showWhenDrawn.current = null
+    const frame = requestAnimationFrame(() => void flow.fitView({ maxZoom: 1, padding: 0.12 }))
+    return () => cancelAnimationFrame(frame)
+  }, [view])
   const [selectedEdge, setSelectedEdge] = useState<string | null>(null)
 
   const places = layout(workflow)
@@ -71,27 +81,34 @@ function Editor({ workflow, secrets, botNames, providers, onChange }: Props) {
     onChange(() => added.workflow)
     setSelected(added.id)
     setSelectedEdge(null)
+    if (!position) showWhenDrawn.current = added.id
   }
 
   const step = workflow.steps.find(({ id }) => id === selected)
-  const problems = [...[...missing].map(([id, message]) => `${id}: ${message}`), ...(missing.size === 0 ? workflowProblems(workflow, secrets) : [])]
+  const problems = [...[...missing].map(([id, message]) => `${id}: ${message}`), ...(missing.size === 0 ? workflowProblems(workflow, secrets, connections) : [])]
   return (
     <div className="canvas-tab">
-      <div className="palette" role="toolbar" aria-label="Add a step">
-        {(Object.keys(STEP_LABELS) as StepType[]).map((type) => (
-          <button
-            key={type}
-            type="button"
-            draggable
-            title={`${STEP_LABELS[type].about}. Click to add, or drag onto the canvas.`}
-            onDragStart={(event) => event.dataTransfer.setData(DRAG_TYPE, type)}
-            onClick={() => add(type, null)}
-          >
-            {STEP_LABELS[type].name}
-          </button>
-        ))}
-      </div>
       <div className="canvas-body">
+        <div className="palette" role="toolbar" aria-label="Add a step" aria-orientation="vertical">
+          {STEP_GROUPS.map(({ name, types }) => (
+            <div key={name} role="group" aria-label={name}>
+              <h2>{name}</h2>
+              {types.map((type) => (
+                <button
+                  key={type}
+                  type="button"
+                  draggable
+                  title={`${STEP_LABELS[type].about}. Click to add, or drag onto the canvas.`}
+                  onDragStart={(event) => event.dataTransfer.setData(DRAG_TYPE, type)}
+                  onClick={() => add(type, null)}
+                >
+                  <Icon name={type} />
+                  {STEP_LABELS[type].name}
+                </button>
+              ))}
+            </div>
+          ))}
+        </div>
         <div
           className="canvas"
           onDragOver={(event) => event.preventDefault()}
@@ -126,7 +143,7 @@ function Editor({ workflow, secrets, botNames, providers, onChange }: Props) {
             <Background />
             <Controls showInteractive={false} />
           </ReactFlow>
-          {workflow.steps.length === 0 && <p className="canvas-empty">Add the first step from the bar above.</p>}
+          {workflow.steps.length === 0 && <p className="canvas-empty">Pick a first step on the left, or drag one here.</p>}
         </div>
         {step && (
           <aside className="inspector" aria-label={`Step ${step.id}`}>
@@ -135,6 +152,8 @@ function Editor({ workflow, secrets, botNames, providers, onChange }: Props) {
               step={step}
               workflow={workflow}
               secrets={secrets}
+              servers={servers}
+              connections={connections}
               botNames={botNames}
               providers={providers}
               onChange={(changed) => onChange((current) => updateStep(current, changed))}
@@ -167,11 +186,12 @@ function StepCard({ data: { step, problem, first } }: NodeProps<StepNode>) {
     <div className={`step-card${problem ? ' step-problem' : ''}`}>
       <Handle type="target" position={Position.Top} />
       <div className="step-kind">
+        <Icon name={step.type} />
         {STEP_LABELS[step.type].name}
         {first && <span> · first</span>}
       </div>
       <strong>{step.id}</strong>
-      <div className="step-summary">{problem ?? summary(step)}</div>
+      <div className="step-summary">{problem ?? summary(step).split('\n')[0]}</div>
       {ports.map((port, index) => (
         <Handle key={port} id={port} type="source" position={Position.Bottom} style={{ left: `${((index + 1) * 100) / (ports.length + 1)}%` }} title={PORT_LABELS[port]} />
       ))}

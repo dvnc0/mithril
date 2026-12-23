@@ -1,10 +1,11 @@
 import { z } from 'zod'
 import { HostPattern } from './hosts.ts'
 import { costOf, ModelRef, NO_ROUTING, Routing, type ModelInfo } from './model.ts'
+import { BotConnection } from './mcp.ts'
 import { DEFAULT_POLICY, Policy } from './policy.ts'
 import { Schedule } from './schedule.ts'
 import { SecretName } from './secret.ts'
-import { Workflow, workflowProblems } from './workflow.ts'
+import { Workflow, workflowProblems, type StepType } from './workflow.ts'
 
 export const BotConfig = z
   .strictObject({
@@ -29,6 +30,8 @@ export const BotConfig = z
   // Defaults let bots saved before these existed still load.
   network: z.strictObject({ allow: z.array(HostPattern).max(500) }).default({ allow: [] }),
   secrets: z.array(SecretName).max(100).default([]),
+  /** MCP servers, by name. */
+  connections: z.array(BotConnection).max(50).default([]),
   policy: Policy.default(DEFAULT_POLICY),
   /** Runs by itself while Mithril is open. */
   schedule: Schedule.nullable().default(null),
@@ -43,10 +46,11 @@ export const BotConfig = z
       context.addIssue({ code: 'custom', path: ['schedule'], message: 'Say what the bot should do on its schedule' })
     }
     if (config.kind !== 'workflow') return
-    const problems = workflowProblems(config.workflow ?? { steps: [], edges: [] }, config.secrets)
-    if (config.policy.shell === 'deny' && config.workflow?.steps.some(({ type }) => type === 'shell')) {
-      problems.push('This workflow has shell steps, but shell commands are blocked for this bot')
-    }
+    const problems = workflowProblems(config.workflow ?? { steps: [], edges: [] }, config.secrets, config.connections)
+    const uses = (...types: StepType[]) => config.workflow?.steps.some(({ type }) => types.includes(type))
+    if (config.policy.shell === 'deny' && uses('shell', 'code')) problems.push('This workflow runs commands or code, but shell commands are blocked for this bot')
+    if (config.policy.browser === 'deny' && uses('browser')) problems.push('This workflow uses the browser, which is blocked for this bot')
+    if (config.policy['mcp.use'] === 'deny' && uses('mcp')) problems.push('This workflow calls connected tools, which are blocked for this bot')
     for (const message of problems) context.addIssue({ code: 'custom', path: ['workflow'], message })
   })
 export type BotConfig = z.infer<typeof BotConfig>
@@ -114,6 +118,7 @@ export const defaultBot = (providerId = ''): BotConfig => ({
   limits: { maxTurns: 40, maxTokens: 500_000, maxMinutes: 30, maxCostUsd: null },
   network: { allow: [] },
   secrets: [],
+  connections: [],
   policy: DEFAULT_POLICY,
   schedule: null,
 })

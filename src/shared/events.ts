@@ -38,7 +38,7 @@ export type WorkerEvent = z.infer<typeof WorkerEvent>
 
 export const AuditEvent = z.discriminatedUnion('type', [
   ...WorkerEvent.options,
-  z.object({ type: z.literal('run.started'), botId: z.string(), config: BotConfig, task: z.string(), parentRunId: z.string().nullable().default(null), trigger: z.enum(['user', 'schedule', 'handoff']).default('user') }),
+  z.object({ type: z.literal('run.started'), botId: z.string(), config: BotConfig, task: z.string(), parentRunId: z.string().nullable().default(null), trigger: z.enum(['user', 'schedule', 'handoff', 'computer']).default('user') }),
   z.object({ type: z.literal('schedule.skipped'), botId: z.string(), reason: z.string() }),
   z.object({ type: z.literal('sandbox.started'), container: z.string(), image: z.string() }),
   z.object({
@@ -75,7 +75,7 @@ export const AuditEvent = z.discriminatedUnion('type', [
   z.object({ type: z.literal('run.finished'), status: RunStatus, reason: z.string().nullable() }),
   z.object({
     type: z.literal('config.changed'),
-    entity: z.enum(['bot', 'provider', 'computer', 'secret', 'memory', 'price']),
+    entity: z.enum(['bot', 'provider', 'computer', 'secret', 'memory', 'price', 'connection']),
     entityId: z.string(),
     action: z.enum(['created', 'updated', 'deleted', 'reset']),
     detail: z.unknown(),

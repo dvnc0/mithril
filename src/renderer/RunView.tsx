@@ -5,10 +5,13 @@ import type { Approval } from '../shared/policy.ts'
 import { call, onRunUpdate } from './api.ts'
 import { describeCall } from './describe.ts'
 import { Desktop } from './Desktop.tsx'
+import { Icon } from './Icon.tsx'
+import { Markdown } from './Markdown.tsx'
 import { NO_LIVE_TEXT, Timeline, type LiveText } from './Timeline.tsx'
 import { ErrorNote, OpenRun, StatusBadge, useAction } from './ui.tsx'
 
-export function RunView({ run, approvals }: { run: Run; approvals: Approval[] }) {
+export function RunView({ run, approvals, onRepeat }: { run: Run; approvals: Approval[]; onRepeat?: (task: string) => void }) {
+  const [expanded, setExpanded] = useState(false)
   const [records, setRecords] = useState<AuditRecord[]>([])
   const [live, setLive] = useState<LiveText>(NO_LIVE_TEXT)
   const { busy, error, run: act } = useAction()
@@ -74,6 +77,9 @@ export function RunView({ run, approvals }: { run: Run; approvals: Approval[] })
   const sites = pending.filter(({ subject }) => subject.kind === 'network')
   const hasComputer = (run.status === 'running' && started) || (run.status === 'waiting' && computerAlive)
 
+  const isVisit = records.some(({ event }) => event.type === 'run.started' && event.trigger === 'computer')
+  const isOver = run.status !== 'running' && run.status !== 'waiting'
+
   return (
     <div className="run">
       <div className="run-bar">
@@ -86,7 +92,12 @@ export function RunView({ run, approvals }: { run: Run; approvals: Approval[] })
         )}
         <Totals records={records} />
         <span className="spacer" />
-        <button disabled={busy} onClick={() => void act(async () => void (await call('runs:export', run.id)))}>
+        {isOver && !isVisit && onRepeat && run.task && (
+          <button className="quiet" onClick={() => onRepeat(run.task)}>
+            Use this task again
+          </button>
+        )}
+        <button className="quiet" disabled={busy} onClick={() => void act(async () => void (await call('runs:export', run.id)))}>
           Export log
         </button>
         {(run.status === 'running' || run.status === 'waiting') && (
@@ -95,14 +106,14 @@ export function RunView({ run, approvals }: { run: Run; approvals: Approval[] })
             disabled={busy}
             onClick={() => void act(async () => void (await call('runs:stop', run.id)))}
           >
-            Stop
+            {isVisit ? 'Close computer' : 'Stop'}
           </button>
         )}
       </div>
       <ErrorNote message={error} />
-      <div className="run-body">
+      <div className={`run-body${hasComputer && (expanded || isVisit) ? ' expanded' : ''}`}>
         <Timeline records={records} live={live} />
-        {hasComputer && <Computer runId={run.id} records={records} />}
+        {hasComputer && <Computer runId={run.id} records={records} isVisit={isVisit} expanded={expanded} onExpand={setExpanded} />}
       </div>
       {sites.length > 1 && <SitesCard approvals={sites} />}
       {pending
@@ -133,7 +144,9 @@ function Totals({ records }: { records: AuditRecord[] }) {
   )
 }
 
-function Computer({ runId, records }: { runId: string; records: AuditRecord[] }) {
+type ComputerProps = { runId: string; records: AuditRecord[]; isVisit: boolean; expanded: boolean; onExpand: (expanded: boolean) => void }
+
+function Computer({ runId, records, isVisit, expanded, onExpand }: ComputerProps) {
   const { busy, error, run: act } = useAction()
   const lastControl = records.map(({ event }) => event).findLast((event) => event.type === 'user.control')
   const controlling = lastControl?.type === 'user.control' && lastControl.taken
@@ -149,16 +162,31 @@ function Computer({ runId, records }: { runId: string; records: AuditRecord[] })
     <aside className="computer" aria-label="The bot’s computer">
       <div className="run-bar">
         <h2>Computer</h2>
-        <button
-          className={controlling ? 'primary' : ''}
-          disabled={busy}
-          onClick={() => void act(async () => void (await call('runs:control', { runId, taken: !controlling })))}
-        >
-          {controlling ? 'Hand back' : 'Take control'}
-        </button>
+        <span className="spacer" />
+        {controlling &&
+          (['browser', 'terminal'] as const).map((app) => (
+            <button key={app} disabled={busy} onClick={() => void act(async () => void (await call('computer:launch', { runId, app })))}>
+              Open {app}
+            </button>
+          ))}
+        {!isVisit && (
+          <>
+            <button aria-pressed={expanded} onClick={() => onExpand(!expanded)}>
+              <Icon name="expand" /> {expanded ? 'Show log' : 'Enlarge'}
+            </button>
+            <button
+              className={controlling ? 'primary' : ''}
+              disabled={busy}
+              onClick={() => void act(async () => void (await call('runs:control', { runId, taken: !controlling })))}
+            >
+              {controlling ? 'Hand back' : 'Take control'}
+            </button>
+          </>
+        )}
       </div>
       <Desktop runId={runId} interactive={controlling} />
-      {controlling && <p className="hint">The bot is waiting while you use its computer. Sites you sign in to stay signed in for this bot.</p>}
+      {isVisit && <p className="hint">Files and sign-ins stay on this computer for the bot. Only the sites this bot may reach will open.</p>}
+      {controlling && !isVisit && <p className="hint">The bot is waiting while you use its computer. Sites you sign in to stay signed in for this bot.</p>}
       <ErrorNote message={error} />
       {blocked.size > 0 && (
         <details>
@@ -231,7 +259,7 @@ function QuestionCard({ approval }: { approval: Approval }) {
       }}
     >
       <div className="approval-text">
-        <strong className="prose">{approval.subject.kind === 'question' && approval.subject.message}</strong>
+        {approval.subject.kind === 'question' && <Markdown text={approval.subject.message} />}
         <textarea aria-label="Your answer" rows={2} autoFocus value={answer} onChange={(event) => setAnswer(event.target.value)} />
         <ErrorNote message={error} />
       </div>
@@ -254,7 +282,7 @@ function ApprovalCard({ approval }: { approval: Approval }) {
       <div className="approval-text">
         {subject.kind === 'tool' && (
           <>
-            <strong>{subject.name === 'shell' ? 'Run this command?' : 'Allow this step?'}</strong>
+            <strong>{subject.name === 'shell' ? 'Run this command?' : subject.name.includes('__') ? 'Use this connected tool?' : 'Allow this step?'}</strong>
             <pre>{describeCall(subject.name, subject.input)}</pre>
           </>
         )}
@@ -264,7 +292,7 @@ function ApprovalCard({ approval }: { approval: Approval }) {
             <span className="hint">Applies to the rest of this run. The bot could send anything on its computer there.</span>
           </>
         )}
-        {subject.kind === 'step' && <strong className="prose">{subject.message}</strong>}
+        {subject.kind === 'step' && <Markdown text={subject.message} />}
         {subject.kind === 'secret' && (
           <>
             <strong>

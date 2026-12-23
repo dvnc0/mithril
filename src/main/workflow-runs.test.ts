@@ -5,7 +5,7 @@ import { join } from 'node:path'
 import { afterEach, beforeEach, expect, test, vi } from 'vitest'
 import type { EgressProxy } from '../egress/proxy.ts'
 import type { SandboxRuntime } from '../sandbox/runtime.ts'
-import { defaultBot, type Bot, type BotConfig } from '../shared/bot.ts'
+import { BotConfig, defaultBot, type Bot } from '../shared/bot.ts'
 import type { Run } from '../shared/events.ts'
 import { Workflow } from '../shared/workflow.ts'
 import type { ToWorker } from '../shared/worker.ts'
@@ -25,6 +25,8 @@ let uploads: string[]
 let respond: (command: string) => { exitCode: number; output: string }
 let providerId: string
 let manager: () => RunManager
+let toolCalls: { tool: string; input: unknown }[]
+let toolAnswer: string
 
 beforeEach(() => {
   dir = mkdtempSync(join(tmpdir(), 'mithril-flow-'))
@@ -33,6 +35,8 @@ beforeEach(() => {
   workers = []
   commands = []
   uploads = []
+  toolCalls = []
+  toolAnswer = 'done'
   respond = () => ({ exitCode: 0, output: 'ok' })
   const sandbox: SandboxRuntime = {
     image: 'img',
@@ -67,6 +71,16 @@ beforeEach(() => {
       startEgress: async () => ({ close: async () => {} }) as EgressProxy,
       egressRoot: '/nowhere',
       publish: () => {},
+      mcp: {
+        connect: async () => ({
+          call: async (tool, input) => {
+            toolCalls.push({ tool, input })
+            return toolAnswer
+          },
+          close: async () => {},
+        }),
+        secretsOf: async () => ['canary-token-9'],
+      },
     })
   runs = manager()
 })
@@ -336,4 +350,65 @@ test('keys of every provider a bot uses are hidden, in the log and in what an ag
   agentReplies('It is sk-second-provider')
   await until(run, 'completed')
   expect(JSON.stringify(store.runEvents(run.id))).not.toContain('sk-second-provider')
+})
+
+const TOOL = { name: 'create_issue', description: 'Creates', inputSchema: { type: 'object', properties: { title: { type: 'string' }, count: { type: 'number' } } } }
+const connect = () => store.setMcpTools(store.saveMcpServer(undefined, { name: 'tracker', url: 'https://t.dev', auth: { type: 'none' } }).id, [TOOL, { ...TOOL, name: 'delete_all' }])
+const CALL = { id: 'call', type: 'mcp', server: 'tracker', tool: 'create_issue', input: { title: 'From {{task}}', count: '2' } }
+
+test('a connected tool asks first, then runs, and its credentials stay out of the log', async () => {
+  connect()
+  toolAnswer = 'Made it with canary-token-9'
+  const bot = save('T', [CALL], [], { connections: [{ server: 'tracker', tools: null }] })
+  const run = runs.start(bot, 'Ada')
+  await until(run, 'waiting')
+  expect(toolCalls).toEqual([])
+  expect(store.pendingApprovals()[0]?.subject).toMatchObject({ kind: 'tool', name: 'tracker__create_issue', input: { title: 'From Ada', count: 2 } })
+  answer(true)
+  await until(run, 'completed')
+  expect(toolCalls).toEqual([{ tool: 'create_issue', input: { title: 'From Ada', count: 2 } }])
+  expect(finished(run)[0]).toContain('Made it with')
+  expect(JSON.stringify(store.runEvents(run.id))).not.toContain('canary-token-9')
+})
+
+test('a bot cannot call tools it was not given, whatever its agent asks for', async () => {
+  connect()
+  const policy = { ...defaultBot().policy, 'mcp.use': 'allow' as const }
+  const run = runs.start(save('A', [{ id: 'a', type: 'agent', prompt: 'x' }], [], { policy, connections: [{ server: 'tracker', tools: ['create_issue'] }] }), '')
+  await vi.waitFor(() => expect(workers).toHaveLength(1))
+  expect(workers[0]?.sent[0]).toMatchObject({ connected: [{ id: 'tracker__create_issue' }] })
+  workers[0]?.emit({ type: 'host', id: 1, request: { kind: 'mcp', id: 'tracker__delete_all', input: {} } })
+  await vi.waitFor(() => expect(workers[0]?.sent.at(-1)).toMatchObject({ type: 'host', message: expect.stringContaining('may not use that tool') }))
+  expect(toolCalls).toEqual([])
+  await runs.stop(run.id)
+  expect(() => save('B', [CALL], [], { policy, connections: [{ server: 'tracker', tools: ['delete_all'] }] })).not.toThrow()
+  expect(BotConfig.safeParse(save('B2', [CALL], [], { connections: [] }).config).success).toBe(false)
+})
+
+test('code and browser steps follow the bot’s permissions', async () => {
+  const policy = { ...defaultBot().policy, shell: 'ask' as const, browser: 'ask' as const }
+  const bot = save('C', [{ id: 'c', type: 'code', code: 'return 1' }, { id: 'b', type: 'browser', action: 'read' }], line('c', 'b'), { policy })
+  respond = (command) => ({ exitCode: 0, output: command.startsWith('node') ? 'log line\nmithril-result:one' : '{"ok":true,"text":"Page: x"}' })
+  const run = runs.start(bot, '')
+  await until(run, 'waiting')
+  expect(commands).toEqual([])
+  answer(true)
+  await vi.waitFor(() => expect(store.pendingApprovals()[0]?.subject).toMatchObject({ name: 'browser' }))
+  expect(commands).toHaveLength(1)
+  answer(true)
+  await until(run, 'completed')
+  expect(finished(run)).toEqual(['c:next:one', 'b:next:Page: x'])
+})
+
+test('opening the computer starts no agent, blocks the bot, and closes cleanly', async () => {
+  const bot = save('V', [{ id: 'a', type: 'shell', command: 'x' }], [])
+  const run = runs.openComputer(bot)
+  await vi.waitFor(() => expect(store.runEvents(run.id).at(-1)?.event).toMatchObject({ type: 'user.control', taken: true }))
+  expect(() => runs.start(bot, '')).toThrow('already running')
+  expect(() => runs.setControl(run.id, false)).toThrow('No bot is using')
+  await runs.launchApp(run.id, 'terminal')
+  expect(commands[0]).toContain('xterm')
+  expect(workers).toEqual([])
+  await runs.stop(run.id)
+  expect(store.getRun(run.id)).toMatchObject({ status: 'completed', reason: 'You closed the computer' })
 })

@@ -1,23 +1,23 @@
-import { ImageBlock, TextBlock, tool, type Tool } from '@strands-agents/sdk'
+import { ImageBlock, TextBlock, tool, type JSONSchema, type Tool } from '@strands-agents/sdk'
 import { z } from 'zod'
+import { BROWSER_COMMAND, readBrowserReply, SCREENSHOT_COMMAND } from '../shared/browser.ts'
 import type { ToolName } from '../shared/policy.ts'
+import type { WorkerStart } from '../shared/worker.ts'
 import type { EngineDeps } from './engine.ts'
 
 const DEFAULT_TIMEOUT_SEC = 120
 const MAX_TIMEOUT_SEC = 600
-const BROWSER_SOCKET = '/tmp/mithril/browser.sock'
-const SCREENSHOT = '/tmp/mithril/screen.jpg'
 
 type ToolDeps = Pick<EngineDeps, 'exec' | 'host' | 'onDelta' | 'signal'>
 
 /** Every tool acts through `exec`, inside the bot's container, or through the main process. */
-export function createTools(enabled: ToolName[], deps: ToolDeps, gateNotes: Map<string, string>): Tool[] {
+export function createTools(enabled: ToolName[], deps: ToolDeps, gateNotes: Map<string, string>, connected: WorkerStart['connected'] = []): Tool[] {
   const optional: Record<ToolName, () => Tool> = {
     shell: () => shellTool(deps),
     browser: () => browserTool(deps),
     computer: () => computerTool(deps),
   }
-  return [...enabled.map((name) => optional[name]()), requestSitesTool(gateNotes), saveArtifactTool(deps), memoryTool(deps)]
+  return [...enabled.map((name) => optional[name]()), requestSitesTool(gateNotes), saveArtifactTool(deps), memoryTool(deps), ...connected.map((item) => connectedTool(item, deps))]
 }
 
 function shellTool({ exec, onDelta, signal }: ToolDeps): Tool {
@@ -41,8 +41,6 @@ function shellTool({ exec, onDelta, signal }: ToolDeps): Tool {
   })
 }
 
-const BrowserReply = z.object({ ok: z.boolean(), text: z.string() })
-
 function browserTool({ exec, signal }: ToolDeps): Tool {
   return tool({
     name: 'browser',
@@ -60,10 +58,9 @@ function browserTool({ exec, signal }: ToolDeps): Tool {
       submit: z.boolean().optional().describe('Press Enter after typing'),
     }),
     callback: async (action) => {
-      const command = `until [ -S ${BROWSER_SOCKET} ]; do sleep 0.1; done; curl -sS --max-time 100 --unix-socket ${BROWSER_SOCKET} --data-binary @- http://browser/`
-      const { output, exitCode } = await exec(command, { timeoutSec: 110, signal, stdin: JSON.stringify(action), maxOutput: 400_000 })
+      const { output, exitCode } = await exec(BROWSER_COMMAND, { timeoutSec: 110, signal, stdin: JSON.stringify(action), maxOutput: 400_000 })
       if (exitCode !== 0) throw new Error(`The browser did not respond: ${output}`)
-      const reply = BrowserReply.parse(JSON.parse(output))
+      const reply = readBrowserReply(output)
       if (!reply.ok) throw new Error(reply.text)
       return reply.text
     },
@@ -100,7 +97,7 @@ function computerTool({ exec, signal }: ToolDeps): Tool {
         'mkdir -p /tmp/mithril',
         `{ ${xdotool(input)}; } >/tmp/mithril/input.log 2>&1 || { cat /tmp/mithril/input.log; exit 3; }`,
         input.action === 'screenshot' ? 'true' : 'sleep 0.6',
-        `scrot --overwrite --pointer --quality 70 ${SCREENSHOT} && base64 --wrap=0 ${SCREENSHOT}`,
+        SCREENSHOT_COMMAND,
       ].join('\n')
       const { output, exitCode } = await exec(command, { timeoutSec: 60, signal, maxOutput: 8_000_000 })
       if (exitCode !== 0) throw new Error(`That did not work: ${output}`)
@@ -147,6 +144,15 @@ function requestSitesTool(gateNotes: Map<string, string>): Tool {
     description: 'Ask the user to let this run reach more websites, for example ones a page needs to work. Ask for everything you need in one call, and leave out ads and trackers. Returns what was decided for each. Open the page again afterwards.',
     inputSchema: z.object({ hosts: z.array(z.string()).min(1).max(10).describe('Exact names, like cdn.example.com') }),
     callback: (_input, context) => gateNotes.get(context?.toolUse.toolUseId ?? '') ?? 'No decision was made.',
+  })
+}
+
+function connectedTool({ id, description, inputSchema }: WorkerStart['connected'][number], { host }: ToolDeps): Tool {
+  return tool({
+    name: id,
+    description: description || id,
+    inputSchema: inputSchema as JSONSchema,
+    callback: (input) => host({ kind: 'mcp', id, input: (input ?? {}) as Record<string, unknown> }),
   })
 }
 

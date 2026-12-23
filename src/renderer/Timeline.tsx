@@ -4,6 +4,8 @@ import { errorMessage } from '../shared/errors.ts'
 import { formatCost } from '../shared/model.ts'
 import { call } from './api.ts'
 import { describeCall, describeSubject } from './describe.ts'
+import { Icon } from './Icon.tsx'
+import { Markdown } from './Markdown.tsx'
 import { STEP_LABELS } from './steps.ts'
 import type { StepType } from '../shared/workflow.ts'
 import { formatDuration, formatSize, OpenRun, StatusBadge } from './ui.tsx'
@@ -19,7 +21,7 @@ const FILTERS = {
   },
   actions: { label: 'Actions', shows: ({ type }) => type === 'tool.call' || type === 'handoff.started' || type === 'secret.used' },
   network: { label: 'Network', shows: ({ type }) => type === 'network.request' },
-  decisions: { label: 'Your decisions', shows: ({ type }) => type === 'approval.decided' || type === 'user.control' || type === 'run.stop_requested' },
+  decisions: { label: 'Decisions', shows: ({ type }) => type === 'approval.decided' || type === 'user.control' || type === 'run.stop_requested' },
   problems: { label: 'Problems', shows: (event, records) => isProblem(event, records) },
 } satisfies Record<string, { label: string; shows: (event: AuditEvent, records: AuditRecord[]) => boolean }>
 type Filter = keyof typeof FILTERS
@@ -69,7 +71,11 @@ export function Timeline({ records, live }: { records: AuditRecord[]; live: Live
           ),
         )}
         {filter !== 'all' && spans.every(({ inside }) => inside.length === 0) && <p className="empty">Nothing to show</p>}
-        {live.text && filter === 'all' && <div className="entry prose">{live.text}</div>}
+        {live.text && filter === 'all' && (
+          <div className="entry">
+            <Markdown text={live.text} />
+          </div>
+        )}
         <div ref={end} />
       </div>
     </div>
@@ -85,9 +91,9 @@ function StepSpan({ step, records, children }: { step: AuditRecord; records: Aud
   return (
     <details className="span" open>
       <summary>
-        <strong>{event.stepId}</strong> <span className="hint">{STEP_LABELS[event.kind as StepType]?.name ?? event.kind}</span>
+        <Icon name={event.kind as StepType} /> <strong>{event.stepId}</strong> <span className="hint">{STEP_LABELS[event.kind as StepType]?.name ?? event.kind}</span>
         <span className={failed ? 'error' : 'hint'}>
-          {finish ? `${failed ? 'Failed after ' : ''}${formatDuration(Date.parse(finish.ts) - Date.parse(step.ts))}` : 'Not finished'}
+          {finish ? `${failed ? 'Failed after ' : ''}${formatDuration(Date.parse(finish.ts) - Date.parse(step.ts))}` : records.some(({ event: other }) => other.type === 'run.finished') ? 'Not finished' : 'In progress'}
         </span>
       </summary>
       <div className="span-body">{children}</div>
@@ -193,9 +199,9 @@ function StepOutcome({ record, records }: { record: AuditRecord; records: AuditR
   const start = records.findLast(({ seq, event: other }) => seq < record.seq && other.type === 'step.started')?.event
   const kind = start?.type === 'step.started' ? start.kind : ''
   const output = event.values['output'] ?? ''
-  if (kind === 'message') return <div className="entry prose message">{output}</div>
+  if (kind === 'message') return <div className="entry message"><Markdown text={output} /></div>
   if (['question', 'memory', 'wait', 'pick'].includes(kind) && output) return <div className="entry prose">{output}</div>
-  if (kind === 'handoff') return <div className="entry prose">{output}</div>
+  if (kind === 'handoff') return <div className="entry"><Markdown text={output} /></div>
   if (event.status === 'success' && kind === 'condition') return <Note record={record}>{output === 'true' ? 'Yes' : 'No'}</Note>
   if (event.status === 'success' && kind === 'loop') return <Note record={record}>{output}</Note>
   return null
@@ -234,7 +240,7 @@ function Entry({ record, records, live }: { record: AuditRecord; records: AuditR
       const reason = request?.type === 'model.call' ? request.reason : null
       return (
         <>
-          {event.text && <div className="entry prose">{event.text}</div>}
+          {event.text && <div className="entry"><Markdown text={event.text} /></div>}
           {event.error && <p className="entry error">Model call failed: {event.error}</p>}
           <Note record={record}>
             {event.modelId || 'Model'} {event.error ? 'failed after' : 'replied in'} {formatDuration(event.durationMs)}

@@ -3,8 +3,13 @@ import type { ApprovalSubject } from '../shared/policy.ts'
 /** One line saying what a tool call does. */
 export function describeCall(name: string, input: unknown): string {
   const fields: Record<string, unknown> = typeof input === 'object' && input !== null ? { ...input } : {}
+  if (name.includes('__')) {
+    const [server, tool] = name.split('__')
+    return [`${server}: ${tool}`, ...Object.entries(fields).map(([key, value]) => `${key}: ${typeof value === 'string' ? value : JSON.stringify(value)}`)].join('\n')
+  }
   const { command, action, hosts, path, ...rest } = fields
   if (name === 'shell' && typeof command === 'string') return command
+  if (name === 'code') return String(rest['code']).trim()
   if (name === 'http') return `${String(rest['method'])} ${String(rest['url'])}`
   if (name === 'file' && typeof action === 'string') return `${action[0]?.toUpperCase()}${action.slice(1)} ${String(path)}`
   if (name === 'memory' && typeof action === 'string') return `${action[0]?.toUpperCase()}${action.slice(1)} memory: ${String(rest['key'])}`

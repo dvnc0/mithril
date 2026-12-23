@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import electronPath from 'electron'
 import { chromium, expect, test as base, type Page } from '@playwright/test'
+import { startMockMcp } from '../mock-mcp.ts'
 import { startMockOpenAI, type Reply } from '../mock-openai.ts'
 
 const MODELS = [...Array.from({ length: 293 }, (_, index) => `vendor/model-${String(index).padStart(3, '0')}`), 'mock-model']
@@ -124,6 +125,9 @@ test('the window cannot be sent to another page', async ({ launch }) => {
   await page.waitForTimeout(500)
   expect(page.url()).toBe(before)
   expect(await page.evaluate(() => window.open('https://example.com/'))).toBeNull()
+  for (const link of ['file:///etc/passwd', 'javascript:alert(1)', 'smb://host/x']) {
+    expect(await page.evaluate((url) => window.mithril.invoke('system:openLink', url), link)).toMatchObject({ ok: false })
+  }
   await page.reload()
   await expect(page.getByRole('heading', { name: 'Tester' })).toBeVisible()
 })
@@ -420,4 +424,84 @@ test('ask, remember, and show a message, then look at the memory', async ({ laun
   await expect(again.getByLabel('Memories')).toContainText('Oslo')
   await again.getByRole('button', { name: 'Forget city' }).click()
   await expect(again.getByText('Nothing yet.')).toBeVisible()
+})
+
+test('connect a server with a key, choose its tools, and let an agent use one', async ({ launch }) => {
+  const mcp = await startMockMcp({ key: { header: 'Authorization', value: 'Bearer canary-mcp-key-1' } })
+  const { page, requests } = await launch([
+    { tool: { name: 'tracker__create_issue', input: { title: 'Broken door' } } },
+    { text: '## Report\n\n- Made **one** issue\n\n| A | B |\n|---|---|\n| 1 | 2 |\n\n[Site](https://evil.example/x) <img src=x onerror=alert(1)>' },
+  ])
+  await page.getByRole('button', { name: 'Connections' }).click()
+  await page.getByRole('button', { name: 'Add connection' }).click()
+  await page.getByLabel('Name').fill('tracker')
+  await page.getByLabel('Address').fill(mcp.url)
+  await page.getByLabel('How to sign in').selectOption('key')
+  await page.getByRole('textbox', { name: /^API key/ }).fill('canary-mcp-key-1')
+  await page.getByRole('button', { name: 'Save and connect' }).click()
+  await expect(page.getByLabel('Tools')).toContainText('create_issue')
+  await page.screenshot({ path: 'test-results/connection.png' })
+  await page.getByRole('button', { name: 'Tester' }).click()
+  await page.getByRole('button', { name: 'Settings', exact: true }).click()
+  await page.getByRole('checkbox', { name: /tracker/ }).check()
+  await page.getByRole('button', { name: 'Save changes' }).click()
+  await expect(page.getByText('Saved', { exact: true })).toBeVisible()
+  await page.getByRole('button', { name: 'Run', exact: true }).click()
+  await page.getByLabel('Task').fill('Report the door')
+  await page.getByLabel('Task').press('Control+Enter')
+  await expect(page.getByText('Use this connected tool?')).toBeVisible({ timeout: 20_000 })
+  await page.screenshot({ path: 'test-results/tool-approval.png' })
+  await page.getByRole('button', { name: 'Approve' }).click()
+  await expect(page.getByRole('heading', { name: 'Report' })).toBeVisible({ timeout: 20_000 })
+  await expect(page.locator('.markdown table')).toBeVisible()
+  await expect(page.locator('.markdown img, .markdown a')).toHaveCount(0)
+  await page.screenshot({ path: 'test-results/markdown.png' })
+  expect(mcp.calls).toEqual([{ name: 'create_issue', arguments: { title: 'Broken door' } }])
+  expect(JSON.stringify(requests)).not.toContain('canary-mcp-key-1')
+  await expect(page.locator('body')).not.toContainText('canary-mcp-key-1')
+  mcp.close()
+})
+
+test('open the bot’s computer without a run, and close it', async ({ launch }) => {
+  const { page } = await launch([{ text: 'unused' }])
+  await page.getByRole('button', { name: 'Open computer' }).click()
+  await expect(page.locator('.screen[data-connected=true]')).toBeVisible({ timeout: 20_000 })
+  await page.getByRole('button', { name: 'Open terminal' }).click()
+  await page.getByRole('button', { name: 'Open browser' }).click()
+  await expect(page.getByRole('button', { name: 'Open browser' })).toBeEnabled({ timeout: 20_000 })
+  await page.waitForTimeout(500)
+  await page.screenshot({ path: 'test-results/visit.png' })
+  await page.getByRole('button', { name: 'Close computer' }).click()
+  await expect(page.locator('.finish')).toContainText('You closed the computer', { timeout: 20_000 })
+})
+
+test('write TypeScript in a workflow, insert values by clicking, and keep unsaved edits safe', async ({ launch }) => {
+  const { page } = await launch([{ text: 'unused' }])
+  await page.getByRole('button', { name: 'New bot' }).click()
+  await page.getByLabel('Name').fill('Coder')
+  await page.getByRole('radio', { name: /Workflow/ }).check()
+  await page.getByRole('combobox', { name: 'Model', exact: true }).fill('mock')
+  await page.getByRole('option', { name: 'mock-model' }).click()
+  await page.getByRole('button', { name: 'Steps', exact: true }).click()
+  const palette = page.getByRole('toolbar', { name: 'Add a step' })
+  const inspector = page.locator('.inspector')
+  await palette.getByRole('button', { name: 'TypeScript' }).click()
+  await inspector.getByLabel('Code').fill('const n: number = 6 * 7\nreturn `**${n}** for ` + ')
+  await inspector.getByRole('button', { name: 'task', exact: true }).click()
+  await expect(inspector.getByLabel('Code')).toHaveValue(/for ` \+ task$/)
+  await palette.getByRole('button', { name: 'Message' }).click()
+  await inspector.getByRole('button', { name: 'code.output' }).click()
+  await expect(inspector.getByRole('textbox', { name: 'Message', exact: true })).toHaveValue('{{code.output}}')
+  await page.screenshot({ path: 'test-results/builder.png' })
+  // Leaving is refused while the confirmation is dismissed.
+  page.once('dialog', (dialog) => void dialog.dismiss())
+  await page.getByRole('button', { name: 'Run history' }).click()
+  await expect(inspector).toBeVisible()
+  await page.getByRole('button', { name: 'Create bot' }).click()
+  await page.getByRole('button', { name: 'Run', exact: true }).click()
+  await page.getByLabel('Task').fill('Ada')
+  await page.getByRole('button', { name: 'Start run' }).click()
+  await expect(page.locator('.message strong')).toHaveText('42', { timeout: 20_000 })
+  await expect(page.locator('.message')).toContainText('for Ada')
+  await page.screenshot({ path: 'test-results/code-run.png' })
 })
