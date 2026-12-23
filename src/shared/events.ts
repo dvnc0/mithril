@@ -34,7 +34,7 @@ export type WorkerEvent = z.infer<typeof WorkerEvent>
 
 export const AuditEvent = z.discriminatedUnion('type', [
   ...WorkerEvent.options,
-  z.object({ type: z.literal('run.started'), botId: z.string(), config: BotConfig, task: z.string() }),
+  z.object({ type: z.literal('run.started'), botId: z.string(), config: BotConfig, task: z.string(), parentRunId: z.string().nullable().default(null) }),
   z.object({ type: z.literal('sandbox.started'), container: z.string(), image: z.string() }),
   z.object({
     type: z.literal('network.request'),
@@ -49,6 +49,19 @@ export const AuditEvent = z.discriminatedUnion('type', [
   z.object({ type: z.literal('artifact.exported'), name: z.string(), hash: z.string() }),
   z.object({ type: z.literal('file.uploaded'), botId: z.string(), name: z.string(), size: z.number(), hash: z.string() }),
   z.object({ type: z.literal('user.control'), taken: z.boolean() }),
+  z.object({ type: z.literal('step.started'), stepId: z.string(), kind: z.string() }),
+  z.object({
+    type: z.literal('step.finished'),
+    stepId: z.string(),
+    status: z.enum(['success', 'error']),
+    /** Which way the workflow continues. */
+    port: z.string(),
+    /** What later steps can refer to. */
+    values: z.record(z.string(), z.string()),
+  }),
+  z.object({
+    type: z.literal('handoff.started'), stepId: z.string(), botId: z.string(), botName: z.string(), childRunId: z.string(), files: z.array(z.string()),
+  }),
   z.object({ type: z.literal('approval.requested'), approvalId: z.string(), subject: ApprovalSubject }),
   z.object({ type: z.literal('approval.decided'), approvalId: z.string(), subject: ApprovalSubject, approved: z.boolean() }),
   z.object({ type: z.literal('run.paused') }),
@@ -71,6 +84,8 @@ export type Run = {
   id: string
   botId: string
   botName: string
+  /** The run that handed off to this one. */
+  parentRunId: string | null
   task: string
   status: RunStatus
   reason: string | null

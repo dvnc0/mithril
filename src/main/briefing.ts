@@ -15,7 +15,7 @@ export function writeBriefing(
       deny: 'All other sites are blocked.',
     }[config.policy['network.newDomain']],
   )
-  if (config.policy.browser !== 'deny') {
+  if (config.policy.browser !== 'deny' && config.policy['network.pageContent'] === 'deny') {
     lines.push('In the browser, parts of a page that come from unlisted sites are blocked without asking. If a page needs them, use request_sites.')
   }
   lines.push('Network access works through a proxy that is already configured, for http on port 80 and https on port 443 only.')
@@ -25,7 +25,7 @@ export function writeBriefing(
     )
   }
   for (const { subject, status } of approvals.toReversed()) {
-    if (subject.kind === 'tool' || (status !== 'approved' && status !== 'denied')) continue
+    if (subject.kind === 'tool' || subject.kind === 'step' || (status !== 'approved' && status !== 'denied')) continue
     const what = subject.kind === 'network' ? `access to ${subject.host}` : `using ${subject.name} with ${subject.host}`
     lines.push(`The user ${status} ${what}.`)
   }

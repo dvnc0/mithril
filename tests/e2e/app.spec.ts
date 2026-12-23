@@ -132,7 +132,7 @@ const SECRET = 'canary-e2e-secret-value'
 
 test('an approval survives restarting the app, and the run continues', async ({ launch }) => {
   const { page, restart } = await launch([{ command: 'echo "deployed on $(hostname)"' }, { text: 'Deployment finished.' }])
-  await page.getByRole('button', { name: 'Settings' }).click()
+  await page.getByRole('button', { name: 'Settings', exact: true }).click()
   await page.getByLabel('Shell commands').selectOption('ask')
   await page.getByRole('button', { name: 'Save changes' }).click()
   await expect(page.getByText('Saved')).toBeVisible()
@@ -163,7 +163,7 @@ test('a bot gets a stand-in for its secret and must ask before reaching a new si
   await page.getByLabel('Value').fill(SECRET)
   await page.getByRole('button', { name: 'Save secret' }).click()
   await page.getByRole('button', { name: 'Tester' }).click()
-  await page.getByRole('button', { name: 'Settings' }).click()
+  await page.getByRole('button', { name: 'Settings', exact: true }).click()
   await page.getByLabel('DEMO_TOKEN').check()
   await page.getByRole('button', { name: 'Save changes' }).click()
   await expect(page.getByText('Saved')).toBeVisible()
@@ -185,7 +185,7 @@ test('a bot gets a stand-in for its secret and must ask before reaching a new si
 
 test('the model list shows everything, whatever is already chosen, and can be searched', async ({ launch }) => {
   const { page } = await launch([{ text: 'ok' }])
-  await page.getByRole('button', { name: 'Settings' }).click()
+  await page.getByRole('button', { name: 'Settings', exact: true }).click()
   const model = page.getByRole('combobox', { name: 'Model', exact: true })
   await expect(model).toHaveValue('mock-model')
   await model.click()
@@ -208,7 +208,7 @@ test('attach a file, watch the browser work, take control, and get a file back',
     { tool: { name: 'browser', input: { action: 'look' } } },
     { text: 'All done.' },
   ])
-  await page.locator('input[type=file]').setInputFiles({
+  await page.locator('.composer input[type=file]').setInputFiles({
     name: 'input.html', mimeType: 'text/html', buffer: Buffer.from('<title>Invoice</title><body style="background:#2a6;height:90vh" onclick="document.body.append(\'[click]\')"><h1>Invoice 42</h1>'),
   })
   await expect(page.getByText('Attached: input.html')).toBeVisible()
@@ -250,4 +250,104 @@ test('several sites are answered together', async ({ launch }) => {
   const seen = JSON.stringify(requests.at(-1))
   expect(seen).toContain('images.example.com: allowed')
   expect(seen).toContain('ads.example.com: the user denied')
+})
+
+test('draw a workflow, see it as YAML, run it, and hand work to another bot', async ({ launch }) => {
+  const { page, requests } = await launch([{ text: 'Counted: seven.' }, { text: 'The helper agrees.' }])
+  // The bot made at launch becomes the helper.
+  await page.getByRole('button', { name: 'New bot' }).click()
+  await page.getByLabel('Name').fill('Flow')
+  await page.getByRole('radio', { name: /Workflow/ }).check()
+  await page.getByRole('combobox', { name: 'Model', exact: true }).fill('mock')
+  await page.getByRole('option', { name: 'mock-model' }).click()
+  await page.getByRole('button', { name: 'Steps', exact: true }).click()
+
+  const palette = page.getByRole('toolbar', { name: 'Add a step' })
+  const inspector = page.locator('.inspector')
+  await palette.getByRole('button', { name: 'Command' }).click()
+  await inspector.getByLabel('Command').fill('echo "seven $(echo things)" | tee count.txt')
+  await inspector.getByLabel('Step name').fill('count')
+  await inspector.getByLabel('Step name').press('Enter')
+  await palette.getByRole('button', { name: 'Condition' }).click()
+  await inspector.getByLabel('Condition', { exact: true }).fill('count.output contains "seven"')
+  await palette.getByRole('button', { name: 'Agent' }).click()
+  await inspector.getByLabel('Prompt').fill('Sum up: {{count.output}}')
+  await palette.getByRole('button', { name: 'Approval' }).click()
+  await inspector.getByLabel('Question for you').fill('Send “{{agent.output}}” to the helper?')
+  await palette.getByRole('button', { name: 'Handoff' }).click()
+  await inspector.getByLabel('Bot').selectOption('Tester')
+  await inspector.getByLabel('Task').fill('Check {{agent.output}}')
+  await inspector.getByLabel('Files to send').fill('count.txt')
+
+  // Drag one more step in, connect it by hand, then delete it with its connection.
+  await palette.getByRole('button', { name: 'File' }).dragTo(page.locator('.canvas'), { targetPosition: { x: 60, y: 60 } })
+  await expect(page.getByLabel('Problems')).toContainText('file: Enter a path')
+  const from = page.locator('.react-flow__node[data-id=condition] [data-handleid=false]')
+  await from.dragTo(page.locator('.react-flow__node[data-id=file] .react-flow__handle-top'))
+  await expect(page.locator('.react-flow__edge')).toHaveCount(5)
+  await page.screenshot({ path: 'test-results/canvas.png' })
+  await page.locator('.react-flow__node[data-id=file]').click()
+  await page.keyboard.press('Delete')
+  await expect(page.locator('.react-flow__node')).toHaveCount(5)
+  await expect(page.locator('.react-flow__edge')).toHaveCount(4)
+  await expect(page.getByLabel('Problems')).toHaveCount(0)
+
+  // The same document in every view.
+  await page.getByRole('button', { name: 'YAML' }).click()
+  const yaml = page.getByLabel('Bot as YAML')
+  await expect(yaml).toHaveValue(/provider: Mock[^]*id: count[^]*when: "true"/)
+  const text = await yaml.inputValue()
+  await yaml.fill(text.replace('kind: workflow', 'kind: something'))
+  await expect(page.getByRole('alert')).toContainText('kind')
+  await expect(page.getByRole('button', { name: 'Create bot' })).toBeDisabled()
+  await yaml.fill(text.replace('name: Flow', 'name: Flow two'))
+  await page.getByRole('button', { name: 'Settings', exact: true }).click()
+  await expect(page.getByLabel('Name')).toHaveValue('Flow two')
+  await page.getByRole('button', { name: 'YAML' }).click()
+  await expect(yaml).toHaveValue(text.replace('name: Flow', 'name: Flow two'))
+  await page.getByRole('button', { name: 'Create bot' }).click()
+
+  await page.getByRole('button', { name: 'Run', exact: true }).click()
+  await page.getByRole('button', { name: 'Start run' }).click()
+  await expect(page.getByText('Send “Counted: seven.” to the helper?')).toBeVisible({ timeout: 20_000 })
+  await page.screenshot({ path: 'test-results/workflow.png' })
+  await page.getByRole('button', { name: 'Approve' }).click()
+  await expect(page.locator('.finish')).toContainText('Completed', { timeout: 20_000 })
+  await expect(page.getByText('The helper agrees.')).toBeVisible()
+  expect(JSON.stringify(requests[0])).toContain('Sum up: seven things')
+  expect(JSON.stringify(requests[1])).toContain('/workspace/uploads/count.txt')
+  await page.getByRole('button', { name: 'Open its run' }).click()
+  await expect(page.locator('.task')).toContainText('Check Counted: seven.')
+  await page.getByRole('button', { name: 'Started by a handoff' }).click()
+  await expect(page.getByRole('heading', { name: 'Flow two' })).toBeVisible()
+})
+
+test('an imported bot is shown for review and saved only when created', async ({ launch }) => {
+  const { page } = await launch([{ text: 'ok' }])
+  const file = `schemaVersion: 1
+name: Imported
+kind: workflow
+instructions: ""
+model: { provider: Elsewhere, modelId: some/model }
+sandbox: { memoryMb: 1024, cpus: 1 }
+limits: { maxTurns: 5, maxTokens: 10000, maxMinutes: 5 }
+network: { allow: ["*.example.com"] }
+policy: { shell: allow, secrets.use: ask, network.newDomain: allow }
+workflow:
+  steps: [{ id: hello, type: shell, command: echo hello }]
+  edges: []
+`
+  const choose = (text: string) => page.locator('aside input[type=file]').setInputFiles({ name: 'bot.yaml', mimeType: 'application/yaml', buffer: Buffer.from(text) })
+  await choose(file.replace('type: shell', 'type: native'))
+  await expect(page.getByRole('alert')).toBeVisible()
+  await choose(file)
+  const review = page.getByRole('region', { name: 'Review imported bot' })
+  await expect(review).toContainText('*.example.com')
+  await expect(review).toContainText('Reach any public website without asking')
+  await expect(review).toContainText('no provider called “Elsewhere”')
+  await page.screenshot({ path: 'test-results/import.png' })
+  await expect(page.locator('aside nav').first()).not.toContainText('Imported')
+  await page.getByLabel('Provider').selectOption('Mock')
+  await page.getByRole('button', { name: 'Create bot' }).click()
+  await expect(page.locator('aside nav').first()).toContainText('Imported')
 })

@@ -53,8 +53,18 @@ export class Gatekeeper {
     const choice = this.config.policy['network.newDomain']
     if (choice === 'allow') return { allow: true }
     if (choice === 'deny') return { allow: false, reason: `${host} is not on this bot’s list of allowed sites` }
+    if (quiet && this.config.policy['network.pageContent'] === 'allow') return this.settled({ kind: 'network', host }) ?? { allow: true }
     if (quiet) return this.settled({ kind: 'network', host }) ?? { allow: false, reason: BLOCKED_PART }
     return this.ask({ kind: 'network', host }, `access to ${host}`)
+  }
+
+  /** The user's answer to an approval step. Each answer counts once, since a loop can come back to the step. */
+  step(stepId: string, message: string): 'approved' | 'denied' | 'pending' {
+    const approval = this.find((subject) => subject.kind === 'step' && subject.stepId === stepId)
+    if (!approval) this.request({ kind: 'step', stepId, message })
+    if (approval?.status !== 'approved' && approval?.status !== 'denied') return 'pending'
+    this.store.setApprovalStatus(approval.id, 'used')
+    return approval.status
   }
 
   secret(name: string, host: string): Verdict {
@@ -115,7 +125,7 @@ export class Gatekeeper {
     return waiting ? { verdict: 'pause' } : { verdict: 'proceed', note: lines.join('\n') }
   }
 
-  private isPending(host: string | null): boolean {
+  isPending(host: string | null): boolean {
     return this.find((subject) => subject.kind === 'network' && subject.host === host)?.status === 'pending'
   }
 

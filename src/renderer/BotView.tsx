@@ -1,17 +1,23 @@
-import { useState } from 'react'
-import { BotConfig, defaultBot, type Bot } from '../shared/bot.ts'
+import { useState, type Dispatch, type SetStateAction } from 'react'
+import { defaultBot, type Bot, type BotConfig } from '../shared/bot.ts'
 import type { Run } from '../shared/events.ts'
 import { MAX_UPLOAD_BYTES } from '../shared/ipc.ts'
-import type { Approval, PolicyChoice } from '../shared/policy.ts'
+import type { Approval } from '../shared/policy.ts'
 import type { Provider } from '../shared/provider.ts'
 import type { Secret } from '../shared/secret.ts'
 import { call } from './api.ts'
-import { ModelPicker } from './ModelPicker.tsx'
+import { BotForm } from './BotForm.tsx'
+import { Canvas } from './Canvas.tsx'
 import { RunView } from './RunView.tsx'
-import { ErrorNote, Field, StatusBadge, useAction } from './ui.tsx'
+import { ErrorNote, StatusBadge, useAction } from './ui.tsx'
+import { ImportReview, YamlEditor } from './YamlEditor.tsx'
+
+export type ImportedBot = { config: BotConfig; missingProvider: string | null }
 
 type Props = {
   bot: Bot | null
+  bots: Bot[]
+  imported: ImportedBot | null
   providers: Provider[]
   secrets: Secret[]
   approvals: Approval[]
@@ -21,27 +27,40 @@ type Props = {
   onDeleted: () => void
 }
 
-export function BotView({ bot, providers, secrets, approvals, runs, ready, onSaved, onDeleted }: Props) {
-  const [tab, setTab] = useState<'run' | 'settings'>(bot ? 'run' : 'settings')
+type EditorProps = Pick<Props, 'bot' | 'bots' | 'providers' | 'secrets' | 'imported' | 'onSaved' | 'onDeleted'> & {
+  tab: Exclude<Tab, 'run'>
+  draft: BotConfig
+  onDraft: Dispatch<SetStateAction<BotConfig>>
+  onValid: (valid: boolean) => void
+}
+
+const TAB_LABELS: Record<Tab, string> = { run: 'Run', settings: 'Settings', steps: 'Steps', yaml: 'YAML' }
+
+/** The form, the canvas, and the YAML all edit one draft, so switching between them loses nothing. */
+export function BotView({ bot, bots, imported, providers, secrets, approvals, runs, ready, onSaved, onDeleted }: Props) {
+  const [tab, setTab] = useState<Tab>(bot ? 'run' : 'settings')
+  const [draft, setDraft] = useState(() => bot?.config ?? imported?.config ?? defaultBot(providers[0]?.id))
+  const [valid, setValid] = useState(true)
+  const tabs: Tab[] = [...(bot ? (['run'] as const) : []), 'settings', ...(draft.kind === 'workflow' ? (['steps'] as const) : []), 'yaml']
   return (
     <>
       <header className="page-head">
-        <h1>{bot?.config.name ?? 'New bot'}</h1>
-        {bot && (
-          <nav className="tabs">
-            <button aria-pressed={tab === 'run'} onClick={() => setTab('run')}>
-              Run
+        <h1>{bot?.config.name ?? (imported ? 'Import bot' : 'New bot')}</h1>
+        <nav className="tabs">
+          {tabs.map((name) => (
+            <button key={name} aria-pressed={tab === name} disabled={!valid && tab !== name} onClick={() => setTab(name)}>
+              {TAB_LABELS[name]}
             </button>
-            <button aria-pressed={tab === 'settings'} onClick={() => setTab('settings')}>
-              Settings
-            </button>
-          </nav>
-        )}
+          ))}
+        </nav>
       </header>
-      {bot && tab === 'run' ? (
-        <RunTab bot={bot} runs={runs} approvals={approvals} ready={ready} />
-      ) : (
-        <Settings bot={bot} providers={providers} secrets={secrets} onSaved={onSaved} onDeleted={onDeleted} />
+      {bot && tab === 'run' && <RunTab bot={bot} runs={runs} approvals={approvals} ready={ready} />}
+      {tab !== 'run' && (
+        <EditorTabs
+          {...{ tab, draft, bot, bots, providers, secrets, imported, onSaved, onDeleted }}
+          onDraft={setDraft}
+          onValid={setValid}
+        />
       )}
     </>
   )
@@ -55,6 +74,8 @@ function RunTab({ bot, runs, approvals, ready }: { bot: Bot; runs: Run[]; approv
   const selected = runs.find((run) => run.id === selectedId) ?? runs[0]
   const running = runs.some((run) => run.status === 'running')
   const waiting = runs.some((run) => run.status === 'waiting')
+  const needsUser = approvals.some(({ runId }) => runs.some(({ id }) => id === runId))
+  const isWorkflow = bot.config.kind === 'workflow'
 
   const start = () =>
     act(async () => {
@@ -89,7 +110,7 @@ function RunTab({ bot, runs, approvals, ready }: { bot: Bot; runs: Run[]; approv
       >
         <textarea
           aria-label="Task"
-          placeholder={`What should ${bot.config.name} do?`}
+          placeholder={isWorkflow ? 'Input for the workflow, available to its steps as {{task}} (optional)' : `What should ${bot.config.name} do?`}
           rows={3}
           value={task}
           onChange={(event) => setTask(event.target.value)}
@@ -106,8 +127,8 @@ function RunTab({ bot, runs, approvals, ready }: { bot: Bot; runs: Run[]; approv
             }}
           />
         </label>
-        <button className="primary" disabled={busy || running || waiting || !ready || !task.trim()}>
-          {running ? 'Running…' : waiting ? 'Waiting for you' : 'Start run'}
+        <button className="primary" disabled={busy || running || waiting || !ready || (!isWorkflow && !task.trim())}>
+          {running ? 'Running…' : waiting ? (needsUser ? 'Waiting for you' : 'Waiting…') : 'Start run'}
         </button>
       </form>
       {files.length > 0 && (
@@ -137,122 +158,54 @@ function RunTab({ bot, runs, approvals, ready }: { bot: Bot; runs: Run[]; approv
   )
 }
 
-function Settings({ bot, providers, secrets, onSaved, onDeleted }: Pick<Props, 'bot' | 'providers' | 'secrets' | 'onSaved' | 'onDeleted'>) {
-  const [config, setConfig] = useState(() => bot?.config ?? defaultBot(providers[0]?.id))
-  const [sites, setSites] = useState(() => config.network.allow.join('\n'))
+type Tab = 'run' | 'settings' | 'steps' | 'yaml'
+
+function EditorTabs({ tab, draft, onDraft, bot, bots, providers, secrets, imported, onSaved, onDeleted, onValid }: EditorProps) {
   const [saved, setSaved] = useState(false)
+  const [valid, setValid] = useState(true)
   const { busy, error, run: act } = useAction()
-
-  const update = (patch: Partial<BotConfig>) => {
+  const botNames = bots.filter(({ id }) => id !== bot?.id).map(({ config }) => config.name)
+  const change: typeof onDraft = (config) => {
     setSaved(false)
-    setConfig((current) => ({ ...current, ...patch }))
+    onDraft(config)
   }
-  const setModel = (patch: Partial<BotConfig['model']>) => update({ model: { ...config.model, ...patch } })
-  const setPolicy = (patch: Partial<BotConfig['policy']>) => update({ policy: { ...config.policy, ...patch } })
-  const setLimit = (patch: Partial<BotConfig['limits']>) => update({ limits: { ...config.limits, ...patch } })
-  const setSandbox = (patch: Partial<BotConfig['sandbox']>) => update({ sandbox: { ...config.sandbox, ...patch } })
-
   return (
     <form
-      className="form"
+      className={tab === 'settings' ? 'form' : 'form form-wide'}
       onSubmit={(event) => {
         event.preventDefault()
         void act(async () => {
-          onSaved(
-            await call('bots:save', {
-              ...(bot && { id: bot.id }),
-              config: { ...config, network: { allow: sites.split(/[\s,]+/).filter(Boolean) } },
-            }),
-          )
+          onSaved(await call('bots:save', { ...(bot && { id: bot.id }), config: draft }))
           setSaved(true)
         })
       }}
     >
-      <Field label="Name">
-        <input value={config.name} onChange={(event) => update({ name: event.target.value })} />
-      </Field>
-      <Field label="Instructions" hint="Standing guidance for every run. You give the specific task when you start one.">
-        <textarea rows={7} value={config.instructions} onChange={(event) => update({ instructions: event.target.value })} />
-      </Field>
-      <div className="row">
-        <Field label="Provider">
-          <select
-            value={config.model.providerId}
-            onChange={(event) => setModel({ providerId: event.target.value })}
-          >
-            <option value="">Choose…</option>
-            {providers.map((provider) => (
-              <option key={provider.id} value={provider.id}>
-                {provider.name}
-              </option>
-            ))}
-          </select>
-        </Field>
-        <div className="field">
-          <span className="field-label">Model</span>
-          <ModelPicker providerId={config.model.providerId} value={config.model.modelId} onChange={(modelId) => setModel({ modelId })} />
-          <span className="hint">Must support tool calling</span>
-        </div>
-      </div>
-      <fieldset>
-        <legend>Computer</legend>
-        <div className="row">
-          <NumberField label="Memory (MB)" value={config.sandbox.memoryMb} step={256} onChange={(memoryMb) => setSandbox({ memoryMb })} />
-          <NumberField label="CPUs" value={config.sandbox.cpus} step={0.25} onChange={(cpus) => setSandbox({ cpus })} />
-        </div>
-      </fieldset>
-      <fieldset>
-        <legend>Access</legend>
-        <div className="stack">
-          <Field label="Allowed sites" hint="One per line. Use *.example.com to include subdomains.">
-            <textarea
-              rows={3}
-              value={sites}
-              onChange={(event) => {
-                setSaved(false)
-                setSites(event.target.value)
-              }}
-            />
-          </Field>
-          <PolicyField label="Other sites" value={config.policy['network.newDomain']} onChange={(choice) => setPolicy({ 'network.newDomain': choice })} />
-          <PolicyField label="Shell commands" value={config.policy.shell} onChange={(shell) => setPolicy({ shell })} />
-          <PolicyField label="Web browser" value={config.policy.browser} onChange={(browser) => setPolicy({ browser })} />
-          <PolicyField
-            label="Mouse and keyboard"
-            hint="Needs a model that can read images"
-            value={config.policy.computer}
-            onChange={(computer) => setPolicy({ computer })}
-          />
-          <PolicyField label="Using a secret" value={config.policy['secrets.use']} onChange={(choice) => setPolicy({ 'secrets.use': choice })} />
-          <div role="group" aria-label="Secrets this bot may use">
-            <span className="field-label">Secrets this bot may use</span>
-            {secrets.length === 0 && <p className="hint">Add secrets on the Secrets page first.</p>}
-            {secrets.map(({ name, hosts }) => (
-              <label key={name} className="check">
-                <input
-                  type="checkbox"
-                  checked={config.secrets.includes(name)}
-                  onChange={(event) =>
-                    update({ secrets: event.target.checked ? [...config.secrets, name] : config.secrets.filter((other) => other !== name) })
-                  }
-                />
-                <code>{name}</code> <span className="hint">also allows reaching {hosts.join(', ')}</span>
-              </label>
-            ))}
-          </div>
-        </div>
-      </fieldset>
-      <fieldset>
-        <legend>Limits per run</legend>
-        <div className="row">
-          <NumberField label="Steps" value={config.limits.maxTurns} step={1} onChange={(maxTurns) => setLimit({ maxTurns })} />
-          <NumberField label="Tokens" value={config.limits.maxTokens} step={1000} onChange={(maxTokens) => setLimit({ maxTokens })} />
-          <NumberField label="Minutes" value={config.limits.maxMinutes} step={1} onChange={(maxMinutes) => setLimit({ maxMinutes })} />
-        </div>
-      </fieldset>
+      {imported && !bot && (
+        <ImportReview config={draft} missingProvider={imported.missingProvider} secretNames={secrets.map(({ name }) => name)} botNames={botNames} />
+      )}
+      {tab === 'settings' && <BotForm config={draft} providers={providers} secrets={secrets} onChange={change} />}
+      {tab === 'steps' && (
+        <Canvas
+          workflow={draft.workflow ?? { steps: [], edges: [] }}
+          secrets={draft.secrets}
+          botNames={botNames}
+          onChange={(edit) => change((current) => ({ ...current, workflow: edit(current.workflow ?? { steps: [], edges: [] }) }))}
+        />
+      )}
+      {tab === 'yaml' && (
+        <YamlEditor
+          config={draft}
+          providers={providers}
+          onChange={change}
+          onValid={(ok) => {
+            setValid(ok)
+            onValid(ok)
+          }}
+        />
+      )}
       <ErrorNote message={error} />
       <div className="actions">
-        <button className="primary" disabled={busy}>
+        <button className="primary" disabled={busy || !valid}>
           {bot ? 'Save changes' : 'Create bot'}
         </button>
         {saved && <span className="hint">Saved</span>}
@@ -289,35 +242,6 @@ function Settings({ bot, providers, secrets, onSaved, onDeleted }: Pick<Props, '
         )}
       </div>
     </form>
-  )
-}
-
-function PolicyField(props: { label: string; hint?: string; value: PolicyChoice; onChange: (choice: PolicyChoice) => void }) {
-  return (
-    <label className="policy">
-      <span>
-        <span className="field-label">{props.label}</span>
-        {props.hint && <span className="hint"> {props.hint}</span>}
-      </span>
-      <select value={props.value} onChange={(event) => props.onChange(event.target.value as PolicyChoice)}>
-        <option value="allow">Allow</option>
-        <option value="ask">Ask me first</option>
-        <option value="deny">Block</option>
-      </select>
-    </label>
-  )
-}
-
-function NumberField(props: { label: string; value: number; step: number; onChange: (value: number) => void }) {
-  return (
-    <Field label={props.label}>
-      <input
-        type="number"
-        step={props.step}
-        value={Number.isNaN(props.value) ? '' : props.value}
-        onChange={(event) => props.onChange(event.target.valueAsNumber)}
-      />
-    </Field>
   )
 }
 

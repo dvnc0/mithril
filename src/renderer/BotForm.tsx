@@ -1,0 +1,154 @@
+import { useState } from 'react'
+import type { BotConfig } from '../shared/bot.ts'
+import type { PolicyChoice } from '../shared/policy.ts'
+import type { Provider } from '../shared/provider.ts'
+import type { Secret } from '../shared/secret.ts'
+import { ModelPicker } from './ModelPicker.tsx'
+import { Field, NumberField } from './ui.tsx'
+
+type Props = { config: BotConfig; providers: Provider[]; secrets: Secret[]; onChange: (config: BotConfig) => void }
+
+export function BotForm({ config, providers, secrets, onChange }: Props) {
+  const [sites, setSites] = useState(() => config.network.allow.join('\n'))
+  const update = (patch: Partial<BotConfig>) => onChange({ ...config, ...patch })
+  const setModel = (patch: Partial<BotConfig['model']>) => update({ model: { ...config.model, ...patch } })
+  const setPolicy = (patch: Partial<BotConfig['policy']>) => update({ policy: { ...config.policy, ...patch } })
+  const setLimit = (patch: Partial<BotConfig['limits']>) => update({ limits: { ...config.limits, ...patch } })
+  const setSandbox = (patch: Partial<BotConfig['sandbox']>) => update({ sandbox: { ...config.sandbox, ...patch } })
+
+  return (
+    <>
+      <Field label="Name">
+        <input value={config.name} onChange={(event) => update({ name: event.target.value })} />
+      </Field>
+      <div className="kinds" role="radiogroup" aria-label="Kind of bot">
+        <label>
+          <input type="radio" name="kind" checked={config.kind === 'agent'} onChange={() => update({ kind: 'agent' })} />
+          <strong>Agent</strong>
+          <span className="hint">Works out its own steps for each task</span>
+        </label>
+        <label>
+          <input
+            type="radio"
+            name="kind"
+            checked={config.kind === 'workflow'}
+            onChange={() => update({ kind: 'workflow', workflow: config.workflow ?? { steps: [], edges: [] } })}
+          />
+          <strong>Workflow</strong>
+          <span className="hint">Follows steps you draw on the Steps tab</span>
+        </label>
+      </div>
+      <Field
+        label="Instructions"
+        hint={config.kind === 'agent' ? 'Standing guidance for every run. You give the specific task when you start one.' : 'Standing guidance for every agent step.'}
+      >
+        <textarea rows={7} value={config.instructions} onChange={(event) => update({ instructions: event.target.value })} />
+      </Field>
+      <div className="row">
+        <Field label="Provider">
+          <select
+            value={config.model.providerId}
+            onChange={(event) => setModel({ providerId: event.target.value })}
+          >
+            <option value="">Choose…</option>
+            {providers.map((provider) => (
+              <option key={provider.id} value={provider.id}>
+                {provider.name}
+              </option>
+            ))}
+          </select>
+        </Field>
+        <div className="field">
+          <span className="field-label">Model</span>
+          <ModelPicker providerId={config.model.providerId} value={config.model.modelId} onChange={(modelId) => setModel({ modelId })} />
+          <span className="hint">Must support tool calling</span>
+        </div>
+      </div>
+      <fieldset>
+        <legend>Computer</legend>
+        <div className="row">
+          <NumberField label="Memory (MB)" value={config.sandbox.memoryMb} step={256} onChange={(memoryMb) => setSandbox({ memoryMb })} />
+          <NumberField label="CPUs" value={config.sandbox.cpus} step={0.25} onChange={(cpus) => setSandbox({ cpus })} />
+        </div>
+      </fieldset>
+      <fieldset>
+        <legend>Access</legend>
+        <div className="stack">
+          <Field label="Allowed sites" hint="One per line. Use *.example.com to include subdomains.">
+            <textarea
+              rows={3}
+              value={sites}
+              onChange={(event) => {
+                setSites(event.target.value)
+                update({ network: { allow: event.target.value.split(/[\s,]+/).filter(Boolean) } })
+              }}
+            />
+          </Field>
+          <PolicyField label="Other sites" value={config.policy['network.newDomain']} onChange={(choice) => setPolicy({ 'network.newDomain': choice })} />
+          {config.policy['network.newDomain'] === 'ask' && (
+            <label className="check">
+              <input
+                type="checkbox"
+                checked={config.policy['network.pageContent'] === 'allow'}
+                onChange={(event) => setPolicy({ 'network.pageContent': event.target.checked ? 'allow' : 'deny' })}
+              />
+              <span>
+                Let web pages load content from any public site{' '}
+                <span className="hint">Pages work fully, but a bot misled by a page could send data to any site through the browser</span>
+              </span>
+            </label>
+          )}
+          <PolicyField label="Shell commands" value={config.policy.shell} onChange={(shell) => setPolicy({ shell })} />
+          <PolicyField label="Web browser" value={config.policy.browser} onChange={(browser) => setPolicy({ browser })} />
+          <PolicyField
+            label="Mouse and keyboard"
+            hint="Needs a model that can read images"
+            value={config.policy.computer}
+            onChange={(computer) => setPolicy({ computer })}
+          />
+          <PolicyField label="Using a secret" value={config.policy['secrets.use']} onChange={(choice) => setPolicy({ 'secrets.use': choice })} />
+          <div role="group" aria-label="Secrets this bot may use">
+            <span className="field-label">Secrets this bot may use</span>
+            {secrets.length === 0 && <p className="hint">Add secrets on the Secrets page first.</p>}
+            {secrets.map(({ name, hosts }) => (
+              <label key={name} className="check">
+                <input
+                  type="checkbox"
+                  checked={config.secrets.includes(name)}
+                  onChange={(event) =>
+                    update({ secrets: event.target.checked ? [...config.secrets, name] : config.secrets.filter((other) => other !== name) })
+                  }
+                />
+                <code>{name}</code> <span className="hint">also allows reaching {hosts.join(', ')}</span>
+              </label>
+            ))}
+          </div>
+        </div>
+      </fieldset>
+      <fieldset>
+        <legend>Limits per run</legend>
+        <div className="row">
+          <NumberField label="Steps" value={config.limits.maxTurns} step={1} onChange={(maxTurns) => setLimit({ maxTurns })} />
+          <NumberField label="Tokens" value={config.limits.maxTokens} step={1000} onChange={(maxTokens) => setLimit({ maxTokens })} />
+          <NumberField label="Minutes" value={config.limits.maxMinutes} step={1} onChange={(maxMinutes) => setLimit({ maxMinutes })} />
+        </div>
+      </fieldset>
+    </>
+  )
+}
+
+function PolicyField(props: { label: string; hint?: string; value: PolicyChoice; onChange: (choice: PolicyChoice) => void }) {
+  return (
+    <label className="policy">
+      <span>
+        <span className="field-label">{props.label}</span>
+        {props.hint && <span className="hint"> {props.hint}</span>}
+      </span>
+      <select value={props.value} onChange={(event) => props.onChange(event.target.value as PolicyChoice)}>
+        <option value="allow">Allow</option>
+        <option value="ask">Ask me first</option>
+        <option value="deny">Block</option>
+      </select>
+    </label>
+  )
+}

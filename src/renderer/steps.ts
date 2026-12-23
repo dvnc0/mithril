@@ -1,0 +1,121 @@
+import { PORTS, renameStep, Step, type Edge, type Port, type StepType, type Workflow } from '../shared/workflow.ts'
+
+export const STEP_LABELS: Record<StepType, { name: string; about: string }> = {
+  agent: { name: 'Agent', about: 'The AI works on a prompt, using the bot’s computer' },
+  shell: { name: 'Command', about: 'Run a command on the bot’s computer' },
+  http: { name: 'Web request', about: 'Call an API or fetch a page' },
+  condition: { name: 'Condition', about: 'Go one of two ways' },
+  loop: { name: 'Loop', about: 'Go back and repeat until something is true' },
+  approval: { name: 'Approval', about: 'Ask you before continuing' },
+  file: { name: 'File', about: 'Read, write, or save a file' },
+  handoff: { name: 'Handoff', about: 'Give work to another bot and wait for its answer' },
+}
+
+const BLANK: { [T in StepType]: Omit<Extract<Step, { type: T }>, 'id'> } = {
+  agent: { type: 'agent', prompt: '' },
+  shell: { type: 'shell', command: '', allowFailure: false },
+  http: { type: 'http', method: 'GET', url: 'https://', headers: {}, body: '', allowFailure: false },
+  condition: { type: 'condition', if: '' },
+  loop: { type: 'loop', until: '', maxTimes: 5 },
+  approval: { type: 'approval', message: '' },
+  file: { type: 'file', action: 'write', path: '', content: '' },
+  handoff: { type: 'handoff', bot: '', task: '', files: [] },
+}
+
+type Point = { x: number; y: number }
+const GAP = { x: 270, y: 130 }
+
+/** Places steps that have no saved position in rows, following the connections. */
+export function layout({ steps, edges }: Workflow): Map<string, Point> {
+  const rows = new Map(steps.map(({ id }) => [id, 0]))
+  // Each pass settles at least one more row, so this many are enough even if the steps form a circle.
+  for (let pass = 0; pass < steps.length; pass++) {
+    for (const { from, to, when } of edges) {
+      if (when !== 'again' && rows.has(to)) rows.set(to, Math.min(Math.max(rows.get(to) ?? 0, (rows.get(from) ?? 0) + 1), steps.length))
+    }
+  }
+  const used = new Map<number, number>()
+  return new Map(
+    steps.map(({ id, position }) => {
+      const row = rows.get(id) ?? 0
+      const column = used.get(row) ?? 0
+      used.set(row, column + 1)
+      return [id, position ?? { x: column * GAP.x, y: row * GAP.y }]
+    }),
+  )
+}
+
+const freePort = ({ edges }: Workflow, step: Step): Port | undefined =>
+  PORTS[step.type].find((port) => port !== 'again' && !edges.some(({ from, when }) => from === step.id && when === port))
+
+/** Adds a step. Without a position it goes below `after`, or the last step, and is connected to it. */
+export function addStep(workflow: Workflow, type: StepType, position: Point | null, after: string | null): { workflow: Workflow; id: string } {
+  const taken = new Set(workflow.steps.map(({ id }) => id))
+  let id: string = type
+  for (let number = 2; taken.has(id); number++) id = `${type}-${number}`
+  const places = layout(workflow)
+  const previous = position ? undefined : (workflow.steps.find((step) => step.id === after) ?? workflow.steps.at(-1))
+  const port = previous && freePort(workflow, previous)
+  const above = previous && places.get(previous.id)
+  const place = position ?? (above ? { x: above.x + (port === 'false' ? GAP.x : 0), y: above.y + GAP.y } : { x: 0, y: 0 })
+  // Fixing every position keeps the other steps still when one is added.
+  const steps = workflow.steps.map((step) => ({ ...step, position: step.position ?? places.get(step.id) }))
+  const edges: Edge[] = previous && port ? [...workflow.edges, { from: previous.id, to: id, when: port }] : workflow.edges
+  return { id, workflow: { steps: [...steps, { id, ...BLANK[type], position: place } as Step], edges } }
+}
+
+export const removeSteps = ({ steps, edges }: Workflow, ids: string[]): Workflow => ({
+  steps: steps.filter(({ id }) => !ids.includes(id)),
+  edges: edges.filter(({ from, to }) => !ids.includes(from) && !ids.includes(to)),
+})
+
+/** Connects two steps, replacing whatever that way out led to. */
+export const connect = (workflow: Workflow, edge: Edge): Workflow => ({
+  ...workflow,
+  edges: [...workflow.edges.filter(({ from, when }) => from !== edge.from || when !== edge.when), edge],
+})
+
+export const updateStep = (workflow: Workflow, step: Step): Workflow => ({
+  ...workflow,
+  steps: workflow.steps.map((other) => (other.id === step.id ? step : other)),
+})
+
+/** Returns a message for the user when the name cannot be used. */
+export function tryRename(workflow: Workflow, from: string, to: string): Workflow | string {
+  if (from === to) return workflow
+  if (workflow.steps.some(({ id }) => id === to)) return 'Another step has this name'
+  if (to === 'task' || to === 'secrets') return 'This name is reserved'
+  if (!Step.options[0].shape.id.safeParse(to).success) return 'Use lowercase letters, numbers, - and _, starting with a letter'
+  return renameStep(workflow, from, to)
+}
+
+/** What still has to be filled in, by step. */
+export function incomplete({ steps }: Workflow): Map<string, string> {
+  return new Map(
+    steps.flatMap((step) => {
+      const result = Step.safeParse(step)
+      return result.success ? [] : [[step.id, result.error.issues[0]?.message ?? 'Incomplete'] as const]
+    }),
+  )
+}
+
+export function summary(step: Step): string {
+  switch (step.type) {
+    case 'agent':
+      return step.prompt
+    case 'shell':
+      return step.command
+    case 'http':
+      return `${step.method} ${step.url}`
+    case 'condition':
+      return `If ${step.if}`
+    case 'loop':
+      return `Until ${step.until}`
+    case 'approval':
+      return step.message
+    case 'file':
+      return `${step.action} ${step.path}`
+    case 'handoff':
+      return `To ${step.bot}`
+  }
+}

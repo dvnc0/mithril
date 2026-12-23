@@ -1,0 +1,89 @@
+import { useState } from 'react'
+import { defaultBot, handoffTargets, type BotConfig } from '../shared/bot.ts'
+import { fromYaml, toYaml } from '../shared/document.ts'
+import { errorMessage } from '../shared/errors.ts'
+import type { Provider } from '../shared/provider.ts'
+import { ErrorNote } from './ui.tsx'
+
+type Props = { config: BotConfig; providers: Provider[]; onChange: (config: BotConfig) => void; onValid: (valid: boolean) => void }
+
+/** The bot as text. Edits reach the form and canvas as soon as the text is a valid bot. */
+export function YamlEditor({ config, providers, onChange, onValid }: Props) {
+  const [text, setText] = useState(() => toYaml(config, providers))
+  const [error, setError] = useState<string | null>(null)
+  const edit = (next: string) => {
+    setText(next)
+    try {
+      const { config: parsed, missingProvider } = fromYaml(next, providers)
+      if (missingProvider !== null) throw new Error(`There is no provider called “${missingProvider}”`)
+      onChange(parsed)
+      setError(null)
+      onValid(true)
+    } catch (failure) {
+      setError(errorMessage(failure))
+      onValid(false)
+    }
+  }
+  const download = () => {
+    const url = URL.createObjectURL(new Blob([text], { type: 'application/yaml' }))
+    const link = document.createElement('a')
+    link.href = url
+    link.download = `${config.name.replace(/[^\w-]+/g, '-') || 'bot'}.yaml`
+    link.click()
+    setTimeout(() => URL.revokeObjectURL(url), 60_000)
+  }
+  return (
+    <div className="yaml">
+      <textarea aria-label="Bot as YAML" spellCheck={false} value={text} onChange={(event) => edit(event.target.value)} />
+      <ErrorNote message={error} />
+      <div className="actions">
+        <button type="button" disabled={error !== null} onClick={download}>
+          Export to a file
+        </button>
+        <span className="hint">Secret names are included, but never their values.</span>
+      </div>
+    </div>
+  )
+}
+
+/** What an imported bot would be able to do, so the user can judge it before creating it. */
+export function ImportReview({ config, missingProvider, secretNames, botNames }: {
+  config: BotConfig; missingProvider: string | null; secretNames: string[]; botNames: string[]
+}) {
+  const { policy, network, secrets } = config
+  const safest = defaultBot().policy
+  const open = [
+    policy.shell === 'allow' && 'Run commands on its own computer without asking',
+    policy.computer === 'allow' && 'Use the mouse and keyboard of its own computer without asking',
+    policy['network.newDomain'] === 'allow' && 'Reach any public website without asking',
+    policy['network.pageContent'] === 'allow' && policy['network.newDomain'] === 'ask' && 'Load page content from any public website without asking',
+    policy['secrets.use'] === 'allow' && secrets.length > 0 && 'Use its secrets without asking',
+  ].filter((line) => line !== false)
+  const risky = policy['network.newDomain'] === 'allow' || policy['network.pageContent'] !== safest['network.pageContent'] || policy['secrets.use'] === 'allow'
+  const missingSecrets = secrets.filter((name) => !secretNames.includes(name))
+  const missingBots = [...new Set(handoffTargets(config))].filter((name) => !botNames.includes(name))
+  const steps = config.kind === 'workflow' ? (config.workflow?.steps.length ?? 0) : 0
+  return (
+    <section className="notice" aria-label="Review imported bot">
+      <strong>Review this bot before you create it</strong>
+      <p>Nothing has been saved yet. {steps > 0 && `See its ${steps === 1 ? 'step' : `${steps} steps`} on the Steps tab.`}</p>
+      <dl>
+        <dt>Sites it may reach</dt>
+        <dd>{network.allow.join(', ') || 'None listed'}</dd>
+        <dt>Secrets it may use</dt>
+        <dd>{secrets.join(', ') || 'None'}</dd>
+        <dt>Allowed without asking</dt>
+        <dd className={risky ? 'error' : undefined}>{open.join('. ') || 'Nothing'}</dd>
+        {handoffTargets(config).length > 0 && (
+          <>
+            <dt>Hands work to</dt>
+            <dd>{handoffTargets(config).join(', ')}</dd>
+          </>
+        )}
+      </dl>
+      {missingProvider !== null && <p className="error">You have no provider called “{missingProvider}”. Choose one below.</p>}
+      {missingSecrets.length > 0 && <p className="error">Add these secrets first, or remove them on the YAML tab: {missingSecrets.join(', ')}.</p>}
+      {missingBots.length > 0 && <p className="error">Create or import these bots first: {missingBots.join(', ')}.</p>}
+    </section>
+  )
+}
