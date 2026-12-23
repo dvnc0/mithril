@@ -1,13 +1,14 @@
 import { DockerRuntime } from '../sandbox/docker.ts'
 import { errorMessage } from '../shared/errors.ts'
-import type { Delta } from '../shared/events.ts'
-import type { FromWorker, ToWorker, WorkerStart } from '../shared/worker.ts'
+import type { Delta, WorkerEvent } from '../shared/events.ts'
+import type { FromWorker, GateVerdict, ToWorker, WorkerStart } from '../shared/worker.ts'
 import { runAgent } from './engine.ts'
 
 const FLUSH_MS = 40
 
 const abort = new AbortController()
-const pendingAcks = new Map<number, () => void>()
+const pendingLogs = new Map<number, (event: WorkerEvent) => void>()
+const pendingGates = new Map<number, (verdict: GateVerdict) => void>()
 let nextId = 1
 let buffered: Delta[] = []
 let flushTimer: NodeJS.Timeout | null = null
@@ -41,12 +42,18 @@ async function start(message: WorkerStart): Promise<void> {
         new Promise((resolve) => {
           flush()
           const id = nextId++
-          pendingAcks.set(id, resolve)
+          pendingLogs.set(id, resolve)
           send({ type: 'audit', id, event })
+        }),
+      gate: (request) =>
+        new Promise((resolve) => {
+          const id = nextId++
+          pendingGates.set(id, resolve)
+          send({ type: 'gate', id, request })
         }),
     })
     flush()
-    send({ type: 'done', ...outcome })
+    send(outcome)
   } catch (error) {
     send({ type: 'done', status: 'failed', reason: errorMessage(error) })
   }
@@ -55,8 +62,11 @@ async function start(message: WorkerStart): Promise<void> {
 process.parentPort.on('message', ({ data }: { data: ToWorker }) => {
   if (data.type === 'start') void start(data)
   else if (data.type === 'stop') abort.abort()
-  else {
-    pendingAcks.get(data.id)?.()
-    pendingAcks.delete(data.id)
+  else if (data.type === 'logged') {
+    pendingLogs.get(data.id)?.(data.event)
+    pendingLogs.delete(data.id)
+  } else {
+    pendingGates.get(data.id)?.(data.verdict)
+    pendingGates.delete(data.id)
   }
 })

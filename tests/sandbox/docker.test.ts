@@ -1,21 +1,52 @@
 import { execFileSync } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
+import { mkdtempSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { afterAll, beforeAll, describe, expect, test } from 'vitest'
+import { EgressProxy } from '../../src/egress/proxy.ts'
+import { withPlaceholders } from '../../src/egress/secrets.ts'
 import { DockerRuntime } from '../../src/sandbox/docker.ts'
+import { startUpstream } from '../upstream.ts'
 
 const instance = `t${randomBytes(4).toString('hex')}`
 const runtime = new DockerRuntime(instance)
-const spec = (id: string) => ({ botId: id, runId: `${id}run`, memoryMb: 256, cpus: 1 })
+const VALUE = 'canary-secret-value'
+const [token] = withPlaceholders([{ name: 'API_TOKEN', hosts: ['api.bound.dev'], value: VALUE }])
+if (!token) throw new Error('unreachable')
+const egressDir = mkdtempSync(join(tmpdir(), 'mithril-sbx-'))
+const env = { API_TOKEN: token.placeholder }
+let proxy: EgressProxy
+let upstream: Awaited<ReturnType<typeof startUpstream>>
+const spec = (id: string) => ({ botId: id, runId: `${id}run`, memoryMb: 256, cpus: 1, egressDir, env })
 let a: string
 let b: string
 
 const sh = (box: string, command: string, timeoutSec = 20) => runtime.exec(box, command, { timeoutSec })
 
 beforeAll(async () => {
+  upstream = await startUpstream(['api.bound.dev'], (request, response) => {
+    const ok = request.headers.authorization === `Bearer ${VALUE}`
+    response.end(`${ok ? 'authenticated' : 'refused'}; you sent ${request.headers.authorization}`)
+  })
+  proxy = await EgressProxy.start({
+    dir: egressDir,
+    secrets: [token],
+    dial: upstream.dial,
+    upstreamCa: upstream.ca,
+    policy: {
+      network: (host) => (host === 'api.bound.dev' ? { allow: true } : { allow: false, reason: 'not listed' }),
+      secret: () => ({ allow: true }),
+      logRequest: () => {},
+      logSecret: () => {},
+    },
+  })
   ;[a, b] = await Promise.all([runtime.start(spec('a')), runtime.start(spec('b'))])
 }, 60_000)
 afterAll(async () => {
   await runtime.removeOrphans()
+  await proxy.close()
+  upstream.close()
   await Promise.all(['a', 'b', 'c'].map((id) => runtime.resetWorkspace(id)))
 })
 
@@ -32,8 +63,31 @@ describe.concurrent('bot computer', () => {
     const interfaces = await sh(a, 'ls /sys/class/net')
     expect(interfaces.output.trim()).toBe('lo')
     for (const target of ['https://1.1.1.1', 'http://172.17.0.1', 'http://169.254.169.254']) {
-      expect((await sh(a, `curl -sS -m 4 ${target}`)).exitCode).not.toBe(0)
+      expect((await sh(a, `curl -sS -m 4 -f ${target}`)).exitCode).not.toBe(0)
+      expect((await sh(a, `curl -sS -m 4 --noproxy '*' ${target}`)).exitCode).not.toBe(0)
     }
+  })
+
+  test('uses a secret it cannot see', async () => {
+    const curl = await sh(a, 'curl -sS -H "Authorization: Bearer $API_TOKEN" https://api.bound.dev/')
+    expect(curl.output).toMatch(/^authenticated; you sent Bearer \*+$/)
+    const python = await sh(a, `python3 -c "
+import os, urllib.request as r
+print(r.urlopen(r.Request('https://api.bound.dev/', headers={'Authorization': 'Bearer ' + os.environ['API_TOKEN']})).read().decode())"`)
+    expect(python.output).toMatch(/^authenticated/)
+    const search = await sh(a, `V=canary-secret; grep -rl "$V-value" /workspace /tmp /run/mithril /proc/1/environ /proc/self/environ 2>/dev/null`)
+    expect(search.output).toBe('')
+  })
+
+  test('is refused other sites, with an explanation', async () => {
+    const { output, exitCode } = await sh(a, 'curl -sS -v https://unlisted.dev/ 2>&1')
+    expect(exitCode).not.toBe(0)
+    expect(output).toContain('403')
+  })
+
+  test('cannot replace the proxy socket or its certificates', async () => {
+    expect((await sh(a, 'rm -f /run/mithril/egress.sock')).output).toContain('Read-only file system')
+    expect((await sh(a, 'echo x > /run/mithril/ca.pem')).output).toContain('Read-only file system')
   })
 
   test('cannot write to the system or see the Docker socket', async () => {

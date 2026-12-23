@@ -2,6 +2,7 @@ import { expect, test } from 'vitest'
 import { BoundedOutput } from '../sandbox/output.ts'
 import { BotConfig, defaultBot } from './bot.ts'
 import { ApiKey, BaseUrl } from './provider.ts'
+import { SecretName, SecretValue } from './secret.ts'
 
 test.each(['https://api.example.com/v1', 'http://localhost:11434/v1', 'http://127.0.0.1:1/v1'])('accepts %s', (url) => {
   expect(BaseUrl.parse(`${url}/`)).toBe(url)
@@ -23,6 +24,20 @@ test('bot configs reject unknown fields and out-of-range limits', () => {
   expect(BotConfig.safeParse(valid).success).toBe(true)
   expect(BotConfig.safeParse({ ...valid, privileged: true }).success).toBe(false)
   expect(BotConfig.safeParse({ ...valid, sandbox: { memoryMb: 1, cpus: 1 } }).success).toBe(false)
+})
+
+test('bots saved before access settings existed get the cautious defaults', () => {
+  const { schemaVersion, kind, instructions, sandbox, limits } = defaultBot('p')
+  const old = { schemaVersion, kind, instructions, sandbox, limits, name: 'Bot', model: { providerId: 'p', modelId: 'm' } }
+  expect(BotConfig.parse(old)).toMatchObject({ network: { allow: [] }, secrets: [], policy: { 'network.newDomain': 'ask' } })
+})
+
+test('secret names cannot override system settings', () => {
+  for (const name of ['PATH', 'LD_PRELOAD', 'HTTPS_PROXY', 'NODE_OPTIONS', 'BASH_ENV', 'SSL_CERT_FILE', 'lower', 'A']) {
+    expect(SecretName.safeParse(name).success, name).toBe(false)
+  }
+  for (const name of ['GITHUB_TOKEN', 'OPENAI_API_KEY', 'STRIPE']) expect(SecretName.safeParse(name).success, name).toBe(true)
+  expect(SecretValue.safeParse('two\r\nlines here').success).toBe(false)
 })
 
 test('long output keeps its start and end', () => {

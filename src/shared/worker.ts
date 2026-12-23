@@ -1,19 +1,39 @@
 import { z } from 'zod'
 import { WorkerEvent } from './events.ts'
 
+/** A paused agent, opaque to everything but the worker that saved it. */
+export const PausedState = z.object({ snapshot: z.record(z.string(), z.unknown()), interruptIds: z.array(z.string()).min(1) })
+export type PausedState = z.infer<typeof PausedState>
+
 export type WorkerStart = {
   type: 'start'
   container: string
   task: string
   instructions: string
+  /** What the bot should know about its access right now. Rebuilt every time a worker starts. */
+  briefing: string
   model: { baseUrl: string; api: 'chat' | 'responses'; apiKey: string | null; modelId: string }
   limits: { maxTurns: number; maxTokens: number }
+  resume: PausedState | null
 }
 
-export type ToWorker = WorkerStart | { type: 'stop' } | { type: 'ack'; id: number }
+export const GateRequest = z.discriminatedUnion('kind', [
+  z.object({ kind: z.literal('model') }),
+  z.object({ kind: z.literal('tool'), toolUseId: z.string(), name: z.string(), input: z.unknown() }),
+])
+export type GateRequest = z.infer<typeof GateRequest>
+export type GateVerdict = { verdict: 'proceed' | 'pause' } | { verdict: 'deny'; reason: string }
+
+export type ToWorker =
+  | WorkerStart
+  | { type: 'stop' }
+  /** The event as it was logged: secrets removed, and any notes about blocked requests added. */
+  | { type: 'logged'; id: number; event: WorkerEvent }
+  | { type: 'verdict'; id: number; verdict: GateVerdict }
 
 export const FromWorker = z.discriminatedUnion('type', [
   z.object({ type: z.literal('audit'), id: z.number(), event: WorkerEvent }),
+  z.object({ type: z.literal('gate'), id: z.number(), request: GateRequest }),
   z.object({
     type: z.literal('delta'),
     delta: z.discriminatedUnion('kind', [
@@ -21,6 +41,7 @@ export const FromWorker = z.discriminatedUnion('type', [
       z.object({ kind: z.literal('output'), toolUseId: z.string(), text: z.string() }),
     ]),
   }),
+  z.object({ type: z.literal('paused'), state: PausedState }),
   z.object({
     type: z.literal('done'),
     status: z.enum(['completed', 'stopped', 'limit', 'failed']),

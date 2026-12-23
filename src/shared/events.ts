@@ -1,7 +1,8 @@
 import { z } from 'zod'
 import { BotConfig } from './bot.ts'
+import { ApprovalSubject, type Approval } from './policy.ts'
 
-export const RunStatus = z.enum(['running', 'completed', 'stopped', 'limit', 'failed', 'interrupted'])
+export const RunStatus = z.enum(['running', 'waiting', 'completed', 'stopped', 'limit', 'failed', 'interrupted'])
 export type RunStatus = z.infer<typeof RunStatus>
 
 const Usage = z.object({ inputTokens: z.number(), outputTokens: z.number(), totalTokens: z.number() })
@@ -33,11 +34,24 @@ export const AuditEvent = z.discriminatedUnion('type', [
   ...WorkerEvent.options,
   z.object({ type: z.literal('run.started'), botId: z.string(), config: BotConfig, task: z.string() }),
   z.object({ type: z.literal('sandbox.started'), container: z.string(), image: z.string() }),
+  z.object({
+    type: z.literal('network.request'),
+    host: z.string(),
+    method: z.string(),
+    path: z.string().nullable(),
+    allowed: z.boolean(),
+    reason: z.string().nullable(),
+  }),
+  z.object({ type: z.literal('secret.used'), name: z.string(), host: z.string() }),
+  z.object({ type: z.literal('approval.requested'), approvalId: z.string(), subject: ApprovalSubject }),
+  z.object({ type: z.literal('approval.decided'), approvalId: z.string(), subject: ApprovalSubject, approved: z.boolean() }),
+  z.object({ type: z.literal('run.paused') }),
+  z.object({ type: z.literal('run.resumed'), newComputer: z.boolean() }),
   z.object({ type: z.literal('run.stop_requested'), by: z.enum(['user', 'time limit', 'app exit']) }),
   z.object({ type: z.literal('run.finished'), status: RunStatus, reason: z.string().nullable() }),
   z.object({
     type: z.literal('config.changed'),
-    entity: z.enum(['bot', 'provider', 'computer']),
+    entity: z.enum(['bot', 'provider', 'computer', 'secret']),
     entityId: z.string(),
     action: z.enum(['created', 'updated', 'deleted', 'reset']),
     detail: z.unknown(),
@@ -67,3 +81,4 @@ export type RunUpdate =
   | { type: 'record'; record: AuditRecord }
   | { type: 'delta'; runId: string; delta: Delta }
   | { type: 'run'; run: Run }
+  | { type: 'approval'; approval: Approval }

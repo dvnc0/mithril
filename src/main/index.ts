@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto'
-import { chmodSync } from 'node:fs'
+import { chmodSync, mkdirSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { app, BrowserWindow, session, utilityProcess } from 'electron'
@@ -60,18 +60,33 @@ async function main(): Promise<void> {
   const dbPath = join(dataDir, 'mithril.db')
   const store = new Store(dbPath)
   chmodSync(dbPath, 0o600)
-  const sandbox = new DockerRuntime(createHash('sha256').update(dataDir).digest('hex').slice(0, 8))
+  const instance = createHash('sha256').update(dataDir).digest('hex').slice(0, 8)
+  const sandbox = new DockerRuntime(instance)
+  // Unix socket paths are limited to about 100 characters, so prefer the short runtime directory.
+  const egressRoot = join(process.env['XDG_RUNTIME_DIR'] ?? dataDir, `mithril-${instance}`)
+  rmSync(egressRoot, { recursive: true, force: true })
+  mkdirSync(egressRoot, { mode: 0o700 })
 
   let window: BrowserWindow | null = null
   const apiKeyFor = async (providerId: string): Promise<string | null> => {
     const encrypted = store.getProvider(providerId)?.keyEnc
     return encrypted ? decryptSecret(encrypted) : null
   }
+  const secretsFor = (names: string[]) =>
+    Promise.all(
+      names.map(async (name) => {
+        const secret = store.getSecret({ name })
+        if (!secret) throw new Error(`The secret ${name} no longer exists. Remove it in Settings.`)
+        return { name, hosts: secret.hosts, value: await decryptSecret(secret.valueEnc) }
+      }),
+    )
   const runs = new RunManager({
     store,
     sandbox,
     spawnWorker,
     apiKeyFor,
+    secretsFor,
+    egressRoot,
     publish: (update) => {
       if (window && !window.isDestroyed()) window.webContents.send('run:update', update)
     },
@@ -86,6 +101,8 @@ async function main(): Promise<void> {
       'bots:list': () => store.listBots(),
       'bots:save': ({ id, config }) => {
         if (!store.getProvider(config.model.providerId)) throw new Error('Choose a provider')
+        const missing = config.secrets.find((name) => !store.getSecret({ name }))
+        if (missing) throw new Error(`There is no secret named ${missing}`)
         return store.saveBot(id, config)
       },
       'bots:delete': (id) =>
@@ -116,6 +133,28 @@ async function main(): Promise<void> {
         const provider = store.getProvider(id)
         if (!provider) throw new Error('That provider no longer exists')
         return fetchModels(provider.baseUrl, await apiKeyFor(id))
+      },
+      'secrets:list': () => store.listSecrets(),
+      'secrets:save': async ({ id, name, hosts, value }) => {
+        const existing = id ? store.getSecret({ id }) : null
+        if (id && existing?.name !== name) throw new Error('A secret cannot be renamed. Create a new one instead.')
+        if (!id && store.getSecret({ name })) throw new Error(`${name} already exists`)
+        const valueEnc = value === undefined ? existing?.valueEnc : await encryptSecret(value)
+        if (!valueEnc) throw new Error('Enter the secret’s value')
+        return store.saveSecret(id, { name, hosts, valueEnc })
+      },
+      'secrets:delete': (id) => {
+        const name = store.getSecret({ id })?.name
+        const user = store.listBots().find((bot) => name && bot.config.secrets.includes(name))
+        if (user) throw new Error(`"${user.config.name}" still uses this secret`)
+        store.deleteSecret(id)
+        return null
+      },
+      'approvals:pending': () => store.pendingApprovals(),
+      'approvals:decide': async ({ id, approved }) => {
+        await cleanup
+        runs.decide(id, approved)
+        return null
       },
       'runs:list': () => store.listRuns(),
       'runs:events': (id) => store.runEvents(id),
@@ -164,6 +203,7 @@ async function main(): Promise<void> {
     void runs.stopAll().finally(() => {
       readyToQuit = true
       store.close()
+      rmSync(egressRoot, { recursive: true, force: true })
       app.quit()
     })
   })

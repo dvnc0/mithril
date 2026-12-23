@@ -1,4 +1,13 @@
-export type SandboxSpec = { botId: string; runId: string; memoryMb: number; cpus: number }
+export type SandboxSpec = {
+  botId: string
+  runId: string
+  memoryMb: number
+  cpus: number
+  /** Host directory holding the egress proxy's socket and certificates. */
+  egressDir: string
+  /** Visible to the bot, so never real secret values. */
+  env: Record<string, string>
+}
 
 export type ExecOptions = {
   timeoutSec: number

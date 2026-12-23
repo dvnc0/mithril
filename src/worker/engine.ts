@@ -4,19 +4,22 @@ import {
   Agent,
   BeforeModelCallEvent,
   BeforeToolCallEvent,
+  InterruptResponseContent,
   ModelStreamUpdateEvent,
+  TextBlock,
   tool,
+  ToolResultBlock,
+  type Snapshot,
 } from '@strands-agents/sdk'
 import { OpenAIModel } from '@strands-agents/sdk/models/openai'
 import { z } from 'zod'
 import type { ExecOptions, ExecResult } from '../sandbox/runtime.ts'
 import { errorMessage } from '../shared/errors.ts'
 import type { Delta, WorkerEvent } from '../shared/events.ts'
-import type { FromWorker, WorkerStart } from '../shared/worker.ts'
+import type { FromWorker, GateRequest, GateVerdict, WorkerStart } from '../shared/worker.ts'
 
 const COMPUTER_NOTES = `You have your own Linux computer, which you control with the shell tool.
 - Your files live in /workspace and persist between runs. /tmp is cleared after each run.
-- The computer has no network access.
 - Each command runs in a new shell, so cd and variables do not carry over.
 - When starting a background process, redirect its output to a file.`
 
@@ -25,16 +28,18 @@ const MAX_TIMEOUT_SEC = 600
 
 export type EngineDeps = {
   exec: (command: string, options: ExecOptions) => Promise<ExecResult>
-  /** Resolves once the event is durably logged. */
-  audit: (event: WorkerEvent) => Promise<void>
+  /** Resolves once the event is durably logged, with the event as it was logged. */
+  audit: (event: WorkerEvent) => Promise<WorkerEvent>
+  /** Asks whether the policy lets the agent continue. */
+  gate: (request: GateRequest) => Promise<GateVerdict>
   onDelta: (delta: Delta) => void
   signal: AbortSignal
 }
 
-type Outcome = Omit<Extract<FromWorker, { type: 'done' }>, 'type'>
+type Outcome = Extract<FromWorker, { type: 'done' | 'paused' }>
 
 export async function runAgent(start: WorkerStart, deps: EngineDeps): Promise<Outcome> {
-  const { exec, audit, onDelta, signal } = deps
+  const { exec, audit, gate, onDelta, signal } = deps
   const { baseUrl, api, apiKey, modelId } = start.model
 
   const shell = tool({
@@ -64,9 +69,10 @@ export async function runAgent(start: WorkerStart, deps: EngineDeps): Promise<Ou
       apiKey: apiKey ?? 'none',
       clientConfig: { baseURL: baseUrl },
     }),
-    systemPrompt: [start.instructions.trim(), COMPUTER_NOTES].filter(Boolean).join('\n\n'),
+    systemPrompt: [start.instructions.trim(), COMPUTER_NOTES, `# Access briefing\n${start.briefing}`].filter(Boolean).join('\n\n'),
     tools: [shell],
-    // Without this Strands falls back to running its own tools directly on the host.
+    // Strands' sandbox feature is unused, so its built-in tools would run on the host. Never add them here:
+    // every tool must go through `exec`, which runs inside the bot's container.
     sandbox: false,
     printer: false,
     toolExecutor: 'sequential',
@@ -76,7 +82,9 @@ export async function runAgent(start: WorkerStart, deps: EngineDeps): Promise<Ou
   let usage: Extract<WorkerEvent, { type: 'model.result' }>['usage'] = null
   const toolStarted = new Map<string, number>()
 
-  agent.addHook(BeforeModelCallEvent, async () => {
+  agent.addHook(BeforeModelCallEvent, async (event) => {
+    const { verdict } = await gate({ kind: 'model' })
+    if (verdict === 'pause') event.interrupt({ name: 'approval' })
     usage = null
     modelStarted = Date.now()
     await audit({ type: 'model.call', modelId })
@@ -92,12 +100,17 @@ export async function runAgent(start: WorkerStart, deps: EngineDeps): Promise<Ou
       error: event.error ? errorMessage(event.error) : null,
     })
   })
-  agent.addHook(BeforeToolCallEvent, async ({ toolUse }) => {
+  agent.addHook(BeforeToolCallEvent, async (event) => {
+    const { toolUse } = event
+    const decision = await gate({ kind: 'tool', toolUseId: toolUse.toolUseId, name: toolUse.name, input: toolUse.input })
+    if (decision.verdict === 'pause') event.interrupt({ name: 'approval' })
+    if (decision.verdict === 'deny') event.cancel = decision.reason
     toolStarted.set(toolUse.toolUseId, Date.now())
     await audit({ type: 'tool.call', toolUseId: toolUse.toolUseId, name: toolUse.name, input: toolUse.input })
   })
-  agent.addHook(AfterToolCallEvent, async ({ toolUse, result }) => {
-    await audit({
+  agent.addHook(AfterToolCallEvent, async (event) => {
+    const { toolUse, result } = event
+    const logged = await audit({
       type: 'tool.result',
       toolUseId: toolUse.toolUseId,
       name: toolUse.name,
@@ -105,10 +118,18 @@ export async function runAgent(start: WorkerStart, deps: EngineDeps): Promise<Ou
       output: result.content.map((block) => (block.type === 'textBlock' ? block.text : JSON.stringify(block))).join('\n'),
       durationMs: Date.now() - (toolStarted.get(toolUse.toolUseId) ?? Date.now()),
     })
+    if (logged.type !== 'tool.result') throw new Error('Unexpected reply to a tool result')
+    // The model sees exactly what was logged, so a secret removed from one is removed from both.
+    event.result = new ToolResultBlock({ toolUseId: result.toolUseId, status: result.status, content: [new TextBlock(logged.output)] })
   })
 
   try {
-    const stream = agent.stream(start.task, {
+    // The system prompt is rebuilt instead of restored, because the briefing changes with each decision.
+    if (start.resume) agent.loadSnapshot(start.resume.snapshot as unknown as Snapshot)
+    const input = start.resume
+      ? start.resume.interruptIds.map((interruptId) => new InterruptResponseContent({ interruptId, response: 'decided' }))
+      : start.task
+    const stream = agent.stream(input, {
       cancelSignal: signal,
       limits: { turns: start.limits.maxTurns, totalTokens: start.limits.maxTokens },
     })
@@ -126,9 +147,16 @@ export async function runAgent(start: WorkerStart, deps: EngineDeps): Promise<Ou
       }
       next = await stream.next()
     }
-    return outcomeOf(next.value.stopReason)
+    const { stopReason, interrupts } = next.value
+    if (stopReason === 'interrupt') {
+      const snapshot = JSON.parse(JSON.stringify(agent.takeSnapshot({ preset: 'session', exclude: ['systemPrompt'] })))
+      return { type: 'paused', state: { snapshot, interruptIds: (interrupts ?? []).map(({ id }) => id) } }
+    }
+    return outcomeOf(stopReason)
   } catch (error) {
-    return signal.aborted ? { status: 'stopped', reason: null } : { status: 'failed', reason: errorMessage(error) }
+    return signal.aborted
+      ? { type: 'done', status: 'stopped', reason: null }
+      : { type: 'done', status: 'failed', reason: errorMessage(error) }
   }
 }
 
@@ -136,14 +164,14 @@ function outcomeOf(stopReason: string): Outcome {
   switch (stopReason) {
     case 'endTurn':
     case 'stopSequence':
-      return { status: 'completed', reason: null }
+      return { type: 'done', status: 'completed', reason: null }
     case 'cancelled':
-      return { status: 'stopped', reason: null }
+      return { type: 'done', status: 'stopped', reason: null }
     case 'limitTurns':
-      return { status: 'limit', reason: 'Reached the step limit' }
+      return { type: 'done', status: 'limit', reason: 'Reached the step limit' }
     case 'limitTotalTokens':
-      return { status: 'limit', reason: 'Reached the token limit' }
+      return { type: 'done', status: 'limit', reason: 'Reached the token limit' }
     default:
-      return { status: 'failed', reason: `The model stopped early (${stopReason})` }
+      return { type: 'done', status: 'failed', reason: `The model stopped early (${stopReason})` }
   }
 }

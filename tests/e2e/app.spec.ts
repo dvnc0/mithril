@@ -10,7 +10,7 @@ import { startMockOpenAI, type Reply } from '../mock-openai.ts'
 
 const KEY = 'sk-canary-9f8e7d6c5b4a'
 
-type Session = { page: Page; dataDir: string; requests: { authorization: string | undefined }[] }
+type Session = { page: Page; restart: () => Promise<Page>; dataDir: string; requests: { authorization: string | undefined }[] }
 
 /**
  * Starts the real app and attaches over DevTools. Playwright's own Electron launcher forces the
@@ -47,7 +47,7 @@ const test = base.extend<{ launch: (replies: Reply[]) => Promise<Session> }>({
     await use(async (replies) => {
       const mock = await startMockOpenAI(replies)
       const dataDir = mkdtempSync(join(tmpdir(), 'mithril-e2e-'))
-      const app = await openApp(dataDir)
+      let app = await openApp(dataDir)
       cleanups.push(async () => {
         await app.close()
         mock.close()
@@ -69,7 +69,13 @@ const test = base.extend<{ launch: (replies: Reply[]) => Promise<Session> }>({
       await expect(page.getByText('1 models available')).toBeVisible()
       await page.getByRole('combobox', { name: 'Model' }).fill('mock-model')
       await page.getByRole('button', { name: 'Create bot' }).click()
-      return { page, dataDir, requests: mock.requests }
+      const restart = async () => {
+        await app.close()
+        app = await openApp(dataDir)
+        app.page.setDefaultTimeout(8_000)
+        return app.page
+      }
+      return { page, restart, dataDir, requests: mock.requests }
     })
     for (const cleanup of cleanups) await cleanup()
   },
@@ -120,4 +126,59 @@ test('the window cannot be sent to another page', async ({ launch }) => {
   expect(await page.evaluate(() => window.open('https://example.com/'))).toBeNull()
   await page.reload()
   await expect(page.getByRole('heading', { name: 'Tester' })).toBeVisible()
+})
+
+const SECRET = 'canary-e2e-secret-value'
+
+test('an approval survives restarting the app, and the run continues', async ({ launch }) => {
+  const { page, restart } = await launch([{ command: 'echo "deployed on $(hostname)"' }, { text: 'Deployment finished.' }])
+  await page.getByRole('button', { name: 'Settings' }).click()
+  await page.getByLabel('Shell commands').selectOption('ask')
+  await page.getByRole('button', { name: 'Save changes' }).click()
+  await expect(page.getByText('Saved')).toBeVisible()
+  await page.getByRole('button', { name: 'Run', exact: true }).click()
+  await page.getByLabel('Task').fill('Deploy it')
+  await page.getByRole('button', { name: 'Start run' }).click()
+  await expect(page.getByText('Run this command?')).toBeVisible()
+  await page.screenshot({ path: 'test-results/approval.png' })
+
+  const reopened = await restart()
+  await expect(reopened.getByText('Run this command?')).toBeVisible()
+  await expect(reopened.locator('.tool')).toHaveCount(0)
+  await reopened.getByRole('button', { name: 'Approve' }).click()
+  await expect(reopened.locator('.tool pre')).toContainText('deployed on bot')
+  await expect(reopened.getByText('Deployment finished.')).toBeVisible()
+  await expect(reopened.locator('.finish')).toContainText('Completed')
+})
+
+test('a bot gets a stand-in for its secret and must ask before reaching a new site', async ({ launch }) => {
+  const { page, dataDir, requests } = await launch([
+    { command: 'echo "token is $DEMO_TOKEN"; curl -sS https://unlisted-site.example.com' },
+    { text: 'Could not reach it.' },
+  ])
+  await page.getByRole('button', { name: 'Secrets' }).click()
+  await page.getByRole('button', { name: 'Add secret' }).click()
+  await page.getByLabel('Name').fill('DEMO_TOKEN')
+  await page.getByLabel('Sites that may receive it').fill('api.example.com')
+  await page.getByLabel('Value').fill(SECRET)
+  await page.getByRole('button', { name: 'Save secret' }).click()
+  await page.getByRole('button', { name: 'Tester' }).click()
+  await page.getByRole('button', { name: 'Settings' }).click()
+  await page.getByLabel('DEMO_TOKEN').check()
+  await page.getByRole('button', { name: 'Save changes' }).click()
+  await expect(page.getByText('Saved')).toBeVisible()
+  await page.screenshot({ path: 'test-results/settings.png', fullPage: true })
+  await page.getByRole('button', { name: 'Run', exact: true }).click()
+  await page.getByLabel('Task').fill('Try the site')
+  await page.getByRole('button', { name: 'Start run' }).click()
+
+  await expect(page.getByText('Let this bot reach unlisted-site.example.com?')).toBeVisible()
+  await expect(page.locator('.tool pre')).toContainText(/token is mst_[0-9a-f]{32}/)
+  await page.getByRole('button', { name: 'Deny' }).click()
+  await expect(page.getByText('Could not reach it.')).toBeVisible()
+  expect(JSON.stringify(requests.at(-1))).toContain('The user denied access to unlisted-site.example.com')
+  expect(JSON.stringify(requests)).not.toContain(SECRET)
+  for (const file of readdirSync(dataDir, { recursive: true, withFileTypes: true }).filter((entry) => entry.isFile())) {
+    expect(readFileSync(join(file.parentPath, file.name)).includes(SECRET), `${file.name} contains the secret`).toBe(false)
+  }
 })
