@@ -1,0 +1,17 @@
+{
+  "AutofillAddressEnabled": false,
+  "AutofillCreditCardEnabled": false,
+  "BackgroundModeEnabled": false,
+  "BrowserSignin": 0,
+  "ComponentUpdatesEnabled": false,
+  "DefaultBrowserSettingEnabled": false,
+  "DnsOverHttpsMode": "off",
+  "MetricsReportingEnabled": false,
+  "NetworkPredictionOptions": 2,
+  "PasswordManagerEnabled": false,
+  "SafeBrowsingProtectionLevel": 0,
+  "SearchSuggestEnabled": false,
+  "SpellCheckServiceEnabled": false,
+  "SyncDisabled": true,
+  "TranslateEnabled": false
+}

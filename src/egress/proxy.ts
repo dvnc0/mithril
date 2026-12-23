@@ -17,8 +17,11 @@ export type Verdict = { allow: true } | { allow: false; reason: string }
 export type EgressRequest = { host: string; method: string; path: string | null }
 
 export type EgressPolicy = {
-  /** Decides whether a host may be reached. May be asked more than once for the same request. */
-  network(host: string): Verdict
+  /**
+   * Decides whether a host may be reached. May be asked more than once for the same request. `quiet`
+   * marks browser traffic, where pages pull in many other sites and asking about each would be noise.
+   */
+  network(host: string, quiet: boolean): Verdict
   /** Decides whether a secret may be sent to a host it is bound to. */
   secret(name: string, host: string): Verdict
   /** Each of these must be durable when it returns, and may throw to refuse the request. */
@@ -36,8 +39,8 @@ type Options = {
 }
 
 /** Stops a looping bot from filling the audit log or exhausting the host's sockets. */
-const MAX_REQUESTS = 10_000
-const MAX_CONNECTIONS = 128
+const MAX_REQUESTS = 50_000
+const MAX_CONNECTIONS = 256
 const HOP_BY_HOP = new Set([
   'connection', 'expect', 'keep-alive', 'proxy-connection', 'proxy-authorization', 'proxy-authenticate', 'te', 'trailer',
   'transfer-encoding', 'upgrade',
@@ -51,15 +54,19 @@ export class EgressProxy {
   private constructor(
     private readonly options: Options,
     private readonly outer: Server,
+    private readonly browser: Server,
     private readonly inner: Server,
     private readonly tls: ReturnType<typeof createSecureContext> | null,
   ) {
-    outer.maxConnections = MAX_CONNECTIONS
-    outer.on('connection', (socket) => this.track(socket))
-    outer.on('request', (request, response) => void this.plain(request, response))
-    outer.on('connect', (request: IncomingMessage, socket: Duplex, head: Buffer) => void this.connect(request, socket, head))
+    for (const server of [outer, browser]) {
+      const quiet = server === browser
+      server.maxConnections = MAX_CONNECTIONS
+      server.on('connection', (socket) => this.track(socket))
+      server.on('request', (request, response) => void this.plain(request, response, quiet))
+      server.on('connect', (request: IncomingMessage, socket: Duplex, head: Buffer) => void this.connect(request, socket, head, quiet))
+    }
     inner.on('request', (request, response) => void this.intercepted(request, response))
-    for (const server of [outer, inner]) server.on('clientError', (_error, socket) => socket.destroy())
+    for (const server of [outer, browser, inner]) server.on('clientError', (_error, socket) => socket.destroy())
   }
 
   static async start(options: Options): Promise<EgressProxy> {
@@ -68,34 +75,38 @@ export class EgressProxy {
     const hosts = [...new Set(secrets.flatMap((secret) => secret.hosts))]
     const certificates = hosts.length > 0 ? await createCertificates(hosts) : null
     await writeFile(join(dir, 'ca.pem'), [...rootCertificates, ...(certificates ? [certificates.ca] : [])].join('\n'), { mode: 0o644 })
+    if (certificates) await writeFile(join(dir, 'proxy-ca.pem'), certificates.ca, { mode: 0o644 })
     const proxy = new EgressProxy(
       options,
       createServer(),
       createServer(),
+      createServer(),
       certificates && createSecureContext({ cert: certificates.cert, key: certificates.key }),
     )
-    const path = join(dir, 'egress.sock')
-    await rm(path, { force: true })
-    await new Promise<void>((resolve, reject) => {
-      proxy.outer.once('error', reject)
-      proxy.outer.listen(path, resolve)
-    })
-    // The bot's user may differ from ours. The parent directory keeps other host users out.
-    await chmod(path, 0o666)
+    for (const [server, name] of [[proxy.outer, 'egress.sock'], [proxy.browser, 'browser.sock']] as const) {
+      const path = join(dir, name)
+      await rm(path, { force: true })
+      await new Promise<void>((resolve, reject) => {
+        server.once('error', reject)
+        server.listen(path, resolve)
+      })
+      // The bot's user may differ from ours. The parent directory keeps other host users out.
+      await chmod(path, 0o666)
+    }
     return proxy
   }
 
   async close(): Promise<void> {
     for (const socket of this.sockets) socket.destroy()
-    await new Promise<void>((resolve) => this.outer.close(() => resolve()))
+    await Promise.all([this.outer, this.browser].map((server) => new Promise<void>((resolve) => server.close(() => resolve()))))
     await rm(this.options.dir, { recursive: true, force: true })
   }
 
   /** Applies policy and logs the outcome before anything leaves the machine. */
-  private authorize(request: EgressRequest): Verdict {
+  private authorize(request: EgressRequest, quiet: boolean): Verdict {
     this.requests += 1
     if (this.requests > MAX_REQUESTS) return { allow: false, reason: 'this run made too many requests' }
-    const verdict = this.options.policy.network(request.host)
+    const verdict = this.options.policy.network(request.host, quiet)
     this.options.policy.logRequest(request, verdict)
     return verdict
   }
@@ -107,7 +118,7 @@ export class EgressProxy {
   }
 
   /** https: a tunnel, opened only for hosts with a secret bound to them. */
-  private async connect(request: IncomingMessage, client: Duplex, head: Buffer): Promise<void> {
+  private async connect(request: IncomingMessage, client: Duplex, head: Buffer, quiet: boolean): Promise<void> {
     client.on('error', () => client.destroy())
     let established = false
     try {
@@ -117,22 +128,22 @@ export class EgressProxy {
       const intercept = this.tls && this.options.secrets.some((secret) => secret.hosts.some((pattern) => matchesHost(pattern, host)))
       if (intercept) {
         // Each request inside is authorized and logged separately; this only avoids answering for refused hosts.
-        const verdict = this.options.policy.network(host)
+        const verdict = this.options.policy.network(host, quiet)
         if (!verdict.allow) {
-          this.authorize({ host, method: 'CONNECT', path: null })
+          this.authorize({ host, method: 'CONNECT', path: null }, quiet)
           return denyTunnel(client, verdict.reason)
         }
         established = true
         client.write('HTTP/1.1 200 Connection Established\r\n\r\n')
         if (head.length > 0) client.unshift(head)
         const secure = new TLSSocket(client, { isServer: true, secureContext: this.tls ?? undefined, ALPNProtocols: ['http/1.1'] })
-        tunnelHosts.set(secure, host)
+        tunnels.set(secure, { host, quiet })
         secure.on('error', () => secure.destroy())
         this.track(secure)
         this.inner.emit('connection', secure)
         return
       }
-      const verdict = this.authorize({ host, method: 'CONNECT', path: null })
+      const verdict = this.authorize({ host, method: 'CONNECT', path: null }, quiet)
       if (!verdict.allow) return denyTunnel(client, verdict.reason)
       const upstream = await this.dial(host, 443)
       established = true
@@ -146,26 +157,27 @@ export class EgressProxy {
   }
 
   /** http:// requests. Secrets are never sent unencrypted. */
-  private async plain(request: IncomingMessage, response: ServerResponse): Promise<void> {
+  private async plain(request: IncomingMessage, response: ServerResponse, quiet: boolean): Promise<void> {
     const url = URL.parse(request.url ?? '')
     if (url?.protocol !== 'http:') return deny(response, 'only http:// and https:// requests are supported')
     const target = parseTarget(url.host, 80)
     if ('problem' in target) return deny(response, target.problem)
-    await this.forward(request, response, target.host, url.pathname, url.search, false)
+    await this.forward(request, response, target.host, url.pathname, url.search, { secure: false, quiet })
   }
 
   /** https requests to a host with a bound secret, already decrypted. */
   private async intercepted(request: IncomingMessage, response: ServerResponse): Promise<void> {
-    const host = tunnelHosts.get(request.socket)
+    const { host, quiet = true } = tunnels.get(request.socket) ?? {}
     const claimed = parseTarget(request.headers.host ?? '', 443)
     if (!host || 'problem' in claimed || claimed.host !== host) return deny(response, 'the Host header does not match the connection')
     const url = URL.parse(request.url ?? '', `https://${host}`)
     if (!url || url.host !== host) return deny(response, 'the request address is not valid')
-    await this.forward(request, response, host, url.pathname, url.search, true)
+    await this.forward(request, response, host, url.pathname, url.search, { secure: true, quiet })
   }
 
   private async forward(
-    request: IncomingMessage, response: ServerResponse, host: string, path: string, search: string, secure: boolean,
+    request: IncomingMessage, response: ServerResponse, host: string, path: string, search: string,
+    { secure, quiet }: { secure: boolean; quiet: boolean },
   ): Promise<void> {
     try {
       const { policy, secrets } = this.options
@@ -173,7 +185,7 @@ export class EgressProxy {
       if (containsPlaceholder(decodeURIComponentSafe(path + search))) {
         return this.denyLogged(response, { ...summary, path: null }, 'secrets can only be sent in request headers, not in the address')
       }
-      const verdict = this.authorize(summary)
+      const verdict = this.authorize(summary, quiet)
       if (!verdict.allow) return deny(response, verdict.reason)
 
       const headers = forwardable(request)
@@ -232,7 +244,7 @@ export class EgressProxy {
   }
 }
 
-const tunnelHosts = new WeakMap<Duplex, string>()
+const tunnels = new WeakMap<Duplex, { host: string; quiet: boolean }>()
 
 function parseTarget(authority: string, requiredPort: number): { host: string } | { problem: string } {
   const match = /^([^:]+)(?::(\d+))?$/.exec(authority)

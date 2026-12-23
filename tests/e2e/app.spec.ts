@@ -8,6 +8,7 @@ import electronPath from 'electron'
 import { chromium, expect, test as base, type Page } from '@playwright/test'
 import { startMockOpenAI, type Reply } from '../mock-openai.ts'
 
+const MODELS = [...Array.from({ length: 293 }, (_, index) => `vendor/model-${String(index).padStart(3, '0')}`), 'mock-model']
 const KEY = 'sk-canary-9f8e7d6c5b4a'
 
 type Session = { page: Page; restart: () => Promise<Page>; dataDir: string; requests: { authorization: string | undefined }[] }
@@ -45,7 +46,7 @@ const test = base.extend<{ launch: (replies: Reply[]) => Promise<Session> }>({
   launch: async ({}, use) => {
     const cleanups: (() => Promise<void> | void)[] = []
     await use(async (replies) => {
-      const mock = await startMockOpenAI(replies)
+      const mock = await startMockOpenAI(replies, MODELS)
       const dataDir = mkdtempSync(join(tmpdir(), 'mithril-e2e-'))
       let app = await openApp(dataDir)
       cleanups.push(async () => {
@@ -65,9 +66,8 @@ const test = base.extend<{ launch: (replies: Reply[]) => Promise<Session> }>({
       await page.getByRole('button', { name: 'Save provider' }).click()
       await page.getByRole('button', { name: 'New bot' }).click()
       await page.getByLabel('Name').fill('Tester')
-      await page.getByRole('button', { name: 'Load models' }).click()
-      await expect(page.getByText('1 models available')).toBeVisible()
-      await page.getByRole('combobox', { name: 'Model' }).fill('mock-model')
+      await page.getByRole('combobox', { name: 'Model', exact: true }).fill('mock')
+      await page.getByRole('option', { name: 'mock-model' }).click()
       await page.getByRole('button', { name: 'Create bot' }).click()
       const restart = async () => {
         await app.close()
@@ -181,4 +181,57 @@ test('a bot gets a stand-in for its secret and must ask before reaching a new si
   for (const file of readdirSync(dataDir, { recursive: true, withFileTypes: true }).filter((entry) => entry.isFile())) {
     expect(readFileSync(join(file.parentPath, file.name)).includes(SECRET), `${file.name} contains the secret`).toBe(false)
   }
+})
+
+test('the model list shows everything, whatever is already chosen, and can be searched', async ({ launch }) => {
+  const { page } = await launch([{ text: 'ok' }])
+  await page.getByRole('button', { name: 'Settings' }).click()
+  const model = page.getByRole('combobox', { name: 'Model', exact: true })
+  await expect(model).toHaveValue('mock-model')
+  await model.click()
+  await expect(page.getByRole('listbox', { name: 'Models' }).getByRole('option')).toHaveCount(294)
+  await expect(page.getByText('294 models')).toBeVisible()
+  await model.fill('vendor 29')
+  await expect(page.getByText('6 of 294 models match')).toBeVisible()
+  await page.screenshot({ path: 'test-results/picker.png' })
+  await model.press('ArrowDown')
+  await model.press('Enter')
+  await expect(model).toHaveValue('vendor/model-129')
+})
+
+test('attach a file, watch the browser work, take control, and get a file back', async ({ launch }) => {
+  const { page, requests } = await launch([
+    { command: 'cp uploads/input.html page.html && echo "Report for Ada" > report.txt' },
+    { tool: { name: 'browser', input: { action: 'open', url: 'file:///workspace/page.html' } } },
+    { tool: { name: 'save_artifact', input: { path: '/workspace/report.txt' } } },
+    { command: 'sleep 4; echo finished waiting' },
+    { tool: { name: 'browser', input: { action: 'look' } } },
+    { text: 'All done.' },
+  ])
+  await page.locator('input[type=file]').setInputFiles({
+    name: 'input.html', mimeType: 'text/html', buffer: Buffer.from('<title>Invoice</title><body style="background:#2a6;height:90vh" onclick="document.body.append(\'[click]\')"><h1>Invoice 42</h1>'),
+  })
+  await expect(page.getByText('Attached: input.html')).toBeVisible()
+  await page.getByLabel('Task').fill('Summarise it')
+  await page.getByRole('button', { name: 'Start run' }).click()
+  await expect(page.locator('.tool pre', { hasText: 'Invoice 42' })).toBeVisible({ timeout: 20_000 })
+  await expect(page.locator('.artifact', { hasText: 'report.txt' })).toBeVisible()
+  expect(JSON.stringify(requests[0])).toContain('/workspace/uploads/input.html')
+
+  await expect(page.locator('.screen[data-connected=true]')).toBeVisible()
+  const screen = page.locator('.screen canvas')
+  await screen.click()
+  await page.getByRole('button', { name: 'Take control' }).click()
+  await expect(page.getByRole('button', { name: 'Hand back' })).toBeVisible()
+  await expect(page.locator('.tool pre', { hasText: 'finished waiting' })).toBeVisible()
+  await screen.click()
+  await page.waitForTimeout(500)
+  await page.screenshot({ path: 'test-results/desktop.png' })
+  await expect(page.getByText('All done.')).toHaveCount(0)
+  await page.getByRole('button', { name: 'Hand back' }).click()
+  await expect(page.getByText('All done.')).toBeVisible()
+  // Only the click made while in control reached the bot's desktop.
+  const seen = JSON.stringify(requests.at(-1))
+  expect(seen.split('[click]')).toHaveLength(2)
+  expect(seen).toContain('The user took control')
 })

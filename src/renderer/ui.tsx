@@ -52,4 +52,7 @@ export function StatusBadge({ status }: { status: RunStatus }) {
   return <span className={`badge badge-${status}`}>{STATUS_LABELS[status]}</span>
 }
 
+export const formatSize = (bytes: number) =>
+  bytes < 1024 ? `${bytes} bytes` : bytes < 1024 ** 2 ? `${(bytes / 1024).toFixed(0)} KB` : `${(bytes / 1024 ** 2).toFixed(1)} MB`
+
 export const formatDuration = (ms: number) => (ms < 1000 ? `${ms} ms` : `${(ms / 1000).toFixed(1)} s`)

@@ -1,7 +1,9 @@
-import { useEffect, useRef, type ReactNode } from 'react'
+import { useEffect, useRef, useState, type ReactNode } from 'react'
 import type { AuditRecord } from '../shared/events.ts'
-import type { ApprovalSubject } from '../shared/policy.ts'
-import { formatDuration, StatusBadge } from './ui.tsx'
+import { errorMessage } from '../shared/errors.ts'
+import { call } from './api.ts'
+import { describeCall, describeSubject } from './describe.ts'
+import { formatDuration, formatSize, StatusBadge } from './ui.tsx'
 
 export type LiveText = { text: string; output: Record<string, string> }
 export const NO_LIVE_TEXT: LiveText = { text: '', output: {} }
@@ -21,11 +23,76 @@ export function Timeline({ records, live }: { records: AuditRecord[]; live: Live
         pinned.current = el.scrollHeight - el.scrollTop - el.clientHeight < 40
       }}
     >
-      {records.map((record) => (
-        <Entry key={record.seq} record={record} records={records} live={live} />
-      ))}
+      {groupNetwork(records).map((group) => {
+        const [first] = group
+        if (!first) return null
+        if (group.length === 1) return <Entry key={first.seq} record={first} records={records} live={live} />
+        const blocked = group.filter(({ event }) => event.type === 'network.request' && !event.allowed).length
+        return (
+          <details key={first.seq} className="entry note">
+            <summary>
+              {group.length} network requests{blocked > 0 && `, ${blocked} blocked`}
+            </summary>
+            {group.map((record) => (
+              <Entry key={record.seq} record={record} records={records} live={live} />
+            ))}
+          </details>
+        )
+      })}
       {live.text && <div className="entry prose">{live.text}</div>}
       <div ref={end} />
+    </div>
+  )
+}
+
+/** Puts runs of network requests together, since one web page can make dozens. */
+function groupNetwork(records: AuditRecord[]): AuditRecord[][] {
+  const groups: AuditRecord[][] = []
+  for (const record of records) {
+    if (record.event.type === 'model.call' || record.event.type === 'approval.requested') continue
+    const last = groups.at(-1)
+    if (record.event.type === 'network.request' && last?.[0]?.event.type === 'network.request') last.push(record)
+    else groups.push([record])
+  }
+  return groups
+}
+
+function Screenshot({ hash }: { hash: string }) {
+  const [source, setSource] = useState<string | null>(null)
+  const [error, setError] = useState<string | null>(null)
+  useEffect(() => {
+    let url: string | null = null
+    let current = true
+    call('blobs:image', hash).then(
+      (data) => {
+        if (!current) return
+        url = URL.createObjectURL(new Blob([new Uint8Array(data)], { type: 'image/jpeg' }))
+        setSource(url)
+      },
+      (failure: unknown) => setError(errorMessage(failure)),
+    )
+    return () => {
+      current = false
+      if (url) URL.revokeObjectURL(url)
+    }
+  }, [hash])
+  if (error) return <p className="error">The screenshot could not be loaded: {error}</p>
+  return source ? <img className="shot" src={source} alt="The bot’s screen after this step" /> : null
+}
+
+function Artifact({ runId, name, hash, size }: { runId: string; name: string; hash: string; size: number }) {
+  const [message, setMessage] = useState<string | null>(null)
+  const save = () =>
+    call('artifacts:save', { runId, hash }).then(
+      (saved) => setMessage(saved ? 'Saved' : null),
+      (failure: unknown) => setMessage(errorMessage(failure)),
+    )
+  return (
+    <div className="entry artifact">
+      <strong>{name}</strong>
+      <span className="hint">{formatSize(size)}</span>
+      {message && <span className="hint">{message}</span>}
+      <button onClick={() => void save()}>Download</button>
     </div>
   )
 }
@@ -42,6 +109,7 @@ function Entry({ record, records, live }: { record: AuditRecord; records: AuditR
     case 'approval.requested':
     case 'run.paused':
     case 'config.changed':
+    case 'file.uploaded':
       return null
     case 'model.result':
       return (
@@ -63,12 +131,13 @@ function Entry({ record, records, live }: { record: AuditRecord; records: AuditR
       return (
         <section className="entry tool">
           <header>
-            <code>{describeInput(event.input)}</code>
+            <code>{describeCall(event.name, event.input)}</code>
             <span className={done?.status === 'error' ? 'error' : 'hint'}>
               {done ? (done.status === 'error' ? 'Failed' : formatDuration(done.durationMs)) : 'Running…'}
             </span>
           </header>
           {output && <pre>{output}</pre>}
+          {done?.image && <Screenshot hash={done.image} />}
         </section>
       )
     }
@@ -79,6 +148,12 @@ function Entry({ record, records, live }: { record: AuditRecord; records: AuditR
           {event.reason && ` (${event.reason.split('. ')[0]})`}
         </Note>
       )
+    case 'artifact.saved':
+      return <Artifact runId={record.runId ?? ''} name={event.name} hash={event.hash} size={event.size} />
+    case 'artifact.exported':
+      return <Note record={record}>You downloaded {event.name}</Note>
+    case 'user.control':
+      return <Note record={record}>{event.taken ? 'You took control of the computer' : 'You handed the computer back'}</Note>
     case 'secret.used':
       return <Note record={record}>Used secret {event.name} with {event.host}</Note>
     case 'approval.decided':
@@ -102,20 +177,4 @@ function Note({ record, children }: { record: AuditRecord; children: ReactNode }
       <time dateTime={record.ts}>{new Date(record.ts).toLocaleTimeString()}</time> {children}
     </p>
   )
-}
-
-export function describeSubject(subject: ApprovalSubject): string {
-  switch (subject.kind) {
-    case 'tool':
-      return `running: ${describeInput(subject.input)}`
-    case 'network':
-      return `access to ${subject.host}`
-    case 'secret':
-      return `sending ${subject.name} to ${subject.host}`
-  }
-}
-
-export function describeInput(input: unknown): string {
-  if (typeof input === 'object' && input !== null && 'command' in input && typeof input.command === 'string') return input.command
-  return JSON.stringify(input)
 }

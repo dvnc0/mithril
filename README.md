@@ -6,8 +6,11 @@ Needs Node 24+, pnpm, Docker, `openssl`, and a system keyring (GNOME Keyring or 
 
 ```
 pnpm install
-pnpm sandbox:build   # once, or use the button in the app
+pnpm sandbox:build   # once, and again when sandbox-image/ changes; about 1.2 GB. The app also has a button for this
 pnpm dev
 ```
+
+Each bot has a shell, a web browser, and a desktop you can watch and take over while it runs. Mouse and
+keyboard control is off by default; turn it on in the bot's settings if its model can read images.
 
 Checks: `pnpm typecheck`, `pnpm lint`, `pnpm test`, `pnpm test:sandbox` (Docker), `pnpm test:e2e` (opens windows).

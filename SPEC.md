@@ -1,6 +1,6 @@
 # Spec: Mithril
 
-Status: approved 2026-12-23 · Milestones 1 and 2 built
+Status: approved 2026-12-23 · Milestones 1 to 3 built
 
 ## Objective
 
@@ -79,9 +79,9 @@ The LLM and the sandbox see only a placeholder such as `mst_7f3a…`, never the 
 TLS is intercepted (per-bot CA) only for hosts with a bound secret. Other allowed hosts are tunnelled,
 and only host and byte counts are logged.
 
-**Known limit:** website logins need the real value typed into a page. A host-side `fill_secret` tool
-does this without showing the LLM the value, and only on a bound origin, but the value then exists
-inside that container's browser. It defaults to `ask`. Prefer API tokens.
+**Website logins:** the user takes control of the bot's desktop and signs in by hand. The session is kept
+in that bot's browser profile, so the bot can use the signed-in account from then on. An automatic
+`fill_secret` tool is deferred: a bot with shell access could read a password typed into its own browser.
 
 ### Egress policy
 
@@ -114,7 +114,7 @@ models: { strategy: fallback, candidates: [openrouter/model-a, azure/model-b] }
 sandbox: { memoryMb: 4096, cpus: 2 }
 network: { allow: [api.github.com] }
 secrets: [GITHUB_TOKEN]   # names only; values never appear in config
-policy: { shell: allow, secrets.use: ask, network.newDomain: ask, files.export: ask }
+policy: { shell: allow, browser: allow, computer: deny, secrets.use: ask, network.newDomain: ask }
 limits: { maxSteps: 60, maxCostUsd: 2 }
 workflow:
   nodes:
@@ -134,8 +134,8 @@ workflow:
 ### Files
 
 Uploads are copied into `/workspace/uploads`. Files the bot publishes with `save_artifact` appear in the
-run's Artifacts panel. Copying one to the host follows `files.export`. Paths and symlinks are resolved
-and checked, so a bot cannot read or write outside its workspace.
+run's timeline. Files leave Mithril only when the user clicks Download. Paths and symlinks are resolved
+inside the container, so they cannot lead to host files.
 
 ### Audit and tracing
 
@@ -256,7 +256,6 @@ Each milestone ends in something runnable.
 - Time spent waiting does not count toward the time limit. Token and step limits carry across pauses.
 - Certificates come from the host's `openssl`. The per-run authority's key is deleted before the bot starts.
 - Secrets must be single-line and at least 8 characters, and cannot be renamed.
-- `files.export` policy arrives with file export in milestone 3.
 
 Known limits:
 
@@ -267,12 +266,33 @@ Known limits:
 - A wildcard secret binding covers one subdomain level for https (`a.example.com`, not `a.b.example.com`).
 - The proxy runs in the main process, so a very chatty bot could make the UI less responsive.
 
+### Milestone 3 notes
+
+- **Chromium keeps its own sandbox.** `sandbox-image/seccomp.json` is Docker's default profile plus user, PID,
+  and network namespaces and `chroot`. Mount, UTS, and IPC namespaces stay blocked. The cost is that bots can
+  create user namespaces, which exposes more of the host kernel than Docker's default does.
+- **No ports.** The screen travels over `docker exec` and Electron IPC. A small service in the container drives
+  the browser through Playwright.
+- **Two proxy sockets.** Browser traffic uses its own, where unlisted sites are blocked without asking.
+  Opening a page asks first; `request_sites` asks for anything else the page needs. The user can also allow
+  blocked sites from the computer panel.
+- `computer` is off by default because it needs a model that can read images. Mithril does not yet check
+  whether the chosen model can.
+- While the user has control, the bot finishes its current step and waits, and the time limit is paused.
+- Uploads and saved files are limited to 200 MB each.
+
+Known limits:
+
+- A secret visible on screen will appear in screenshots; only text is redacted.
+- Screenshots and saved files are kept indefinitely in the app's data folder.
+- The bot's computer exists only during a run, so signing in to a site by hand needs a run in progress.
+
 ## Risks
 
 | Risk | Mitigation |
 |---|---|
 | Docker shares the host kernel | Hardened flags now; microVM backend behind `SandboxRuntime` later |
-| Chromium's own sandbox conflicts with dropped capabilities | Custom seccomp profile that permits user namespaces; settle this at the start of milestone 3 |
+| Bots can create user namespaces, for Chromium's sandbox | Other namespace types stay blocked; a microVM backend would remove the risk |
 | Web pages can prompt-inject a bot | Assume it happens: egress, secret, and export controls sit outside the LLM |
 | A bot can leak data to a domain it is allowed to use | Narrow allowlists and audit; cannot be fully prevented |
 | Clients that pin certificates or need UDP will fail | Documented; such hosts work only without secret injection, and UDP is unsupported |

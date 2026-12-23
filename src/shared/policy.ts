@@ -5,13 +5,29 @@ export type PolicyChoice = z.infer<typeof PolicyChoice>
 
 export const Policy = z.strictObject({
   shell: PolicyChoice,
+  // Defaults let policies saved before these tools existed still load.
+  browser: PolicyChoice.default('allow'),
+  computer: PolicyChoice.default('deny'),
   'network.newDomain': PolicyChoice,
   'secrets.use': PolicyChoice,
 })
 export type Policy = z.infer<typeof Policy>
 
-/** Work inside the sandbox is free; reaching outside it asks first. */
-export const DEFAULT_POLICY: Policy = { shell: 'allow', 'network.newDomain': 'ask', 'secrets.use': 'ask' }
+/**
+ * Work inside the sandbox is free; reaching outside it asks first. Mouse and keyboard control is off
+ * because it needs a model that can read images.
+ */
+export const DEFAULT_POLICY: Policy = {
+  shell: 'allow',
+  browser: 'allow',
+  computer: 'deny',
+  'network.newDomain': 'ask',
+  'secrets.use': 'ask',
+}
+
+/** Tools a bot can be given. Each has a policy entry of the same name. */
+export const TOOL_NAMES = ['shell', 'browser', 'computer'] as const
+export type ToolName = (typeof TOOL_NAMES)[number]
 
 export const ApprovalSubject = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('tool'), toolUseId: z.string(), name: z.string(), input: z.unknown() }),
