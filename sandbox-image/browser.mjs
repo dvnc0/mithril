@@ -13,10 +13,18 @@ const NSS = '/workspace/.pki/nssdb'
 const BACKGROUND_SERVICES = ['update.googleapis.com', 'content-autofill.googleapis.com']
 const ACTION_TIMEOUT = 15_000
 const MAX_SNAPSHOT = 30_000
+/** A page may load the same address this often before further loads are refused. */
+const MAX_LOADS = 3
+const LOAD_WINDOW = 30_000
 
 let context = null
 let page = null
 let notes = []
+/** Recent page loads by address, across all tabs. */
+let loads = new Map()
+/** DevTools sessions by tab, and the tabs caught reloading themselves. */
+const sessions = new WeakMap()
+const looping = new WeakSet()
 
 /** Lets the browser accept the proxy's certificate on sites that receive secrets. */
 function trustProxy() {
@@ -35,8 +43,45 @@ function trustProxy() {
   }
 }
 
+/**
+ * Some pages reload themselves for as long as their ads are blocked, which never settles and gets the
+ * bot rate limited. Extra loads are refused, and `readWithoutScripts` then recovers the page. Only page
+ * loads are intercepted.
+ */
+async function stopReloadLoops(next) {
+  const session = await context.newCDPSession(next)
+  sessions.set(next, session)
+  const { frameTree } = await session.send('Page.getFrameTree')
+  session.on('Fetch.requestPaused', ({ requestId, request, frameId }) => {
+    const address = request.url.split(/[?#]/)[0]
+    const now = Date.now()
+    const recent = (loads.get(address) ?? []).filter((time) => now - time < LOAD_WINDOW)
+    const refuse = frameId === frameTree.frame.id && request.method === 'GET' && recent.length >= MAX_LOADS
+    if (frameId === frameTree.frame.id && !refuse) loads.set(address, [...recent, now])
+    if (refuse) looping.add(next)
+    session
+      .send(refuse ? 'Fetch.failRequest' : 'Fetch.continueRequest', { requestId, ...(refuse && { errorReason: 'Aborted' }) })
+      .catch(() => {})
+  })
+  await session.send('Fetch.enable', { patterns: [{ urlPattern: '*', resourceType: 'Document', requestStage: 'Request' }] })
+}
+
+const setScripts = (tab, on) => sessions.get(tab)?.send('Emulation.setScriptExecutionDisabled', { value: !on })
+
+/** Such pages often blank themselves too, but what the server sent is usually readable. */
+async function readWithoutScripts(current) {
+  looping.delete(current)
+  loads = new Map()
+  await setScripts(current, false)
+  await current.goto(current.url(), { waitUntil: 'domcontentloaded', timeout: 15_000 })
+  notes.push(
+    'This page kept reloading itself, probably because sites it uses are blocked. It is shown with its scripts turned off, so buttons may not work. To use it fully, ask for the sites it needs and open it again.',
+  )
+}
+
 function adopt(next) {
   page = next
+  stopReloadLoops(next).catch((error) => notes.push(`Reload protection is off for this tab: ${error.message}`))
   next.on('download', async (download) => {
     const path = join(DOWNLOADS, basename(download.suggestedFilename()))
     try {
@@ -101,13 +146,24 @@ async function perform(action) {
   if (!act) throw new Error(`Unknown action ${action.action}`)
   let failure = null
   const before = await ensurePage()
+  // What the bot does on purpose is not a loop.
+  if (action.action !== 'look') loads = new Map()
+  if (action.action === 'open') {
+    looping.delete(before)
+    await setScripts(before, true)
+  }
   try {
     await act(before, action)
   } catch (error) {
     failure = error.message.split('\n')[0]
   }
   const current = await ensurePage()
-  await current.waitForLoadState('networkidle', { timeout: 2_500 }).catch(() => {})
+  const settle = () => current.waitForLoadState('networkidle', { timeout: 2_500 }).catch(() => {})
+  await settle()
+  if (looping.has(current)) {
+    await readWithoutScripts(current).catch((error) => notes.push(`This page kept reloading itself and could not be recovered: ${error.message.split('\n')[0]}`))
+    await settle()
+  }
   const snapshot = await current.ariaSnapshot({ mode: 'ai' }).catch((error) => `(the page could not be read: ${error.message.split('\n')[0]})`)
   const lines = [
     ...(failure ? [`The action failed: ${failure}`] : []),

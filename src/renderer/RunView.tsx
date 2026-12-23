@@ -67,6 +67,8 @@ export function RunView({ run, approvals }: { run: Run; approvals: Approval[] })
     }
   }, [run.id, run.status])
   const started = records.some(({ event }) => event.type === 'sandbox.started')
+  const pending = approvals.filter((approval) => approval.runId === run.id)
+  const sites = pending.filter(({ subject }) => subject.kind === 'network')
   const hasComputer = (run.status === 'running' && started) || (run.status === 'waiting' && computerAlive)
 
   return (
@@ -89,8 +91,9 @@ export function RunView({ run, approvals }: { run: Run; approvals: Approval[] })
         <Timeline records={records} live={live} />
         {hasComputer && <Computer runId={run.id} records={records} />}
       </div>
-      {approvals
-        .filter((approval) => approval.runId === run.id)
+      {sites.length > 1 && <SitesCard approvals={sites} />}
+      {pending
+        .filter((approval) => sites.length < 2 || !sites.includes(approval))
         .map((approval) => (
           <ApprovalCard key={approval.id} approval={approval} />
         ))}
@@ -143,6 +146,41 @@ function Computer({ runId, records }: { runId: string; records: AuditRecord[] })
         </details>
       )}
     </aside>
+  )
+}
+
+/** Several sites at once, answered together. Sites left unticked are denied. */
+function SitesCard({ approvals }: { approvals: Approval[] }) {
+  const { busy, error, run: act } = useAction()
+  const [refused, setRefused] = useState<string[]>([])
+  const decide = (allow: (id: string) => boolean) =>
+    act(async () => {
+      for (const { id } of approvals) await call('approvals:decide', { id, approved: allow(id) })
+    })
+  return (
+    <section className="approval" aria-label="Approval needed">
+      <div className="approval-text">
+        <strong>Let this bot reach these sites?</strong>
+        {approvals.map(({ id, subject }) => (
+          <label key={id} className="check">
+            <input
+              type="checkbox"
+              checked={!refused.includes(id)}
+              onChange={(event) => setRefused(event.target.checked ? refused.filter((other) => other !== id) : [...refused, id])}
+            />
+            {subject.kind === 'network' && subject.host}
+          </label>
+        ))}
+        <span className="hint">Applies to the rest of this run. The bot could send anything on its computer there.</span>
+        <ErrorNote message={error} />
+      </div>
+      <button disabled={busy} onClick={() => void decide(() => false)}>
+        Deny all
+      </button>
+      <button className="primary" disabled={busy || refused.length === approvals.length} onClick={() => void decide((id) => !refused.includes(id))}>
+        Allow selected
+      </button>
+    </section>
   )
 }
 

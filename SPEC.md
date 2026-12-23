@@ -276,6 +276,9 @@ Known limits:
 - **Two proxy sockets.** Browser traffic uses its own, where unlisted sites are blocked without asking.
   Opening a page asks first; `request_sites` asks for anything else the page needs. The user can also allow
   blocked sites from the computer panel.
+- **Pages that reload themselves.** Some sites, such as yahoo.com, reload for as long as their ads are blocked.
+  After three loads of one address in 30 seconds the browser refuses more, then shows the page with scripts off.
+- Requests for several sites are answered on one card, and blocked sites reach the model as one note.
 - `computer` is off by default because it needs a model that can read images. Mithril does not yet check
   whether the chosen model can.
 - While the user has control, the bot finishes its current step and waits, and the time limit is paused.

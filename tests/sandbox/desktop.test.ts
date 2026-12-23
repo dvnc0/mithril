@@ -32,13 +32,18 @@ const refOf = (page: unknown, label: RegExp) => {
   return /\[ref=(\w+)\]/.exec(line ?? '')?.[1] ?? `missing: ${String(page)}`
 }
 
+let loopLoads = 0
+const LOOP = `<title>Loop</title><h1>Front page</h1><script>document.body.replaceChildren(); setTimeout(() => location.reload(), 150)</script>`
 const PAGE = `<title>Form</title><h1>Order</h1><label>Name <input></label>
 <button onclick="document.querySelector('p').textContent = 'Hello ' + document.querySelector('input').value">Greet</button><p></p>
 <img src="https://tracker.dev/pixel.png">`
 
 beforeAll(async () => {
   const secrets = withPlaceholders([{ name: 'API_TOKEN', hosts: ['site.dev'], value: 'canary-secret-value' }])
-  upstream = await startUpstream(['site.dev'], (_request, response) => void response.setHeader('content-type', 'text/html').end(PAGE))
+  upstream = await startUpstream(['site.dev'], (request, response) => {
+    if (request.url === '/loop') loopLoads++
+    response.setHeader('content-type', 'text/html').end(request.url === '/loop' ? LOOP : PAGE)
+  })
   proxy = await EgressProxy.start({
     dir: egressDir,
     secrets,
@@ -73,6 +78,20 @@ test('browses a site by reading and acting on elements, with only that site cont
   expect(new Set(upstream.dialed)).toEqual(new Set(['site.dev:443']))
   expect(asked.every((entry) => entry.endsWith('quiet'))).toBe(true)
   expect([...new Set(asked)].sort()).toEqual(['site.dev quiet', 'tracker.dev quiet'])
+})
+
+test('a page that keeps reloading itself is stopped and stays readable', async () => {
+  const page = await use('browser', { action: 'open', url: 'https://site.dev/loop' })
+  expect(page).toContain('kept reloading itself')
+  expect(page).toContain('Front page')
+  const settled = loopLoads
+  await sh('sleep 2')
+  expect(await use('browser', { action: 'look' })).toContain('Front page')
+  expect(loopLoads).toBe(settled)
+  expect(settled).toBeLessThanOrEqual(4)
+  // Scripts work again on the next page.
+  const form = await use('browser', { action: 'open', url: 'https://site.dev/' })
+  expect(await use('browser', { action: 'click', ref: refOf(form, /button "Greet"/) })).toContain('Hello')
 })
 
 test('the browser runs with its own sandbox on', async () => {

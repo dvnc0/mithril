@@ -373,3 +373,12 @@ test('saved files are stored by their hash and recorded', async () => {
   expect(Buffer.from(new BlobStore(blobDir).read(event.hash)).toString()).toBe('report')
   expect(() => new BlobStore(blobDir).path('../../etc/passwd')).toThrow()
 })
+
+test('many blocked sites make one note', async () => {
+  await started()
+  for (const host of ['a.dev', 'b.dev']) policy.logRequest({ host, method: 'CONNECT', path: null }, policy.network(host, true))
+  emit({ type: 'audit', id: 1, event: { type: 'tool.result', toolUseId: 't', name: 'browser', status: 'success', output: 'page', durationMs: 1 } })
+  const { event } = sent.at(-1) as { event: { output: string } }
+  expect(event.output).toContain('Blocked a.dev, b.dev: not allowed sites')
+  expect(event.output.match(/Mithril:/g)).toHaveLength(1)
+})

@@ -10,6 +10,10 @@ const MAX_PENDING = 20
 const ASKING =
   'needs the user’s approval. The run is about to pause and ask. If your briefing then says it was approved, run the command again'
 
+// The same for every site, so that many blocked sites make one short note.
+const BLOCKED_PART =
+  'not allowed sites. Most pages work without their ads and trackers. If content you need is missing, ask for the sites that matter in one request_sites call, then open the page again'
+
 /** Applies one bot's policy during one run, asking the user where the policy says to. */
 export class Gatekeeper {
   constructor(
@@ -49,7 +53,7 @@ export class Gatekeeper {
     const choice = this.config.policy['network.newDomain']
     if (choice === 'allow') return { allow: true }
     if (choice === 'deny') return { allow: false, reason: `${host} is not on this bot’s list of allowed sites` }
-    if (quiet) return this.settled({ kind: 'network', host }) ?? { allow: false, reason: `${host} is not an allowed site. If the page needs it, use request_sites` }
+    if (quiet) return this.settled({ kind: 'network', host }) ?? { allow: false, reason: BLOCKED_PART }
     return this.ask({ kind: 'network', host }, `access to ${host}`)
   }
 

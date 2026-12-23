@@ -235,3 +235,19 @@ test('attach a file, watch the browser work, take control, and get a file back',
   expect(seen.split('[click]')).toHaveLength(2)
   expect(seen).toContain('The user took control')
 })
+
+test('several sites are answered together', async ({ launch }) => {
+  const { page, requests } = await launch([
+    { tool: { name: 'request_sites', input: { hosts: ['images.example.com', 'ads.example.com'] } } },
+    { text: 'Thanks.' },
+  ])
+  await page.getByLabel('Task').fill('Ask')
+  await page.getByRole('button', { name: 'Start run' }).click()
+  await page.getByLabel('ads.example.com').uncheck()
+  await page.screenshot({ path: 'test-results/sites.png' })
+  await page.getByRole('button', { name: 'Allow selected' }).click()
+  await expect(page.getByText('Thanks.')).toBeVisible()
+  const seen = JSON.stringify(requests.at(-1))
+  expect(seen).toContain('images.example.com: allowed')
+  expect(seen).toContain('ads.example.com: the user denied')
+})

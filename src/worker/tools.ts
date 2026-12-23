@@ -144,7 +144,7 @@ export function xdotool(input: z.infer<typeof ComputerInput>): string {
 function requestSitesTool(gateNotes: Map<string, string>): Tool {
   return tool({
     name: 'request_sites',
-    description: 'Ask the user to let this run reach more websites, for example ones a page needs to work. Returns what was decided for each.',
+    description: 'Ask the user to let this run reach more websites, for example ones a page needs to work. Ask for everything you need in one call, and leave out ads and trackers. Returns what was decided for each. Open the page again afterwards.',
     inputSchema: z.object({ hosts: z.array(z.string()).min(1).max(10).describe('Exact names, like cdn.example.com') }),
     callback: (_input, context) => gateNotes.get(context?.toolUse.toolUseId ?? '') ?? 'No decision was made.',
   })

@@ -53,6 +53,8 @@ type ActiveRun = {
   activeMs: number
   /** Things the model should hear about with its next tool result, such as blocked requests. */
   notes: Set<string>
+  /** Sites refused since the last tool result, with the reason. */
+  blocked: Map<string, string>
   /** While the user is using the bot's computer, the bot's next step waits here. */
   userControl: boolean
   heldSteps: (() => void)[]
@@ -62,7 +64,7 @@ type ActiveRun = {
   finished: Promise<void> | null
 }
 
-const MAX_NOTES = 10
+const MAX_BLOCKED = 20
 const MAX_ARTIFACT_BYTES = 200 * 1024 * 1024
 
 export class RunManager {
@@ -196,7 +198,7 @@ export class RunManager {
   private activate(run: Run, config: BotConfig, activeMs: number, newComputer: boolean): ActiveRun {
     const active: ActiveRun = {
       run, config, phase: 'starting', hidden: [], apiKey: null, secrets: [], egress: null, container: null, worker: null,
-      timer: null, runningSince: null, activeMs, notes: new Set(), userControl: false, heldSteps: [], newComputer, stopping: null, finished: null,
+      timer: null, runningSince: null, activeMs, notes: new Set(), blocked: new Map(), userControl: false, heldSteps: [], newComputer, stopping: null, finished: null,
       gatekeeper: this.gatekeeperFor(run, config, []),
     }
     this.active.set(run.id, active)
@@ -290,7 +292,7 @@ export class RunManager {
       secret: (name, host) => active.gatekeeper.secret(name, host),
       logRequest: ({ host, method, path }, verdict) =>
         guarded(() => {
-          if (!verdict.allow && active.notes.size < MAX_NOTES) active.notes.add(`Blocked ${host}: ${verdict.reason}`)
+          if (!verdict.allow && active.blocked.size < MAX_BLOCKED) active.blocked.set(host, verdict.reason)
           const reason = verdict.allow ? null : verdict.reason
           this.record(active, { type: 'network.request', host, method, path, allowed: verdict.allow, reason })
         }),
@@ -339,8 +341,11 @@ export class RunManager {
   /** Fills in what only the main process knows: the stored screenshot and notes for the model. */
   private complete(active: ActiveRun, event: WorkerEvent, image: string | undefined): WorkerEvent {
     if (event.type !== 'tool.result') return event
-    const notes = [...active.notes].map((note) => `[Mithril: ${note}.]`)
+    const reasons = Map.groupBy(active.blocked, ([, reason]) => reason)
+    const blocked = [...reasons].map(([reason, sites]) => `Blocked ${sites.map(([host]) => host).join(', ')}: ${reason}`)
+    const notes = [...blocked, ...active.notes].map((note) => `[Mithril: ${note}.]`)
     active.notes.clear()
+    active.blocked.clear()
     return {
       ...event,
       image: image === undefined ? null : this.deps.blobs.save(Buffer.from(image, 'base64')),
