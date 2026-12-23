@@ -7,6 +7,9 @@ import { SecretInput, type Secret } from './secret.ts'
 
 const Id = z.string().min(1).max(100)
 const Nothing = z.undefined()
+const Hash = z.string().regex(/^[0-9a-f]{64}$/)
+
+export const MAX_UPLOAD_BYTES = 200 * 1024 * 1024
 
 export const IPC_INPUTS = {
   'bots:list': Nothing,
@@ -26,6 +29,18 @@ export const IPC_INPUTS = {
   'runs:events': Id,
   'runs:start': z.strictObject({ botId: Id, task: z.string().trim().min(1, 'Describe the task').max(100_000) }),
   'runs:stop': Id,
+  'runs:control': z.strictObject({ runId: Id, taken: z.boolean() }),
+  'runs:allowSite': z.strictObject({ runId: Id, host: z.string().max(253) }),
+  'desktop:open': z.strictObject({ runId: Id, viewId: Id }),
+  'desktop:send': z.strictObject({ viewId: Id, data: z.instanceof(Uint8Array) }),
+  'desktop:close': Id,
+  'files:upload': z.strictObject({
+    botId: Id,
+    name: z.string().min(1).max(255),
+    data: z.instanceof(Uint8Array).refine((data) => data.length <= MAX_UPLOAD_BYTES, 'Files can be up to 200 MB'),
+  }),
+  'artifacts:save': z.strictObject({ runId: Id, hash: Hash }),
+  'blobs:image': Hash,
   'audit:verify': Nothing,
   'system:status': Nothing,
   'system:buildImage': Nothing,
@@ -57,6 +72,16 @@ export type IpcOutputs = {
   'runs:events': AuditRecord[]
   'runs:start': Run
   'runs:stop': null
+  'runs:control': null
+  'runs:allowSite': null
+  'desktop:open': null
+  'desktop:send': null
+  'desktop:close': null
+  /** Where the file ended up on the bot's computer. */
+  'files:upload': string
+  /** False when the user cancelled. */
+  'artifacts:save': boolean
+  'blobs:image': Uint8Array
   'audit:verify': VerifyResult
   'system:status': SystemStatus
   'system:buildImage': null
@@ -68,4 +93,6 @@ export type IpcResult<T> = { ok: true; value: T } | { ok: false; error: string }
 export type MithrilApi = {
   invoke<C extends Channel>(channel: C, input: IpcInput<C>): Promise<IpcResult<IpcOutputs[C]>>
   onRunUpdate(listener: (update: RunUpdate) => void): () => void
+  /** Screen data for one desktop view; null means it closed. */
+  onDesktopData(viewId: string, listener: (data: Uint8Array | null) => void): () => void
 }

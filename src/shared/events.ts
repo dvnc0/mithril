@@ -25,6 +25,8 @@ export const WorkerEvent = z.discriminatedUnion('type', [
     name: z.string(),
     status: z.enum(['success', 'error']),
     output: z.string(),
+    /** Hash of a screenshot in the blob store. */
+    image: z.string().nullable().default(null),
     durationMs: z.number(),
   }),
 ])
@@ -43,6 +45,10 @@ export const AuditEvent = z.discriminatedUnion('type', [
     reason: z.string().nullable(),
   }),
   z.object({ type: z.literal('secret.used'), name: z.string(), host: z.string() }),
+  z.object({ type: z.literal('artifact.saved'), name: z.string(), path: z.string(), hash: z.string(), size: z.number() }),
+  z.object({ type: z.literal('artifact.exported'), name: z.string(), hash: z.string() }),
+  z.object({ type: z.literal('file.uploaded'), botId: z.string(), name: z.string(), size: z.number(), hash: z.string() }),
+  z.object({ type: z.literal('user.control'), taken: z.boolean() }),
   z.object({ type: z.literal('approval.requested'), approvalId: z.string(), subject: ApprovalSubject }),
   z.object({ type: z.literal('approval.decided'), approvalId: z.string(), subject: ApprovalSubject, approved: z.boolean() }),
   z.object({ type: z.literal('run.paused') }),

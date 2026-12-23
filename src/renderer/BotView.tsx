@@ -1,10 +1,12 @@
 import { useState } from 'react'
 import { BotConfig, defaultBot, type Bot } from '../shared/bot.ts'
 import type { Run } from '../shared/events.ts'
+import { MAX_UPLOAD_BYTES } from '../shared/ipc.ts'
 import type { Approval, PolicyChoice } from '../shared/policy.ts'
 import type { Provider } from '../shared/provider.ts'
 import type { Secret } from '../shared/secret.ts'
 import { call } from './api.ts'
+import { ModelPicker } from './ModelPicker.tsx'
 import { RunView } from './RunView.tsx'
 import { ErrorNote, Field, StatusBadge, useAction } from './ui.tsx'
 
@@ -47,6 +49,7 @@ export function BotView({ bot, providers, secrets, approvals, runs, ready, onSav
 
 function RunTab({ bot, runs, approvals, ready }: { bot: Bot; runs: Run[]; approvals: Approval[]; ready: boolean }) {
   const [task, setTask] = useState('')
+  const [files, setFiles] = useState<string[]>([])
   const [selectedId, setSelectedId] = useState<string | null>(null)
   const { busy, error, run: act } = useAction()
   const selected = runs.find((run) => run.id === selectedId) ?? runs[0]
@@ -55,15 +58,30 @@ function RunTab({ bot, runs, approvals, ready }: { bot: Bot; runs: Run[]; approv
 
   const start = () =>
     act(async () => {
-      const run = await call('runs:start', { botId: bot.id, task })
+      const attached = files.length > 0 ? `\n\nAttached files:\n${files.map((path) => `- ${path}`).join('\n')}` : ''
+      const run = await call('runs:start', { botId: bot.id, task: task + attached })
       setSelectedId(run.id)
       setTask('')
+      setFiles([])
+    })
+  const attach = (chosen: File[]) =>
+    act(async () => {
+      for (const file of chosen) {
+        if (file.size > MAX_UPLOAD_BYTES) throw new Error(`${file.name} is larger than 200 MB`)
+        const path = await call('files:upload', { botId: bot.id, name: file.name, data: new Uint8Array(await file.arrayBuffer()) })
+        setFiles((current) => [...current.filter((other) => other !== path), path])
+      }
     })
 
   return (
     <div className="run-tab">
       <form
         className="composer"
+        onDragOver={(event) => event.preventDefault()}
+        onDrop={(event) => {
+          event.preventDefault()
+          if (ready) void attach([...event.dataTransfer.files])
+        }}
         onSubmit={(event) => {
           event.preventDefault()
           void start()
@@ -76,10 +94,30 @@ function RunTab({ bot, runs, approvals, ready }: { bot: Bot; runs: Run[]; approv
           value={task}
           onChange={(event) => setTask(event.target.value)}
         />
+        <label className="button" aria-disabled={busy || !ready}>
+          Attach files
+          <input
+            type="file"
+            multiple
+            disabled={busy || !ready}
+            onChange={(event) => {
+              void attach([...(event.target.files ?? [])])
+              event.target.value = ''
+            }}
+          />
+        </label>
         <button className="primary" disabled={busy || running || waiting || !ready || !task.trim()}>
           {running ? 'Running…' : waiting ? 'Waiting for you' : 'Start run'}
         </button>
       </form>
+      {files.length > 0 && (
+        <p className="hint">
+          Attached: {files.map((path) => path.split('/').at(-1)).join(', ')}{' '}
+          <button type="button" className="link" onClick={() => setFiles([])}>
+            Clear
+          </button>
+        </p>
+      )}
       <ErrorNote message={error} />
       {runs.length > 1 && (
         <select aria-label="Show run" value={selected?.id} onChange={(event) => setSelectedId(event.target.value)}>
@@ -102,7 +140,6 @@ function RunTab({ bot, runs, approvals, ready }: { bot: Bot; runs: Run[]; approv
 function Settings({ bot, providers, secrets, onSaved, onDeleted }: Pick<Props, 'bot' | 'providers' | 'secrets' | 'onSaved' | 'onDeleted'>) {
   const [config, setConfig] = useState(() => bot?.config ?? defaultBot(providers[0]?.id))
   const [sites, setSites] = useState(() => config.network.allow.join('\n'))
-  const [models, setModels] = useState<string[]>([])
   const [saved, setSaved] = useState(false)
   const { busy, error, run: act } = useAction()
 
@@ -141,10 +178,7 @@ function Settings({ bot, providers, secrets, onSaved, onDeleted }: Pick<Props, '
         <Field label="Provider">
           <select
             value={config.model.providerId}
-            onChange={(event) => {
-              setModels([])
-              setModel({ providerId: event.target.value })
-            }}
+            onChange={(event) => setModel({ providerId: event.target.value })}
           >
             <option value="">Choose…</option>
             {providers.map((provider) => (
@@ -154,21 +188,11 @@ function Settings({ bot, providers, secrets, onSaved, onDeleted }: Pick<Props, '
             ))}
           </select>
         </Field>
-        <Field label="Model" hint={models.length > 0 ? `${models.length} models available` : 'Must support tool calling'}>
-          <input list="models" value={config.model.modelId} onChange={(event) => setModel({ modelId: event.target.value })} />
-          <datalist id="models">
-            {models.map((model) => (
-              <option key={model} value={model} />
-            ))}
-          </datalist>
-        </Field>
-        <button
-          type="button"
-          disabled={busy || !config.model.providerId}
-          onClick={() => void act(async () => setModels(await call('providers:models', config.model.providerId)))}
-        >
-          Load models
-        </button>
+        <div className="field">
+          <span className="field-label">Model</span>
+          <ModelPicker providerId={config.model.providerId} value={config.model.modelId} onChange={(modelId) => setModel({ modelId })} />
+          <span className="hint">Must support tool calling</span>
+        </div>
       </div>
       <fieldset>
         <legend>Computer</legend>
@@ -192,6 +216,13 @@ function Settings({ bot, providers, secrets, onSaved, onDeleted }: Pick<Props, '
           </Field>
           <PolicyField label="Other sites" value={config.policy['network.newDomain']} onChange={(choice) => setPolicy({ 'network.newDomain': choice })} />
           <PolicyField label="Shell commands" value={config.policy.shell} onChange={(shell) => setPolicy({ shell })} />
+          <PolicyField label="Web browser" value={config.policy.browser} onChange={(browser) => setPolicy({ browser })} />
+          <PolicyField
+            label="Mouse and keyboard"
+            hint="Needs a model that can read images"
+            value={config.policy.computer}
+            onChange={(computer) => setPolicy({ computer })}
+          />
           <PolicyField label="Using a secret" value={config.policy['secrets.use']} onChange={(choice) => setPolicy({ 'secrets.use': choice })} />
           <div role="group" aria-label="Secrets this bot may use">
             <span className="field-label">Secrets this bot may use</span>
@@ -261,10 +292,13 @@ function Settings({ bot, providers, secrets, onSaved, onDeleted }: Pick<Props, '
   )
 }
 
-function PolicyField(props: { label: string; value: PolicyChoice; onChange: (choice: PolicyChoice) => void }) {
+function PolicyField(props: { label: string; hint?: string; value: PolicyChoice; onChange: (choice: PolicyChoice) => void }) {
   return (
     <label className="policy">
-      <span className="field-label">{props.label}</span>
+      <span>
+        <span className="field-label">{props.label}</span>
+        {props.hint && <span className="hint"> {props.hint}</span>}
+      </span>
       <select value={props.value} onChange={(event) => props.onChange(event.target.value as PolicyChoice)}>
         <option value="allow">Allow</option>
         <option value="ask">Ask me first</option>

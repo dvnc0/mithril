@@ -15,6 +15,9 @@ export function writeBriefing(
       deny: 'All other sites are blocked.',
     }[config.policy['network.newDomain']],
   )
+  if (config.policy.browser !== 'deny') {
+    lines.push('In the browser, parts of a page that come from unlisted sites are blocked without asking. If a page needs them, use request_sites.')
+  }
   lines.push('Network access works through a proxy that is already configured, for http on port 80 and https on port 443 only.')
   for (const { name, hosts } of secrets) {
     lines.push(

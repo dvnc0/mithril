@@ -97,3 +97,31 @@ legend { color: var(--muted); padding: 0 6px; }
 .approval { display: flex; align-items: center; gap: 10px; border: 1px solid var(--warn); border-radius: 8px; background: var(--panel); padding: 12px 14px; flex-shrink: 0; }
 .approval-text { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 4px; }
 .approval pre { margin: 0; font: 12.5px/1.5 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; max-height: 160px; overflow-y: auto; }
+.picker { position: relative; }
+.picker-popup { position: absolute; z-index: 10; top: calc(100% + 4px); left: 0; right: 0; min-width: 320px; background: var(--raised); border: 1px solid var(--line); border-radius: 8px; padding: 8px; box-shadow: 0 8px 24px rgb(0 0 0 / 40%); }
+.picker-popup p { padding: 0 6px 6px; }
+.picker ul { list-style: none; margin: 0; padding: 0; max-height: 320px; overflow-y: auto; }
+.picker li { padding: 5px 8px; border-radius: 5px; cursor: pointer; overflow-wrap: anywhere; }
+.picker li:hover { background: var(--line); }
+.picker li[aria-selected='true'] { background: var(--accent); color: var(--accent-ink); }
+
+.run-body { display: grid; grid-template-columns: minmax(0, 1fr); gap: 14px; flex: 1; min-height: 0; }
+.run-body:has(.computer) { grid-template-columns: minmax(0, 1fr) minmax(0, 1.15fr); }
+.computer { display: flex; flex-direction: column; gap: 10px; min-height: 0; overflow-y: auto; background: none; border: 0; padding: 0; }
+.computer .hint { margin: 0; }
+.screen { position: relative; aspect-ratio: 1280 / 800; background: #000; border: 1px solid var(--line); border-radius: 8px; overflow: hidden; flex-shrink: 0; }
+.screen > .hint { position: absolute; inset: 0; display: grid; place-items: center; }
+.screen-canvas { position: absolute; inset: 0; }
+.blocked { list-style: none; margin: 8px 0 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
+.blocked li { display: flex; align-items: center; gap: 8px; }
+.shot { display: block; width: 100%; border-top: 1px solid var(--line); }
+.artifact { display: flex; align-items: center; gap: 10px; border: 1px solid var(--accent); border-radius: 8px; padding: 10px 12px; }
+.artifact button { margin-left: auto; }
+details.note > .entry { margin-top: 6px; }
+summary { cursor: pointer; }
+.button { border: 1px solid var(--line); border-radius: 6px; background: var(--raised); padding: 6px 10px; cursor: pointer; white-space: nowrap; }
+.button:focus-within { outline: 2px solid var(--accent); }
+.button[aria-disabled='true'] { opacity: 0.5; cursor: default; }
+.button input { position: absolute; width: 1px; height: 1px; opacity: 0; }
+.link { background: none; border: 0; padding: 0; color: var(--accent); }
+@media (max-width: 1150px) { .run-body:has(.computer) { grid-template-columns: minmax(0, 1fr); overflow-y: auto; } }

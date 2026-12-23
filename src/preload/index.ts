@@ -10,6 +10,13 @@ const api: MithrilApi = {
     ipcRenderer.on('run:update', handler)
     return () => ipcRenderer.off('run:update', handler)
   },
+  onDesktopData: (viewId, listener) => {
+    const handler = (_event: IpcRendererEvent, id: string, data: Uint8Array | null) => {
+      if (id === viewId) listener(data)
+    }
+    ipcRenderer.on('desktop:data', handler)
+    return () => ipcRenderer.off('desktop:data', handler)
+  },
 }
 
 contextBridge.exposeInMainWorld('mithril', api)

@@ -1,15 +1,15 @@
 import { createServer, type Server } from 'node:http'
 import type { AddressInfo } from 'node:net'
 
-export type Reply = { text?: string; command?: string; status?: number; body?: string; delayMs?: number }
+export type Reply = { text?: string; command?: string; tool?: { name: string; input: object }; status?: number; body?: string; delayMs?: number }
 export type SeenRequest = { authorization: string | undefined; body: Record<string, unknown> }
 
 /** A Chat Completions endpoint that plays back scripted replies in order, repeating the last one. */
-export async function startMockOpenAI(replies: Reply[]) {
+export async function startMockOpenAI(replies: Reply[], models = ['mock-model']) {
   const requests: SeenRequest[] = []
   const server: Server = createServer((request, response) => {
     if (request.url?.endsWith('/models')) {
-      response.setHeader('content-type', 'application/json').end(JSON.stringify({ data: [{ id: 'mock-model' }] }))
+      response.setHeader('content-type', 'application/json').end(JSON.stringify({ data: models.map((id) => ({ id })) }))
       return
     }
     let raw = ''
@@ -26,11 +26,12 @@ export async function startMockOpenAI(replies: Reply[]) {
       response.writeHead(200, { 'content-type': 'text/event-stream' })
       setTimeout(() => {
         response.write(chunk({ role: 'assistant', content: reply.text ?? '' }))
-        if (reply.command !== undefined) {
-          const call = { name: 'shell', arguments: JSON.stringify({ command: reply.command }) }
+        const tool = reply.tool ?? (reply.command === undefined ? null : { name: 'shell', input: { command: reply.command } })
+        if (tool) {
+          const call = { name: tool.name, arguments: JSON.stringify(tool.input) }
           response.write(chunk({ tool_calls: [{ index: 0, id: `call_${requests.length}`, type: 'function', function: call }] }))
         }
-        response.write(chunk({}, reply.command === undefined ? 'stop' : 'tool_calls'))
+        response.write(chunk({}, tool ? 'tool_calls' : 'stop'))
         response.write(
           `data: ${JSON.stringify({ id: 'c', object: 'chat.completion.chunk', created: 1, model: 'mock-model', choices: [], usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 } })}\n\n`,
         )

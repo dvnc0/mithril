@@ -2,8 +2,13 @@ import { afterEach, beforeEach, expect, test, vi } from 'vitest'
 import type { SandboxRuntime } from '../sandbox/runtime.ts'
 import type { EgressPolicy, EgressProxy } from '../egress/proxy.ts'
 import { defaultBot, type Bot, type BotConfig } from '../shared/bot.ts'
+import { DEFAULT_POLICY } from '../shared/policy.ts'
 import type { Run } from '../shared/events.ts'
 import type { ToWorker } from '../shared/worker.ts'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { BlobStore } from './blobs.ts'
 import { RunManager, type SpawnWorker } from './runs.ts'
 import { Store } from './store.ts'
 
@@ -11,6 +16,7 @@ const KEY = 'sk-canary-123456'
 const SECRET = 'secret "canary" 789'
 const STATE = { snapshot: { messages: [] }, interruptIds: ['i1'] }
 
+let blobDir: string
 let store: Store
 let bot: Bot
 let sent: ToWorker[]
@@ -25,6 +31,7 @@ let manager: () => RunManager
 
 beforeEach(() => {
   store = new Store(':memory:')
+  blobDir = mkdtempSync(join(tmpdir(), 'mithril-blobs-'))
   const provider = store.saveProvider(undefined, { name: 'P', baseUrl: 'https://x.test', api: 'chat', keyEnc: new Uint8Array([1]) })
   bot = store.saveBot(undefined, { ...defaultBot(provider.id), name: 'Bot', model: { providerId: provider.id, modelId: 'm' } })
   sent = []
@@ -38,6 +45,11 @@ beforeEach(() => {
     start: vi.fn(async () => 'box'),
     exec: async () => ({ exitCode: 0, output: '', timedOut: false }),
     stop: vi.fn(async () => {}),
+    readFile: async () => Buffer.from('report'),
+    upload: async () => {},
+    openDesktop: () => {
+      throw new Error('not used')
+    },
     resetWorkspace: async () => {},
     removeOrphans: async () => {},
   }
@@ -49,6 +61,7 @@ beforeEach(() => {
   manager = () =>
     new RunManager({
       store,
+      blobs: new BlobStore(blobDir),
       sandbox,
       spawnWorker,
       apiKeyFor: async () => KEY,
@@ -65,6 +78,7 @@ beforeEach(() => {
 afterEach(() => {
   vi.useRealTimers()
   store.close()
+  rmSync(blobDir, { recursive: true })
 })
 
 const statusOf = (run: Run) => store.listRuns().find(({ id }) => id === run.id)?.status
@@ -157,7 +171,7 @@ test('runs left open by a crash are marked interrupted', () => {
 const configure = (patch: Partial<BotConfig>) => {
   bot = store.saveBot(bot.id, { ...bot.config, ...patch })
 }
-const ASK_SHELL = { shell: 'ask', 'network.newDomain': 'ask', 'secrets.use': 'ask' } as const
+const ASK_SHELL = { ...DEFAULT_POLICY, shell: 'ask', 'network.newDomain': 'ask', 'secrets.use': 'ask' } as const
 const toolGate = (id: number, command = 'deploy') => ({
   type: 'gate', id, request: { kind: 'tool', toolUseId: 'call_0', name: 'shell', input: { command } },
 })
@@ -233,30 +247,30 @@ test('a waiting run can be stopped, with or without a restart', async () => {
 test('an unlisted site is blocked, explained to the model, and allowed once approved', async () => {
   configure({ network: { allow: ['listed.dev'] } })
   const run = await started()
-  expect(policy.network('listed.dev')).toEqual({ allow: true })
-  const blocked = policy.network('new.dev')
+  expect(policy.network('listed.dev', false)).toEqual({ allow: true })
+  const blocked = policy.network('new.dev', false)
   expect(blocked.allow).toBe(false)
-  policy.network('new.dev')
+  policy.network('new.dev', false)
   expect(store.pendingApprovals()).toHaveLength(1)
   policy.logRequest({ host: 'new.dev', method: 'CONNECT', path: null }, blocked)
 
   emit({ type: 'audit', id: 1, event: { type: 'tool.result', toolUseId: 't', name: 'shell', status: 'success', output: 'failed', durationMs: 1 } })
-  expect(sent.at(-1)).toMatchObject({ event: { output: expect.stringContaining('[Mithril blocked new.dev') } })
+  expect(sent.at(-1)).toMatchObject({ event: { output: expect.stringContaining('[Mithril: Blocked new.dev') } })
   emit({ type: 'gate', id: 2, request: { kind: 'model' } })
   expect(verdict()).toBe('pause')
   emit({ type: 'paused', state: STATE })
   approveAll(runs)
   await vi.waitFor(() => expect(sent.at(-1)).toMatchObject({ briefing: expect.stringContaining('approved access to new.dev') }))
-  expect(policy.network('new.dev')).toEqual({ allow: true })
-  expect(policy.network('sub.new.dev').allow).toBe(false)
+  expect(policy.network('new.dev', false)).toEqual({ allow: true })
+  expect(policy.network('sub.new.dev', false).allow).toBe(false)
   expect(statusOf(run)).toBe('running')
 })
 
 test('a denial sticks for the rest of the run', async () => {
   await started()
-  policy.network('new.dev')
+  policy.network('new.dev', false)
   approveAll(runs, false)
-  expect(policy.network('new.dev')).toEqual({ allow: false, reason: 'the user denied access to new.dev' })
+  expect(policy.network('new.dev', false)).toEqual({ allow: false, reason: 'the user denied access to new.dev' })
   expect(store.pendingApprovals()).toEqual([])
 })
 
@@ -280,4 +294,91 @@ test('time and token limits carry across a pause', async () => {
   emit({ type: 'paused', state: STATE })
   approveAll(runs)
   await vi.waitFor(() => expect(statusOf(run)).toBe('limit'))
+})
+
+const browse = (id: number, url: string) => ({
+  type: 'gate', id, request: { kind: 'tool', toolUseId: `b${id}`, name: 'browser', input: { action: 'open', url } },
+})
+
+test('opening an unlisted page asks first and needs no retry', async () => {
+  await started()
+  emit(browse(1, 'https://new.dev/page'))
+  expect(verdict()).toBe('pause')
+  expect(store.pendingApprovals().map(({ subject }) => subject)).toEqual([{ kind: 'network', host: 'new.dev' }])
+  emit({ type: 'paused', state: STATE })
+  approveAll(runs)
+  await vi.waitFor(() => expect(sent.at(-1)?.type).toBe('start'))
+  emit(browse(1, 'https://new.dev/page'))
+  expect(verdict()).toBe('proceed')
+})
+
+test('page parts from unlisted sites are blocked without asking, until requested', async () => {
+  await started()
+  expect(policy.network('cdn.dev', true).allow).toBe(false)
+  expect(store.pendingApprovals()).toEqual([])
+  const ask = { type: 'gate', id: 1, request: { kind: 'tool', toolUseId: 'r', name: 'request_sites', input: { hosts: ['cdn.dev', '10.0.0.1'] } } }
+  emit(ask)
+  expect(verdict()).toBe('pause')
+  approveAll(runs)
+  emit(ask)
+  expect(sent.at(-1)).toMatchObject({ verdict: { verdict: 'proceed', note: 'cdn.dev: allowed\n10.0.0.1: not a valid site name' } })
+  expect(policy.network('cdn.dev', true)).toEqual({ allow: true })
+})
+
+test('odd addresses cannot be opened, and tools a bot lacks are refused', async () => {
+  await started()
+  for (const url of ['chrome://settings', 'http://192.168.1.1/', 'ftp://new.dev', 'nonsense']) {
+    emit(browse(1, url))
+    expect(verdict(), url).toBe('deny')
+  }
+  for (const name of ['computer', 'something_else']) {
+    emit({ type: 'gate', id: 2, request: { kind: 'tool', toolUseId: 'c', name, input: {} } })
+    expect(verdict(), name).toBe('deny')
+  }
+})
+
+test('while the user has control the bot waits, the clock stops, and the bot is told afterwards', async () => {
+  vi.useFakeTimers()
+  const run = runs.start(bot, 'task')
+  await vi.advanceTimersByTimeAsync(10)
+  runs.setControl(run.id, true)
+  sent = []
+  emit(toolGate(1))
+  await vi.advanceTimersByTimeAsync(bot.config.limits.maxMinutes * 60_000 * 2)
+  expect(sent).toEqual([])
+  expect(statusOf(run)).toBe('running')
+  runs.setControl(run.id, false)
+  expect(verdict()).toBe('proceed')
+  emit({ type: 'audit', id: 2, event: { type: 'tool.result', toolUseId: 't', name: 'shell', status: 'success', output: 'ok', durationMs: 1 } })
+  expect(sent.at(-1)).toMatchObject({ event: { output: expect.stringContaining('user took control') } })
+  await vi.advanceTimersByTimeAsync(bot.config.limits.maxMinutes * 60_000 + 1)
+  expect(statusOf(run)).toBe('limit')
+})
+
+test('the user can allow a site directly, but not on a finished run', async () => {
+  const run = await started()
+  runs.allowSite(run.id, 'cdn.dev')
+  expect(policy.network('cdn.dev', true)).toEqual({ allow: true })
+  expect(() => runs.allowSite(run.id, '127.0.0.1')).toThrow()
+  await runs.stop(run.id)
+  expect(() => runs.allowSite(run.id, 'other.dev')).toThrow()
+})
+
+test('saved files are stored by their hash and recorded', async () => {
+  const run = await started()
+  emit({ type: 'artifact', id: 5, path: '/workspace/out/report.txt' })
+  await vi.waitFor(() => expect(sent.at(-1)).toMatchObject({ type: 'artifact', id: 5, message: expect.stringContaining('Saved report.txt') }))
+  const event = store.runEvents(run.id).at(-1)?.event
+  if (event?.type !== 'artifact.saved') throw new Error('No artifact recorded')
+  expect(Buffer.from(new BlobStore(blobDir).read(event.hash)).toString()).toBe('report')
+  expect(() => new BlobStore(blobDir).path('../../etc/passwd')).toThrow()
+})
+
+test('many blocked sites make one note', async () => {
+  await started()
+  for (const host of ['a.dev', 'b.dev']) policy.logRequest({ host, method: 'CONNECT', path: null }, policy.network(host, true))
+  emit({ type: 'audit', id: 1, event: { type: 'tool.result', toolUseId: 't', name: 'browser', status: 'success', output: 'page', durationMs: 1 } })
+  const { event } = sent.at(-1) as { event: { output: string } }
+  expect(event.output).toContain('Blocked a.dev, b.dev: not allowed sites')
+  expect(event.output.match(/Mithril:/g)).toHaveLength(1)
 })

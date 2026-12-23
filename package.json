@@ -16,9 +16,10 @@
     "test": "vitest run src",
     "test:sandbox": "vitest run tests/sandbox --testTimeout 30000",
     "test:e2e": "electron-vite build && playwright test",
-    "sandbox:build": "docker build -t mithril-sandbox:2 sandbox-image"
+    "sandbox:build": "docker build -t mithril-sandbox:3 sandbox-image"
   },
   "dependencies": {
+    "@novnc/novnc": "1.7.0",
     "@opentelemetry/api": "1.10.0",
     "@strands-agents/sdk": "1.29.0",
     "openai": "^6.49.0",

@@ -1,11 +1,14 @@
-import { join } from 'node:path'
+import { basename, join } from 'node:path'
 import { EgressProxy, type EgressPolicy } from '../egress/proxy.ts'
 import { withPlaceholders, type GrantedSecret } from '../egress/secrets.ts'
 import type { SandboxRuntime } from '../sandbox/runtime.ts'
 import type { Bot, BotConfig } from '../shared/bot.ts'
 import { errorMessage } from '../shared/errors.ts'
-import { AuditEvent, type Run, type RunStatus, type RunUpdate, type WorkerEvent } from '../shared/events.ts'
+import { type AuditEvent, type Run, type RunStatus, type RunUpdate, type WorkerEvent } from '../shared/events.ts'
+import { normalizeHost } from '../shared/hosts.ts'
+import { TOOL_NAMES } from '../shared/policy.ts'
 import { FromWorker, PausedState, type ToWorker } from '../shared/worker.ts'
+import type { BlobStore } from './blobs.ts'
 import { writeBriefing } from './briefing.ts'
 import { Gatekeeper } from './gatekeeper.ts'
 import { redactDeep, redactText } from './redact.ts'
@@ -20,6 +23,7 @@ export type SpawnWorker = (handlers: { onMessage: (message: unknown) => void; on
 
 type Deps = {
   store: Store
+  blobs: BlobStore
   sandbox: SandboxRuntime
   spawnWorker: SpawnWorker
   apiKeyFor: (providerId: string) => Promise<string | null>
@@ -47,15 +51,21 @@ type ActiveRun = {
   timer: NodeJS.Timeout | null
   runningSince: number | null
   activeMs: number
-  /** Why requests were blocked since the last tool result, to explain failures to the model. */
-  blocked: Set<string>
+  /** Things the model should hear about with its next tool result, such as blocked requests. */
+  notes: Set<string>
+  /** Sites refused since the last tool result, with the reason. */
+  blocked: Map<string, string>
+  /** While the user is using the bot's computer, the bot's next step waits here. */
+  userControl: boolean
+  heldSteps: (() => void)[]
   /** True when an earlier part of this run used a different container. */
   newComputer: boolean
   stopping: StopReason | null
   finished: Promise<void> | null
 }
 
-const MAX_BLOCK_NOTES = 10
+const MAX_BLOCKED = 20
+const MAX_ARTIFACT_BYTES = 200 * 1024 * 1024
 
 export class RunManager {
   private readonly active = new Map<string, ActiveRun>()
@@ -139,6 +149,42 @@ export class RunManager {
     if (active.phase !== 'starting') await this.finish(active, by === 'time limit' ? 'limit' : 'stopped', stopText(by))
   }
 
+  /** The computer a run is using right now, if it has one. */
+  containerOf(runId: string): string | null {
+    return this.active.get(runId)?.container ?? null
+  }
+
+  /** Hands the bot's computer to the user, or back. The bot finishes its current step, then waits. */
+  setControl(runId: string, taken: boolean): void {
+    const active = this.active.get(runId)
+    if (!active?.container || active.finished) throw new Error('This bot’s computer is not running')
+    if (active.userControl === taken) return
+    this.record(active, { type: 'user.control', taken })
+    active.userControl = taken
+    if (taken) return this.stopClock(active)
+    active.notes.add('The user took control of the computer and has handed it back, so check its current state')
+    this.startClock(active)
+    for (const step of active.heldSteps.splice(0)) step()
+  }
+
+  /** Lets a run reach a site it was refused, without waiting for the bot to ask. */
+  allowSite(runId: string, name: string): void {
+    const { store, publish } = this.deps
+    const host = normalizeHost(name)
+    const status = store.getRun(runId)?.status
+    if (!host || (status !== 'running' && status !== 'waiting')) throw new Error('That site cannot be allowed for this run')
+    const pending = store.runApprovals(runId).find(({ status, subject }) => status === 'pending' && subject.kind === 'network' && subject.host === host)
+    if (pending) return this.decide(pending.id, true)
+    const subject = { kind: 'network', host } as const
+    const record = store.transaction(() => {
+      const approval = store.createApproval(runId, subject)
+      store.setApprovalStatus(approval.id, 'approved')
+      return store.append(runId, { type: 'approval.decided', approvalId: approval.id, subject, approved: true })
+    })
+    publish({ type: 'record', record })
+    this.active.get(runId)?.notes.add(`The user allowed access to ${host}`)
+  }
+
   /** For quitting: running bots stop, and bots awaiting approval stay resumable. */
   async stopAll(): Promise<void> {
     await Promise.all(
@@ -152,7 +198,7 @@ export class RunManager {
   private activate(run: Run, config: BotConfig, activeMs: number, newComputer: boolean): ActiveRun {
     const active: ActiveRun = {
       run, config, phase: 'starting', hidden: [], apiKey: null, secrets: [], egress: null, container: null, worker: null,
-      timer: null, runningSince: null, activeMs, blocked: new Set(), newComputer, stopping: null, finished: null,
+      timer: null, runningSince: null, activeMs, notes: new Set(), blocked: new Map(), userControl: false, heldSteps: [], newComputer, stopping: null, finished: null,
       gatekeeper: this.gatekeeperFor(run, config, []),
     }
     this.active.set(run.id, active)
@@ -187,9 +233,8 @@ export class RunManager {
       return this.finish(active, 'limit', 'Reached a limit for this run')
     }
     const container = active.container ?? ''
-    active.timer = setTimeout(() => void this.stop(run.id, 'time limit'), remaining.ms)
-    active.runningSince = Date.now()
     active.phase = 'running'
+    this.startClock(active)
     const worker: WorkerHandle = this.deps.spawnWorker({
       onMessage: (raw) => {
         if (active.worker === worker) this.onMessage(active, worker, raw)
@@ -208,6 +253,7 @@ export class RunManager {
       model: { baseUrl: provider.baseUrl, api: provider.api, apiKey: active.apiKey, modelId: config.model.modelId },
       limits: { maxTurns: remaining.turns, maxTokens: remaining.tokens },
       resume,
+      tools: TOOL_NAMES.filter((name) => config.policy[name] !== 'deny'),
     })
   }
 
@@ -242,11 +288,11 @@ export class RunManager {
       }
     }
     return {
-      network: (host) => active.gatekeeper.network(host),
+      network: (host, quiet) => active.gatekeeper.network(host, quiet),
       secret: (name, host) => active.gatekeeper.secret(name, host),
       logRequest: ({ host, method, path }, verdict) =>
         guarded(() => {
-          if (!verdict.allow && active.blocked.size < MAX_BLOCK_NOTES) active.blocked.add(`${host}: ${verdict.reason}`)
+          if (!verdict.allow && active.blocked.size < MAX_BLOCKED) active.blocked.set(host, verdict.reason)
           const reason = verdict.allow ? null : verdict.reason
           this.record(active, { type: 'network.request', host, method, path, allowed: verdict.allow, reason })
         }),
@@ -264,15 +310,24 @@ export class RunManager {
           return this.deps.publish({ type: 'delta', runId: active.run.id, delta })
         }
         case 'audit': {
-          const event = this.withBlockNotes(active, redactDeep(message.event, active.hidden))
+          const event = this.complete(active, redactDeep(message.event, active.hidden), message.image)
           this.record(active, event)
           // The worker waits for this before acting, so nothing happens that was not logged first.
           return worker.send({ type: 'logged', id: message.id, event })
         }
         case 'gate': {
-          const verdict = active.gatekeeper.gate(redactDeep(message.request, active.hidden))
-          return worker.send({ type: 'verdict', id: message.id, verdict })
+          const step = () => {
+            const verdict = active.gatekeeper.gate(redactDeep(message.request, active.hidden))
+            worker.send({ type: 'verdict', id: message.id, verdict })
+          }
+          if (active.userControl) active.heldSteps.push(step)
+          else step()
+          return
         }
+        case 'artifact':
+          return void this.saveArtifact(active, message.path).then((text) => {
+            if (active.worker === worker) worker.send({ type: 'artifact', id: message.id, message: text })
+          })
         case 'paused':
           return this.pause(active, message.state)
         case 'done':
@@ -283,11 +338,33 @@ export class RunManager {
     }
   }
 
-  private withBlockNotes(active: ActiveRun, event: WorkerEvent): WorkerEvent {
-    if (event.type !== 'tool.result' || active.blocked.size === 0) return event
-    const notes = [...active.blocked].map((note) => `[Mithril blocked ${note}.]`)
+  /** Fills in what only the main process knows: the stored screenshot and notes for the model. */
+  private complete(active: ActiveRun, event: WorkerEvent, image: string | undefined): WorkerEvent {
+    if (event.type !== 'tool.result') return event
+    const reasons = Map.groupBy(active.blocked, ([, reason]) => reason)
+    const blocked = [...reasons].map(([reason, sites]) => `Blocked ${sites.map(([host]) => host).join(', ')}: ${reason}`)
+    const notes = [...blocked, ...active.notes].map((note) => `[Mithril: ${note}.]`)
+    active.notes.clear()
     active.blocked.clear()
-    return { ...event, output: [event.output, ...notes].join('\n') }
+    return {
+      ...event,
+      image: image === undefined ? null : this.deps.blobs.save(Buffer.from(image, 'base64')),
+      output: [event.output, ...notes].join('\n'),
+    }
+  }
+
+  private async saveArtifact(active: ActiveRun, path: string): Promise<string> {
+    if (!active.container) return 'The computer is not running.'
+    try {
+      const data = await this.deps.sandbox.readFile(active.container, path, MAX_ARTIFACT_BYTES)
+      if (active.finished) return 'The run ended.'
+      const name = basename(path)
+      const hash = this.deps.blobs.save(data)
+      this.record(active, { type: 'artifact.saved', name, path, hash, size: data.length })
+      return `Saved ${name} (${data.length} bytes). The user can now download it.`
+    } catch (error) {
+      return `Not saved. ${errorMessage(error)}`
+    }
   }
 
   /** The agent is saved and its worker ends, but its computer keeps running while the app is open. */
@@ -341,6 +418,13 @@ export class RunManager {
       tokens -= event.usage?.totalTokens ?? 0
     }
     return { ms: limits.maxMinutes * 60_000 - active.activeMs, turns, tokens }
+  }
+
+  private startClock(active: ActiveRun): void {
+    if (active.phase !== 'running' || active.userControl || active.runningSince !== null) return
+    active.runningSince = Date.now()
+    const left = active.config.limits.maxMinutes * 60_000 - active.activeMs
+    active.timer = setTimeout(() => void this.stop(active.run.id, 'time limit'), Math.max(left, 0))
   }
 
   private stopClock(active: ActiveRun): void {

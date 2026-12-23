@@ -1,14 +1,18 @@
 import type { Verdict } from '../egress/proxy.ts'
 import type { BotConfig } from '../shared/bot.ts'
 import type { AuditRecord } from '../shared/events.ts'
-import { matchesHost } from '../shared/hosts.ts'
-import type { Approval, ApprovalSubject } from '../shared/policy.ts'
+import { matchesHost, normalizeHost } from '../shared/hosts.ts'
+import { TOOL_NAMES, type Approval, type ApprovalSubject, type ToolName } from '../shared/policy.ts'
 import type { GateRequest, GateVerdict } from '../shared/worker.ts'
 import type { Store } from './store.ts'
 
 const MAX_PENDING = 20
 const ASKING =
   'needs the user’s approval. The run is about to pause and ask. If your briefing then says it was approved, run the command again'
+
+// The same for every site, so that many blocked sites make one short note.
+const BLOCKED_PART =
+  'not allowed sites. Most pages work without their ads and trackers. If content you need is missing, ask for the sites that matter in one request_sites call, then open the page again'
 
 /** Applies one bot's policy during one run, asking the user where the policy says to. */
 export class Gatekeeper {
@@ -22,7 +26,13 @@ export class Gatekeeper {
 
   gate(request: GateRequest): GateVerdict {
     if (request.kind === 'model') return { verdict: this.hasPending() ? 'pause' : 'proceed' }
-    const choice = request.name === 'shell' ? this.config.policy.shell : 'deny'
+    if (request.name === 'save_artifact') return { verdict: 'proceed' }
+    if (request.name === 'request_sites') return this.requestSites(request.input)
+    if (request.name === 'browser') {
+      const page = this.browserPage(request.input)
+      if (page) return page
+    }
+    const choice = isToolName(request.name) ? this.config.policy[request.name] : 'deny'
     if (choice === 'allow') return { verdict: 'proceed' }
     if (choice === 'deny') return { verdict: 'deny', reason: `This bot is not allowed to use ${request.name}.` }
 
@@ -38,11 +48,12 @@ export class Gatekeeper {
     return { verdict: 'pause' }
   }
 
-  network(host: string): Verdict {
+  network(host: string, quiet = false): Verdict {
     if ([...this.config.network.allow, ...this.secretHosts].some((pattern) => matchesHost(pattern, host))) return { allow: true }
     const choice = this.config.policy['network.newDomain']
     if (choice === 'allow') return { allow: true }
     if (choice === 'deny') return { allow: false, reason: `${host} is not on this bot’s list of allowed sites` }
+    if (quiet) return this.settled({ kind: 'network', host }) ?? { allow: false, reason: BLOCKED_PART }
     return this.ask({ kind: 'network', host }, `access to ${host}`)
   }
 
@@ -58,16 +69,54 @@ export class Gatekeeper {
   }
 
   private ask(subject: ApprovalSubject, what: string): Verdict {
-    const status = this.find((other) => sameJson(other, subject))?.status
-    if (status === 'approved') return { allow: true }
-    if (status === 'denied') return { allow: false, reason: `the user denied ${what}` }
-    if (!status) {
+    const settled = this.settled(subject)
+    if (settled) return settled
+    if (!this.find((other) => sameJson(other, subject))) {
       if (this.store.runApprovals(this.runId).filter((other) => other.status === 'pending').length >= MAX_PENDING) {
         return { allow: false, reason: 'too many approvals are already waiting' }
       }
       this.request(subject)
     }
     return { allow: false, reason: `${what} ${ASKING}` }
+  }
+
+  /** The user's decision, or null when there is none yet. */
+  private settled(subject: ApprovalSubject): Verdict | null {
+    const status = this.find((other) => sameJson(other, subject))?.status
+    if (status === 'approved') return { allow: true }
+    if (status !== 'denied') return null
+    const what = subject.kind === 'network' ? `access to ${subject.host}` : 'this'
+    return { allow: false, reason: `the user denied ${what}` }
+  }
+
+  /** Asks about a page before the browser opens it, so nothing has to be retried afterwards. */
+  private browserPage(input: unknown): GateVerdict | null {
+    if (field(input, 'action') !== 'open') return null
+    const url = URL.parse(String(field(input, 'url')))
+    if (!url) return { verdict: 'deny', reason: 'Give a full address, like https://example.com' }
+    if (url.protocol === 'file:' || ['localhost', '127.0.0.1'].includes(url.hostname)) return null
+    const host = normalizeHost(url.hostname)
+    if (!host || !['http:', 'https:'].includes(url.protocol)) return { verdict: 'deny', reason: 'Only http and https pages on public sites can be opened.' }
+    const verdict = this.network(host)
+    if (verdict.allow) return null
+    return this.isPending(host) ? { verdict: 'pause' } : { verdict: 'deny', reason: `Not opened: ${verdict.reason}.` }
+  }
+
+  private requestSites(input: unknown): GateVerdict {
+    const requested = field(input, 'hosts')
+    const names = Array.isArray(requested) ? requested.map(String) : []
+    const lines = names.map((name) => {
+      const host = normalizeHost(name)
+      if (!host) return `${name}: not a valid site name`
+      const verdict = this.network(host)
+      return verdict.allow ? `${host}: allowed` : `${host}: ${verdict.reason}`
+    })
+    const waiting = names.some((name) => this.isPending(normalizeHost(name)))
+    return waiting ? { verdict: 'pause' } : { verdict: 'proceed', note: lines.join('\n') }
+  }
+
+  private isPending(host: string | null): boolean {
+    return this.find((subject) => subject.kind === 'network' && subject.host === host)?.status === 'pending'
   }
 
   private find(matches: (subject: ApprovalSubject) => boolean): Approval | undefined {
@@ -81,6 +130,12 @@ export class Gatekeeper {
     })
     this.onRequested(approval, record)
   }
+}
+
+const isToolName = (name: string): name is ToolName => TOOL_NAMES.some((known) => known === name)
+
+function field(input: unknown, name: string): unknown {
+  return typeof input === 'object' && input !== null ? (input as Record<string, unknown>)[name] : undefined
 }
 
 /** Compares JSON values regardless of object key order. */

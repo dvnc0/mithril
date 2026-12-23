@@ -10,7 +10,7 @@ import { DockerRuntime } from '../../src/sandbox/docker.ts'
 import { startUpstream } from '../upstream.ts'
 
 const instance = `t${randomBytes(4).toString('hex')}`
-const runtime = new DockerRuntime(instance)
+const runtime = new DockerRuntime(instance, join(import.meta.dirname, '../../sandbox-image'))
 const VALUE = 'canary-secret-value'
 const [token] = withPlaceholders([{ name: 'API_TOKEN', hosts: ['api.bound.dev'], value: VALUE }])
 if (!token) throw new Error('unreachable')
@@ -88,6 +88,12 @@ print(r.urlopen(r.Request('https://api.bound.dev/', headers={'Authorization': 'B
   test('cannot replace the proxy socket or its certificates', async () => {
     expect((await sh(a, 'rm -f /run/mithril/egress.sock')).output).toContain('Read-only file system')
     expect((await sh(a, 'echo x > /run/mithril/ca.pem')).output).toContain('Read-only file system')
+  })
+
+  test('can use namespaces for the browser sandbox but not to mount anything', async () => {
+    expect((await sh(a, 'unshare --user --map-root-user true')).exitCode).toBe(0)
+    expect((await sh(a, 'unshare --user --map-root-user --mount true')).output).toContain('Operation not permitted')
+    expect((await sh(a, 'unshare --user --map-root-user --uts true')).output).toContain('Operation not permitted')
   })
 
   test('cannot write to the system or see the Docker socket', async () => {

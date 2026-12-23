@@ -2,7 +2,9 @@ import { useEffect, useState } from 'react'
 import type { AuditRecord, Run } from '../shared/events.ts'
 import type { Approval } from '../shared/policy.ts'
 import { call, onRunUpdate } from './api.ts'
-import { describeInput, NO_LIVE_TEXT, Timeline, type LiveText } from './Timeline.tsx'
+import { describeCall } from './describe.ts'
+import { Desktop } from './Desktop.tsx'
+import { NO_LIVE_TEXT, Timeline, type LiveText } from './Timeline.tsx'
 import { ErrorNote, StatusBadge, useAction } from './ui.tsx'
 
 export function RunView({ run, approvals }: { run: Run; approvals: Approval[] }) {
@@ -47,6 +49,28 @@ export function RunView({ run, approvals }: { run: Run; approvals: Approval[] })
     // The parent remounts this component for each run.
   }, [run.id])
 
+  // A run waiting since before the app restarted has no computer until it resumes.
+  const [computerAlive, setComputerAlive] = useState(false)
+  useEffect(() => {
+    if (run.status !== 'waiting') return setComputerAlive(false)
+    let current = true
+    const viewId = crypto.randomUUID()
+    call('desktop:open', { runId: run.id, viewId }).then(
+      () => {
+        void call('desktop:close', viewId)
+        if (current) setComputerAlive(true)
+      },
+      () => {},
+    )
+    return () => {
+      current = false
+    }
+  }, [run.id, run.status])
+  const started = records.some(({ event }) => event.type === 'sandbox.started')
+  const pending = approvals.filter((approval) => approval.runId === run.id)
+  const sites = pending.filter(({ subject }) => subject.kind === 'network')
+  const hasComputer = (run.status === 'running' && started) || (run.status === 'waiting' && computerAlive)
+
   return (
     <div className="run">
       <div className="run-bar">
@@ -63,13 +87,100 @@ export function RunView({ run, approvals }: { run: Run; approvals: Approval[] })
         )}
       </div>
       <ErrorNote message={error} />
-      <Timeline records={records} live={live} />
-      {approvals
-        .filter((approval) => approval.runId === run.id)
+      <div className="run-body">
+        <Timeline records={records} live={live} />
+        {hasComputer && <Computer runId={run.id} records={records} />}
+      </div>
+      {sites.length > 1 && <SitesCard approvals={sites} />}
+      {pending
+        .filter((approval) => sites.length < 2 || !sites.includes(approval))
         .map((approval) => (
           <ApprovalCard key={approval.id} approval={approval} />
         ))}
     </div>
+  )
+}
+
+function Computer({ runId, records }: { runId: string; records: AuditRecord[] }) {
+  const { busy, error, run: act } = useAction()
+  const lastControl = records.map(({ event }) => event).findLast((event) => event.type === 'user.control')
+  const controlling = lastControl?.type === 'user.control' && lastControl.taken
+  const allowed = new Set(
+    records.flatMap(({ event }) =>
+      event.type === 'approval.decided' && event.approved && event.subject.kind === 'network' ? [event.subject.host] : [],
+    ),
+  )
+  const blocked = new Set(
+    records.flatMap(({ event }) => (event.type === 'network.request' && !event.allowed && !allowed.has(event.host) ? [event.host] : [])),
+  )
+  return (
+    <aside className="computer" aria-label="The bot’s computer">
+      <div className="run-bar">
+        <h2>Computer</h2>
+        <button
+          className={controlling ? 'primary' : ''}
+          disabled={busy}
+          onClick={() => void act(async () => void (await call('runs:control', { runId, taken: !controlling })))}
+        >
+          {controlling ? 'Hand back' : 'Take control'}
+        </button>
+      </div>
+      <Desktop runId={runId} interactive={controlling} />
+      {controlling && <p className="hint">The bot is waiting while you use its computer. Sites you sign in to stay signed in for this bot.</p>}
+      <ErrorNote message={error} />
+      {blocked.size > 0 && (
+        <details>
+          <summary>
+            {blocked.size} blocked {blocked.size === 1 ? 'site' : 'sites'}
+          </summary>
+          <ul className="blocked">
+            {[...blocked].map((host) => (
+              <li key={host}>
+                <span className="clip">{host}</span>
+                <button disabled={busy} onClick={() => void act(async () => void (await call('runs:allowSite', { runId, host })))}>
+                  Allow for this run
+                </button>
+              </li>
+            ))}
+          </ul>
+        </details>
+      )}
+    </aside>
+  )
+}
+
+/** Several sites at once, answered together. Sites left unticked are denied. */
+function SitesCard({ approvals }: { approvals: Approval[] }) {
+  const { busy, error, run: act } = useAction()
+  const [refused, setRefused] = useState<string[]>([])
+  const decide = (allow: (id: string) => boolean) =>
+    act(async () => {
+      for (const { id } of approvals) await call('approvals:decide', { id, approved: allow(id) })
+    })
+  return (
+    <section className="approval" aria-label="Approval needed">
+      <div className="approval-text">
+        <strong>Let this bot reach these sites?</strong>
+        {approvals.map(({ id, subject }) => (
+          <label key={id} className="check">
+            <input
+              type="checkbox"
+              checked={!refused.includes(id)}
+              onChange={(event) => setRefused(event.target.checked ? refused.filter((other) => other !== id) : [...refused, id])}
+            />
+            {subject.kind === 'network' && subject.host}
+          </label>
+        ))}
+        <span className="hint">Applies to the rest of this run. The bot could send anything on its computer there.</span>
+        <ErrorNote message={error} />
+      </div>
+      <button disabled={busy} onClick={() => void decide(() => false)}>
+        Deny all
+      </button>
+      <button className="primary" disabled={busy || refused.length === approvals.length} onClick={() => void decide((id) => !refused.includes(id))}>
+        Allow selected
+      </button>
+    </section>
   )
 }
 
@@ -82,8 +193,8 @@ function ApprovalCard({ approval }: { approval: Approval }) {
       <div className="approval-text">
         {subject.kind === 'tool' && (
           <>
-            <strong>Run this command?</strong>
-            <pre>{describeInput(subject.input)}</pre>
+            <strong>{subject.name === 'shell' ? 'Run this command?' : 'Allow this step?'}</strong>
+            <pre>{describeCall(subject.name, subject.input)}</pre>
           </>
         )}
         {subject.kind === 'network' && (

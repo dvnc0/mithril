@@ -1,13 +1,14 @@
 import { execFile, spawn } from 'node:child_process'
 import { StringDecoder } from 'node:string_decoder'
+import { join } from 'node:path'
 import { promisify } from 'node:util'
 import { errorMessage } from '../shared/errors.ts'
 import { BoundedOutput } from './output.ts'
-import type { ExecOptions, ExecResult, SandboxRuntime, SandboxSpec } from './runtime.ts'
+import type { DesktopConnection, ExecOptions, ExecResult, SandboxRuntime, SandboxSpec } from './runtime.ts'
 
 const run = promisify(execFile)
 
-const OUTPUT_HALF = 15_000
+const MAX_OUTPUT = 30_000
 const TIMEOUT_EXIT = 124
 const PROXY = 'http://127.0.0.1:3128'
 const CA_FILE = '/run/mithril/ca.pem'
@@ -21,10 +22,14 @@ const PROXY_ENV = {
 const CLIENT_GRACE_MS = 5_000
 
 export class DockerRuntime implements SandboxRuntime {
-  readonly image = 'mithril-sandbox:2'
+  readonly image = 'mithril-sandbox:3'
 
   /** `instance` keeps separate Mithril installs (such as tests) from removing each other's containers. */
-  constructor(private readonly instance: string) {
+  constructor(
+    private readonly instance: string,
+    /** Folder with the image's Dockerfile and seccomp profile. */
+    private readonly assetsDir: string,
+  ) {
     if (!/^[a-z0-9]+$/.test(instance)) throw new Error('Invalid instance id')
   }
 
@@ -42,9 +47,9 @@ export class DockerRuntime implements SandboxRuntime {
     return stdout.trim() !== ''
   }
 
-  async buildImage(contextDir: string): Promise<void> {
+  async buildImage(): Promise<void> {
     try {
-      await run('docker', ['build', '--tag', this.image, contextDir], { maxBuffer: 64 * 1024 * 1024 })
+      await run('docker', ['build', '--tag', this.image, this.assetsDir], { maxBuffer: 64 * 1024 * 1024 })
     } catch (error) {
       throw new Error(`Building the sandbox image failed: ${stderrOf(error).slice(-1500)}`)
     }
@@ -55,16 +60,13 @@ export class DockerRuntime implements SandboxRuntime {
     const args = [
       'run', '--detach', '--init', '--name', name, '--hostname', 'bot',
       '--label', `mithril.instance=${this.instance}`,
-      '--network', 'none',
-      '--cap-drop', 'ALL',
-      '--security-opt', 'no-new-privileges',
-      '--read-only',
-      '--user', '1000:1000',
+      ...this.confinement(),
+      '--shm-size', '512m',
       '--pids-limit', '512',
       '--memory', `${spec.memoryMb}m`,
       '--memory-swap', `${spec.memoryMb}m`,
       '--cpus', String(spec.cpus),
-      '--tmpfs', '/tmp:rw,nosuid,nodev,size=512m',
+      '--tmpfs', '/tmp:rw,nosuid,nodev,size=512m,mode=1777',
       '--log-driver', 'none',
       '--pull', 'never',
       '--mount', `type=volume,source=${this.volume(spec.botId)},target=/workspace`,
@@ -82,17 +84,19 @@ export class DockerRuntime implements SandboxRuntime {
   }
 
   exec(name: string, command: string, options: ExecOptions): Promise<ExecResult> {
-    const { timeoutSec, signal, onOutput } = options
+    const { timeoutSec, signal, onOutput, stdin, maxOutput = MAX_OUTPUT } = options
     return new Promise((resolve, reject) => {
       signal?.throwIfAborted()
       // Killing the docker client leaves the process running in the container, so the timeout is
       // enforced inside it. On abort the caller stops the whole container.
       const child = spawn(
         'docker',
-        ['exec', '--workdir', '/workspace', name, 'timeout', '--kill-after=2', `${timeoutSec}`, 'bash', '-c', command],
-        { stdio: ['ignore', 'pipe', 'pipe'] },
+        ['exec', ...(stdin === undefined ? [] : ['--interactive']), '--workdir', '/workspace', name, 'timeout', '--kill-after=2', `${timeoutSec}`, 'bash', '-c', command],
+        { stdio: ['pipe', 'pipe', 'pipe'] },
       )
-      const output = new BoundedOutput(OUTPUT_HALF)
+      child.stdin.on('error', () => {})
+      child.stdin.end(stdin)
+      const output = new BoundedOutput(maxOutput / 2)
       const collect = (stream: NodeJS.ReadableStream) => {
         const decoder = new StringDecoder('utf8')
         stream.on('data', (data: Buffer) => {
@@ -137,6 +141,60 @@ export class DockerRuntime implements SandboxRuntime {
     }
   }
 
+  async readFile(name: string, path: string, maxBytes: number): Promise<Buffer> {
+    try {
+      const { stdout } = await run('docker', ['exec', '--workdir', '/workspace', name, 'timeout', '60', 'cat', '--', path], {
+        encoding: 'buffer',
+        maxBuffer: maxBytes,
+        timeout: 70_000,
+      })
+      return stdout
+    } catch (error) {
+      if (error instanceof Error && 'code' in error && error.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER') {
+        throw new Error(`${path} is larger than ${Math.round(maxBytes / 1024 / 1024)} MB`)
+      }
+      throw new Error(`Could not read ${path}: ${stderrOf(error)}`)
+    }
+  }
+
+  upload(botId: string, fileName: string, data: Uint8Array): Promise<void> {
+    const script = 'mkdir -p /workspace/uploads && cat > "/workspace/uploads/$1"'
+    const child = spawn(
+      'docker',
+      [
+        'run', '--rm', '--interactive', '--label', `mithril.instance=${this.instance}`, ...this.confinement(),
+        '--memory', '256m', '--pids-limit', '32', '--pull', 'never',
+        '--mount', `type=volume,source=${this.volume(botId)},target=/workspace`,
+        this.image, 'sh', '-c', script, 'upload', fileName,
+      ],
+      { stdio: ['pipe', 'ignore', 'pipe'], timeout: 120_000 },
+    )
+    return new Promise((resolve, reject) => {
+      let problem = ''
+      child.stderr.on('data', (text) => (problem += text))
+      child.stdin.on('error', () => {})
+      child.on('error', reject)
+      child.on('close', (code) => (code === 0 ? resolve() : reject(new Error(`Could not add ${fileName}: ${problem.trim()}`))))
+      child.stdin.end(data)
+    })
+  }
+
+  openDesktop(name: string): DesktopConnection {
+    const child = spawn('docker', ['exec', '--interactive', name, 'socat', '-', 'UNIX-CONNECT:/tmp/mithril/vnc.sock'], {
+      stdio: ['pipe', 'pipe', 'ignore'],
+    })
+    child.stdin.on('error', () => {})
+    return {
+      send: (data) => void child.stdin.write(data),
+      onData: (listener) => void child.stdout.on('data', listener),
+      onClose: (listener) => {
+        child.on('error', listener)
+        child.on('close', listener)
+      },
+      close: () => void child.kill('SIGKILL'),
+    }
+  }
+
   async resetWorkspace(botId: string): Promise<void> {
     await run('docker', ['volume', 'rm', '--force', this.volume(botId)])
   }
@@ -145,6 +203,18 @@ export class DockerRuntime implements SandboxRuntime {
     const { stdout } = await run('docker', ['ps', '--all', '--quiet', '--filter', `label=mithril.instance=${this.instance}`])
     const ids = stdout.split('\n').filter(Boolean)
     if (ids.length > 0) await run('docker', ['rm', '--force', ...ids])
+  }
+
+  private confinement(): string[] {
+    return [
+      '--network', 'none',
+      '--cap-drop', 'ALL',
+      '--security-opt', 'no-new-privileges',
+      // Docker's default profile, plus the user, PID, and network namespaces Chromium's own sandbox needs.
+      '--security-opt', `seccomp=${join(this.assetsDir, 'seccomp.json')}`,
+      '--read-only',
+      '--user', '1000:1000',
+    ]
   }
 
   private volume(botId: string): string {

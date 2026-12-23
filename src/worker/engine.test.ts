@@ -2,19 +2,21 @@ import { afterEach, expect, test } from 'vitest'
 import { startMockOpenAI, type Reply } from '../../tests/mock-openai.ts'
 import type { ExecResult } from '../sandbox/runtime.ts'
 import type { Delta, WorkerEvent } from '../shared/events.ts'
+import type { ToolName } from '../shared/policy.ts'
 import type { GateRequest, GateVerdict, PausedState } from '../shared/worker.ts'
 import { runAgent, type EngineDeps } from './engine.ts'
+import { xdotool } from './tools.ts'
 
 let close = () => {}
 afterEach(() => close())
 
-async function run(replies: Reply[], options: Partial<EngineDeps> & { maxTurns?: number; resume?: PausedState } = {}) {
+async function run(replies: Reply[], options: Partial<EngineDeps> & { maxTurns?: number; resume?: PausedState; tools?: ToolName[] } = {}) {
   const mock = await startMockOpenAI(replies)
   close = mock.close
   const events: WorkerEvent[] = []
   const deltas: Delta[] = []
   const commands: string[] = []
-  const { maxTurns = 10, resume = null, ...deps } = options
+  const { maxTurns = 10, resume = null, tools = ['shell'], ...deps } = options
   const outcome = await runAgent(
     {
       type: 'start',
@@ -25,6 +27,7 @@ async function run(replies: Reply[], options: Partial<EngineDeps> & { maxTurns?:
       limits: { maxTurns, maxTokens: 100_000 },
       briefing: resume ? '- The user approved it.' : '- Nothing yet.',
       resume,
+      tools,
     },
     {
       exec: async (command): Promise<ExecResult> => {
@@ -36,6 +39,7 @@ async function run(replies: Reply[], options: Partial<EngineDeps> & { maxTurns?:
         return event
       },
       gate: async () => ({ verdict: 'proceed' }),
+      saveArtifact: async (path) => `Saved ${path}`,
       onDelta: (delta) => deltas.push(delta),
       signal: new AbortController().signal,
       ...deps,
@@ -58,10 +62,14 @@ test('runs a command, feeds the result back, and logs each step in order', async
   expect(requests[0]?.authorization).toBe('Bearer sk-test-key')
 })
 
-test('the model is offered only the sandboxed shell', async () => {
-  const { requests } = await run([{ text: 'ok' }])
-  const tools = requests[0]?.body['tools'] as { function: { name: string } }[]
-  expect(tools.map((tool) => tool.function.name)).toEqual(['shell'])
+test('the model is offered only Mithril’s own tools, and only the ones this bot may use', async () => {
+  const offered = async (tools: ToolName[]) => {
+    const { requests } = await run([{ text: 'ok' }], { tools })
+    close()
+    return (requests[0]?.body['tools'] as { function: { name: string } }[]).map((tool) => tool.function.name).sort()
+  }
+  expect(await offered([])).toEqual(['request_sites', 'save_artifact'])
+  expect(await offered(['shell', 'browser', 'computer'])).toEqual(['browser', 'computer', 'request_sites', 'save_artifact', 'shell'])
 })
 
 test('a command does not run until its log entry is confirmed', async () => {
@@ -134,4 +142,38 @@ test('the model sees tool output as it was logged, not as it was produced', asyn
   const body = JSON.stringify(requests[1]?.body)
   expect(body).toContain('CLEANED')
   expect(body).not.toContain('hello')
+})
+
+test('a screenshot reaches the audit log and the model, and survives a pause', async () => {
+  const jpeg = Buffer.from('not really a jpeg')
+  const images: (string | undefined)[] = []
+  let modelCalls = 0
+  const first = await run([{ tool: { name: 'computer', input: { action: 'screenshot' } } }], {
+    tools: ['computer'],
+    exec: async () => ({ exitCode: 0, output: jpeg.toString('base64'), timedOut: false }),
+    audit: async (event, image) => {
+      if (event.type === 'tool.result') images.push(image)
+      return event
+    },
+    gate: async ({ kind }) => ({ verdict: kind === 'model' && ++modelCalls === 2 ? 'pause' : 'proceed' }),
+  })
+  if (first.outcome.type !== 'paused') throw new Error('Expected a pause')
+  close()
+  expect(images).toEqual([jpeg.toString('base64')])
+  const saved = JSON.parse(JSON.stringify(first.outcome.state)) as PausedState
+  const second = await run([{ text: 'I see' }], { tools: ['computer'], resume: saved })
+  expect(JSON.stringify(second.requests[0]?.body)).toContain(`data:image/jpeg;base64,${jpeg.toString('base64')}`)
+})
+
+test('an answer from the gate becomes the tool result', async () => {
+  const { requests } = await run([{ tool: { name: 'request_sites', input: { hosts: ['a.dev'] } } }, { text: 'ok' }], {
+    gate: async ({ kind }) => (kind === 'tool' ? { verdict: 'proceed', note: 'a.dev: allowed' } : { verdict: 'proceed' }),
+  })
+  expect(JSON.stringify(requests[1]?.body)).toContain('a.dev: allowed')
+})
+
+test('text typed on the desktop cannot escape into the shell', () => {
+  expect(xdotool({ action: 'type', text: `it's $(id); rm` })).toBe(`xdotool type --delay 8 -- 'it'\\''s $(id); rm'`)
+  expect(xdotool({ action: 'click', x: 5, y: 6, button: 'right' })).toBe('xdotool mousemove --sync 5 6 click 3')
+  expect(() => xdotool({ action: 'click', x: 5 })).toThrow('click needs y')
 })

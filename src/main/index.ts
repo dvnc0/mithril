@@ -1,10 +1,13 @@
 import { createHash } from 'node:crypto'
 import { chmodSync, mkdirSync, rmSync } from 'node:fs'
-import { join } from 'node:path'
+import { copyFile } from 'node:fs/promises'
+import { basename, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
-import { app, BrowserWindow, session, utilityProcess } from 'electron'
+import { app, BrowserWindow, dialog, session, utilityProcess } from 'electron'
 import { DockerRuntime } from '../sandbox/docker.ts'
 import { errorMessage } from '../shared/errors.ts'
+import { BlobStore } from './blobs.ts'
+import { DesktopViews } from './desktop.ts'
 import { registerIpc } from './ipc.ts'
 import { fetchModels } from './models.ts'
 import { RunManager, type SpawnWorker } from './runs.ts'
@@ -52,6 +55,12 @@ function createWindow(): BrowserWindow {
   return window
 }
 
+/** A plain file name: no folders, hidden files, or control characters. */
+function safeFileName(name: string): string {
+  const cleaned = basename(name.replaceAll('\\', '/')).replace(/[\x00-\x1f\x7f]/g, '').replace(/^\.+/, '')
+  return cleaned.slice(0, 200) || 'file'
+}
+
 async function main(): Promise<void> {
   await app.whenReady()
   session.defaultSession.setPermissionRequestHandler((_contents, _permission, callback) => callback(false))
@@ -61,7 +70,8 @@ async function main(): Promise<void> {
   const store = new Store(dbPath)
   chmodSync(dbPath, 0o600)
   const instance = createHash('sha256').update(dataDir).digest('hex').slice(0, 8)
-  const sandbox = new DockerRuntime(instance)
+  const sandbox = new DockerRuntime(instance, join(app.getAppPath(), 'sandbox-image'))
+  const blobs = new BlobStore(join(dataDir, 'blobs'))
   // Unix socket paths are limited to about 100 characters, so prefer the short runtime directory.
   const egressRoot = join(process.env['XDG_RUNTIME_DIR'] ?? dataDir, `mithril-${instance}`)
   rmSync(egressRoot, { recursive: true, force: true })
@@ -82,6 +92,7 @@ async function main(): Promise<void> {
     )
   const runs = new RunManager({
     store,
+    blobs,
     sandbox,
     spawnWorker,
     apiKeyFor,
@@ -92,6 +103,9 @@ async function main(): Promise<void> {
     },
   })
   runs.recover()
+  const views = new DesktopViews(sandbox, (viewId, data) => {
+    if (window && !window.isDestroyed()) window.webContents.send('desktop:data', viewId, data)
+  })
   const cleanup = sandbox
     .removeOrphans()
     .catch((error: unknown) => console.error('Could not clean up old containers:', errorMessage(error)))
@@ -168,6 +182,50 @@ async function main(): Promise<void> {
         await runs.stop(id)
         return null
       },
+      'runs:control': ({ runId, taken }) => {
+        runs.setControl(runId, taken)
+        return null
+      },
+      'runs:allowSite': ({ runId, host }) => {
+        runs.allowSite(runId, host)
+        return null
+      },
+      'desktop:open': ({ runId, viewId }) => {
+        const container = runs.containerOf(runId)
+        if (!container) throw new Error('This bot’s computer is not running')
+        views.open(viewId, container)
+        return null
+      },
+      'desktop:send': ({ viewId, data }) => {
+        views.send(viewId, data)
+        return null
+      },
+      'desktop:close': (viewId) => {
+        views.close(viewId)
+        return null
+      },
+      'files:upload': async ({ botId, name, data }) => {
+        if (!store.getBot(botId)) throw new Error('That bot no longer exists')
+        const fileName = safeFileName(name)
+        store.append(null, { type: 'file.uploaded', botId, name: fileName, size: data.length, hash: blobs.save(data) })
+        await sandbox.upload(botId, fileName, data)
+        return `/workspace/uploads/${fileName}`
+      },
+      'artifacts:save': async ({ runId, hash }) => {
+        const artifact = store
+          .runEvents(runId)
+          .map(({ event }) => event)
+          .find((event) => event.type === 'artifact.saved' && event.hash === hash)
+        if (artifact?.type !== 'artifact.saved' || !window) throw new Error('That file no longer exists')
+        const { canceled, filePath } = await dialog.showSaveDialog(window, {
+          defaultPath: join(app.getPath('downloads'), safeFileName(artifact.name)),
+        })
+        if (canceled) return false
+        store.append(runId, { type: 'artifact.exported', name: artifact.name, hash })
+        await copyFile(blobs.path(hash), filePath)
+        return true
+      },
+      'blobs:image': (hash) => blobs.read(hash),
       'audit:verify': () => store.verify(),
       'system:status': async () => {
         const dockerProblem = await sandbox.problem()
@@ -179,7 +237,7 @@ async function main(): Promise<void> {
         }
       },
       'system:buildImage': async () => {
-        await sandbox.buildImage(join(app.getAppPath(), 'sandbox-image'))
+        await sandbox.buildImage()
         return null
       },
     },
@@ -190,6 +248,7 @@ async function main(): Promise<void> {
   )
 
   window = createWindow()
+  window.webContents.on('did-navigate', () => views.closeAll())
   app.on('second-instance', () => {
     if (window?.isMinimized()) window.restore()
     window?.focus()

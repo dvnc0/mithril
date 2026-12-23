@@ -8,6 +8,7 @@ const FLUSH_MS = 40
 
 const abort = new AbortController()
 const pendingLogs = new Map<number, (event: WorkerEvent) => void>()
+const pendingArtifacts = new Map<number, (message: string) => void>()
 const pendingGates = new Map<number, (verdict: GateVerdict) => void>()
 let nextId = 1
 let buffered: Delta[] = []
@@ -32,18 +33,24 @@ function queueDelta(delta: Delta): void {
 }
 
 async function start(message: WorkerStart): Promise<void> {
-  const sandbox = new DockerRuntime('worker')
+  const sandbox = new DockerRuntime('worker', '')
   try {
     const outcome = await runAgent(message, {
       signal: abort.signal,
       exec: (command, options) => sandbox.exec(message.container, command, options),
       onDelta: queueDelta,
-      audit: (event) =>
+      audit: (event, image) =>
         new Promise((resolve) => {
           flush()
           const id = nextId++
           pendingLogs.set(id, resolve)
-          send({ type: 'audit', id, event })
+          send({ type: 'audit', id, event, ...(image !== undefined && { image }) })
+        }),
+      saveArtifact: (path) =>
+        new Promise((resolve) => {
+          const id = nextId++
+          pendingArtifacts.set(id, resolve)
+          send({ type: 'artifact', id, path })
         }),
       gate: (request) =>
         new Promise((resolve) => {
@@ -65,6 +72,9 @@ process.parentPort.on('message', ({ data }: { data: ToWorker }) => {
   else if (data.type === 'logged') {
     pendingLogs.get(data.id)?.(data.event)
     pendingLogs.delete(data.id)
+  } else if (data.type === 'artifact') {
+    pendingArtifacts.get(data.id)?.(data.message)
+    pendingArtifacts.delete(data.id)
   } else {
     pendingGates.get(data.id)?.(data.verdict)
     pendingGates.delete(data.id)

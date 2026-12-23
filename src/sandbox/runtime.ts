@@ -12,10 +12,20 @@ export type SandboxSpec = {
 export type ExecOptions = {
   timeoutSec: number
   signal?: AbortSignal
+  stdin?: string
+  /** Characters of output to keep. Longer output loses its middle. */
+  maxOutput?: number
   onOutput?: (text: string) => void
 }
 
 export type ExecResult = { exitCode: number; output: string; timedOut: boolean }
+
+export type DesktopConnection = {
+  send(data: Uint8Array): void
+  onData(listener: (data: Buffer) => void): void
+  onClose(listener: () => void): void
+  close(): void
+}
 
 /** Everything Mithril needs from an isolation backend. Docker today; a microVM could implement it later. */
 export interface SandboxRuntime {
@@ -23,11 +33,17 @@ export interface SandboxRuntime {
   /** Null when the backend is usable, otherwise why it is not. */
   problem(): Promise<string | null>
   imageReady(): Promise<boolean>
-  buildImage(contextDir: string): Promise<void>
+  buildImage(): Promise<void>
   /** Starts the bot's computer and returns its name. The workspace survives between starts. */
   start(spec: SandboxSpec): Promise<string>
   exec(name: string, command: string, options: ExecOptions): Promise<ExecResult>
   stop(name: string): Promise<void>
+  /** Reads a file as the bot would, so links can only lead to places inside its computer. */
+  readFile(name: string, path: string, maxBytes: number): Promise<Buffer>
+  /** Adds a file to the bot's uploads folder, whether or not its computer is running. */
+  upload(botId: string, fileName: string, data: Uint8Array): Promise<void>
+  /** A raw VNC connection to the bot's screen. */
+  openDesktop(name: string): DesktopConnection
   resetWorkspace(botId: string): Promise<void>
   /** Removes computers left behind by a crash. */
   removeOrphans(): Promise<void>
