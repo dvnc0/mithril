@@ -14,7 +14,7 @@ beforeEach(() => {
   dir = mkdtempSync(join(tmpdir(), 'mithril-store-'))
   path = join(dir, 'test.db')
   store = new Store(path)
-  for (const modelId of ['one', 'two', 'three']) store.append('run', { type: 'model.call', modelId })
+  for (const modelId of ['one', 'two', 'three']) store.append('run', { type: 'model.call', modelId, reason: null })
 })
 afterEach(() => {
   store.close()
@@ -30,7 +30,7 @@ function tamper(sql: string) {
 test('an untouched log verifies, including after reopening', () => {
   store.close()
   store = new Store(path)
-  store.append(null, { type: 'model.call', modelId: 'four' })
+  store.append(null, { type: 'model.call', modelId: 'four', reason: null })
   expect(store.verify()).toEqual({ ok: true, count: 4 })
 })
 

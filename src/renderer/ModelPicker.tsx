@@ -2,10 +2,10 @@ import { useEffect, useId, useRef, useState } from 'react'
 import { errorMessage } from '../shared/errors.ts'
 import { call } from './api.ts'
 
-type Props = { providerId: string; value: string; onChange: (modelId: string) => void }
+type Props = { label: string; providerId: string; value: string; onChange: (modelId: string) => void }
 
 /** A searchable list of the provider's models. Any other model name can still be typed. */
-export function ModelPicker({ providerId, value, onChange }: Props) {
+export function ModelPicker({ label, providerId, value, onChange }: Props) {
   const [models, setModels] = useState<string[] | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [open, setOpen] = useState(false)
@@ -35,9 +35,10 @@ export function ModelPicker({ providerId, value, onChange }: Props) {
     if (models) return
     call('providers:models', providerId).then(
       (loaded) => {
-        setModels(loaded)
+        const ids = loaded.map(({ id }) => id)
+        setModels(ids)
         setError(null)
-        setActive(Math.max(loaded.indexOf(value), 0))
+        setActive(Math.max(ids.indexOf(value), 0))
       },
       (failure: unknown) => setError(errorMessage(failure)),
     )
@@ -58,7 +59,7 @@ export function ModelPicker({ providerId, value, onChange }: Props) {
     <div className="picker" onBlur={(event) => !event.currentTarget.contains(event.relatedTarget) && setOpen(false)}>
       <input
         role="combobox"
-        aria-label="Model"
+        aria-label={label}
         aria-expanded={open}
         aria-controls={listId}
         aria-activedescendant={open && matches[active] ? `${listId}-${active}` : undefined}

@@ -8,6 +8,11 @@ export const STEP_LABELS: Record<StepType, { name: string; about: string }> = {
   loop: { name: 'Loop', about: 'Go back and repeat until something is true' },
   approval: { name: 'Approval', about: 'Ask you before continuing' },
   file: { name: 'File', about: 'Read, write, or save a file' },
+  message: { name: 'Message', about: 'Show you a message or result' },
+  question: { name: 'Question', about: 'Ask you something and use your answer' },
+  memory: { name: 'Memory', about: 'Keep a fact for later runs, or look one up' },
+  wait: { name: 'Wait', about: 'Pause for a while' },
+  pick: { name: 'Pick a value', about: 'Take one value out of JSON' },
   handoff: { name: 'Handoff', about: 'Give work to another bot and wait for its answer' },
 }
 
@@ -19,6 +24,11 @@ const BLANK: { [T in StepType]: Omit<Extract<Step, { type: T }>, 'id'> } = {
   loop: { type: 'loop', until: '', maxTimes: 5 },
   approval: { type: 'approval', message: '' },
   file: { type: 'file', action: 'write', path: '', content: '' },
+  message: { type: 'message', text: '', notify: false },
+  question: { type: 'question', question: '' },
+  memory: { type: 'memory', action: 'remember', key: '', value: '' },
+  wait: { type: 'wait', minutes: 5 },
+  pick: { type: 'pick', source: '', path: '' },
   handoff: { type: 'handoff', bot: '', task: '', files: [] },
 }
 
@@ -115,6 +125,16 @@ export function summary(step: Step): string {
       return step.message
     case 'file':
       return `${step.action} ${step.path}`
+    case 'message':
+      return step.text
+    case 'question':
+      return step.question
+    case 'memory':
+      return `${step.action} ${step.key}`
+    case 'wait':
+      return `${step.minutes} minutes`
+    case 'pick':
+      return step.path || 'Everything'
     case 'handoff':
       return `To ${step.bot}`
   }

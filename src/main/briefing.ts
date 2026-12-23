@@ -3,7 +3,7 @@ import type { Approval } from '../shared/policy.ts'
 
 /** Tells the model what it can reach and what the user has decided so far in this run. */
 export function writeBriefing(
-  config: BotConfig, secrets: { name: string; hosts: string[] }[], approvals: Approval[], newComputer: boolean,
+  config: BotConfig, secrets: { name: string; hosts: string[] }[], approvals: Approval[], newComputer: boolean, memories: string[] = [],
 ): string {
   const lines: string[] = []
   const { allow } = config.network
@@ -25,10 +25,12 @@ export function writeBriefing(
     )
   }
   for (const { subject, status } of approvals.toReversed()) {
-    if (subject.kind === 'tool' || subject.kind === 'step' || (status !== 'approved' && status !== 'denied')) continue
+    if (subject.kind === 'tool' || subject.kind === 'step' || subject.kind === 'question' || (status !== 'approved' && status !== 'denied')) continue
     const what = subject.kind === 'network' ? `access to ${subject.host}` : `using ${subject.name} with ${subject.host}`
     lines.push(`The user ${status} ${what}.`)
   }
+  // Quoted, because an earlier run may have named a memory after something it read on a web page.
+  if (memories.length > 0) lines.push(`Memories you can recall: ${memories.slice(0, 100).map((key) => JSON.stringify(key)).join(', ')}.`)
   if (newComputer) lines.push('Your computer restarted during this run: /tmp was cleared and background processes ended. /workspace is intact.')
   return lines.map((line) => `- ${line}`).join('\n')
 }

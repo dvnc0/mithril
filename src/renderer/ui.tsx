@@ -2,7 +2,7 @@ import { createContext, useState, type ReactNode } from 'react'
 import { errorMessage } from '../shared/errors.ts'
 import type { RunStatus } from '../shared/events.ts'
 
-export function Field({ label, hint, children }: { label: string; hint?: string; children: ReactNode }) {
+export function Field({ label, hint, children }: { label: string; hint?: string | undefined; children: ReactNode }) {
   return (
     <label className="field">
       <span className="field-label">{label}</span>

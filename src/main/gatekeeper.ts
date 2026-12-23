@@ -26,7 +26,7 @@ export class Gatekeeper {
 
   gate(request: GateRequest): GateVerdict {
     if (request.kind === 'model') return { verdict: this.hasPending() ? 'pause' : 'proceed' }
-    if (request.name === 'save_artifact') return { verdict: 'proceed' }
+    if (request.name === 'save_artifact' || request.name === 'memory') return { verdict: 'proceed' }
     if (request.name === 'request_sites') return this.requestSites(request.input)
     if (request.name === 'browser') {
       const page = this.browserPage(request.input)
@@ -58,13 +58,16 @@ export class Gatekeeper {
     return this.ask({ kind: 'network', host }, `access to ${host}`)
   }
 
-  /** The user's answer to an approval step. Each answer counts once, since a loop can come back to the step. */
-  step(stepId: string, message: string): 'approved' | 'denied' | 'pending' {
-    const approval = this.find((subject) => subject.kind === 'step' && subject.stepId === stepId)
-    if (!approval) this.request({ kind: 'step', stepId, message })
-    if (approval?.status !== 'approved' && approval?.status !== 'denied') return 'pending'
+  /**
+   * The user's answer to an approval or question step. Each answer counts once, since a loop can come
+   * back to the step.
+   */
+  step(kind: 'step' | 'question', stepId: string, message: string): { status: 'approved' | 'denied' | 'pending'; answer: string } {
+    const approval = this.find((subject) => subject.kind === kind && subject.stepId === stepId)
+    if (!approval) this.request({ kind, stepId, message })
+    if (approval?.status !== 'approved' && approval?.status !== 'denied') return { status: 'pending', answer: '' }
     this.store.setApprovalStatus(approval.id, 'used')
-    return approval.status
+    return { status: approval.status, answer: approval.answer ?? '' }
   }
 
   secret(name: string, host: string): Verdict {

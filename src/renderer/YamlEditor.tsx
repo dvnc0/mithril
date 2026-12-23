@@ -3,6 +3,7 @@ import { defaultBot, handoffTargets, type BotConfig } from '../shared/bot.ts'
 import { fromYaml, toYaml } from '../shared/document.ts'
 import { errorMessage } from '../shared/errors.ts'
 import type { Provider } from '../shared/provider.ts'
+import { describeSchedule } from '../shared/schedule.ts'
 import { ErrorNote } from './ui.tsx'
 
 type Props = { config: BotConfig; providers: Provider[]; onChange: (config: BotConfig) => void; onValid: (valid: boolean) => void }
@@ -74,6 +75,12 @@ export function ImportReview({ config, missingProvider, secretNames, botNames }:
         <dd>{secrets.join(', ') || 'None'}</dd>
         <dt>Allowed without asking</dt>
         <dd className={risky ? 'error' : undefined}>{open.join('. ') || 'Nothing'}</dd>
+        {config.schedule && (
+          <>
+            <dt>Runs by itself</dt>
+            <dd>{describeSchedule(config.schedule)}</dd>
+          </>
+        )}
         {handoffTargets(config).length > 0 && (
           <>
             <dt>Hands work to</dt>

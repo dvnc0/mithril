@@ -1,6 +1,6 @@
 # Spec: Mithril
 
-Status: approved 2026-12-23 · Milestones 1 to 4 built
+Status: approved 2026-12-23 · Milestones 1 to 5 built
 
 ## Objective
 
@@ -94,11 +94,10 @@ all public sites. Granting a bot a secret also allows the sites that secret is b
 
 - One provider form: preset (OpenAI, Azure, OpenRouter, Fireworks, custom), base URL, key, extra
   headers, Chat Completions or Responses, with a "Test connection" button.
-- Each model records capabilities (tools, vision, context size) and price. Saving a bot that uses
-  `computer` with a non-vision model is an error.
-- Routing per bot: `single`, `fallback`, `classifier` (a cheap model picks), or `rules` (e.g. a vision
-  model when screenshots are present). Workflow steps can override it. The first three use
-  Strands' `ModelRouter`; `rules` is a custom `RoutingStrategy`.
+- Mithril learns each model's abilities (tools, vision) and price from the provider when it says, and the user
+  can enter a price. Saving a bot that uses `computer` with a model known not to read images is an error.
+- Routing per bot: `single`, `fallback`, `classifier` (a cheap model picks), or `images` (a second model
+  when the conversation has a screenshot). Workflow agent steps can name their own model.
 - Per-run limits on steps, tokens, cost, and time.
 
 ### Bot definition
@@ -110,12 +109,14 @@ same document, so switching views loses nothing.
 schemaVersion: 1
 name: release-notes
 kind: workflow            # or: agent
-model: { provider: OpenRouter, modelId: vendor/model-a }   # several models with routing: milestone 5
+model: { provider: OpenRouter, modelId: vendor/model-a }
+routing: { strategy: fallback, others: [{ provider: Fireworks, modelId: vendor/model-b }] }
+schedule: { type: times, at: "09:00", days: [1, 2, 3, 4, 5] }   # 0 is Sunday
 sandbox: { memoryMb: 4096, cpus: 2 }
 network: { allow: [api.github.com] }
 secrets: [GITHUB_TOKEN]   # names only; values never appear in config
 policy: { shell: allow, browser: allow, computer: deny, secrets.use: ask, network.newDomain: ask }
-limits: { maxTurns: 60, maxTokens: 500000, maxMinutes: 30 }
+limits: { maxTurns: 60, maxTokens: 500000, maxMinutes: 30, maxCostUsd: 2 }
 workflow:
   steps:
     - { id: fetch, type: agent, prompt: "Collect PRs merged since the last tag" }
@@ -126,7 +127,8 @@ workflow:
     - { from: check, to: publish }
 ```
 
-- **Step types:** `agent`, `shell`, `http`, `condition`, `loop`, `approval`, `file`, `handoff`.
+- **Step types:** `agent`, `shell`, `http`, `condition`, `loop`, `approval`, `question`, `message`, `memory`,
+  `wait`, `pick` (a value out of JSON), `file`, `handoff`.
 - **Handoff:** the target bot runs in its own sandbox with its own secrets and policy. Only declared
   inputs and files cross, and both sides are audited. Handoff cycles are rejected at save time.
 - **Conditions** use a small expression language, never `eval`.
@@ -311,6 +313,21 @@ Known limits:
   all browser traffic, including links the bot follows, but not addresses it opens directly.
 - Imported files open as an unsaved draft with a summary of what the bot could do.
 
+### Milestone 5 notes
+
+- **Routing.** `fallback` and `classifier` use Strands' `ModelRouter`. `images` does not, because the router only
+  chooses at the start and after failures, and a screenshot can appear at any time. A resumed run routes afresh.
+- **Every model call is logged by the model itself**, before it is made, so the picking model's calls and retries
+  are counted too.
+- **Cost** uses the price at the time of the call and is an estimate: it ignores cache discounts. A cost limit needs
+  a price for every model of the bot. It is checked before each call, so the last call can go over it. Bots that
+  are handed work have their own limits.
+- **Memory** is a list of named values per bot, for `memory` steps and the agent's `memory` tool. Known secret
+  values are removed before saving. It can carry misleading text from one run to the next, like any
+  other text a bot reads, so the user can see and delete it on the Memory tab. Deleting the bot deletes it.
+- **Questions** use the approval system, so they survive a restart. **Waits** do not: closing the app stops the run.
+- **Schedules** run while the app is open. Times missed while it is closed or the bot is busy are skipped.
+
 ## Risks
 
 | Risk | Mitigation |
@@ -318,6 +335,7 @@ Known limits:
 | Docker shares the host kernel | Hardened flags now; microVM backend behind `SandboxRuntime` later |
 | Bots can create user namespaces, for Chromium's sandbox | Other namespace types stay blocked; a microVM backend would remove the risk |
 | Web pages can prompt-inject a bot | Assume it happens: egress, secret, and export controls sit outside the LLM |
+| A misled bot can store misleading memories that affect later runs | Memory grants no access; policies still apply; the user can delete entries |
 | A bot can leak data to a domain it is allowed to use | Narrow allowlists and audit; cannot be fully prevented |
 | Clients that pin certificates or need UDP will fail | Documented; such hosts work only without secret injection, and UDP is unsupported |
 | Strands API changes | Exact pin, and all use confined to `src/worker` |

@@ -62,7 +62,7 @@ beforeEach(() => {
         workers.push(worker)
         return { send: (message) => worker.sent.push(message), kill: () => {} }
       },
-      apiKeyFor: async () => null,
+      apiKeyFor: async (id) => (id === providerId ? null : 'sk-second-provider'),
       secretsFor: async (names) => names.map((name) => ({ name, hosts: ['api.dev'], value: 'canary-value-1' })),
       startEgress: async () => ({ close: async () => {} }) as EgressProxy,
       egressRoot: '/nowhere',
@@ -254,4 +254,86 @@ test('a secret that shows up in a step’s output reaches neither the log nor la
   const run = runs.start(bot, '')
   await vi.waitFor(() => expect(workers[0]?.sent[0]).toMatchObject({ task: expect.stringContaining('See leaked') }))
   expect(JSON.stringify([store.runEvents(run.id), workers[0]?.sent])).not.toContain('canary-value-1')
+})
+
+test('a question waits for an answer, survives a restart, and its answer can be used', async () => {
+  const bot = save('Q', [
+    { id: 'ask', type: 'question', question: 'Which city?' },
+    { id: 'say', type: 'message', text: 'Going to {{ask.output}}' },
+  ], line('ask', 'say'))
+  const run = runs.start(bot, '')
+  await until(run, 'waiting')
+  runs = manager()
+  runs.recover()
+  const [question] = store.pendingApprovals()
+  expect(question?.subject).toMatchObject({ kind: 'question', message: 'Which city?' })
+  runs.decide(question?.id ?? '', true, 'Oslo')
+  await until(run, 'completed')
+  expect(finished(run)).toEqual(['ask:next:Oslo', 'say:next:Going to Oslo'])
+})
+
+test('memory lasts between runs, and a secret cannot be kept in it', async () => {
+  respond = () => ({ exitCode: 0, output: 'canary-value-1 and more' })
+  const bot = save('M', [
+    { id: 'before', type: 'memory', action: 'recall', key: 'last' },
+    { id: 'read', type: 'shell', command: 'x' },
+    { id: 'keep', type: 'memory', action: 'remember', key: 'last', value: '{{read.output}}' },
+  ], line('before', 'read', 'keep'), { secrets: ['KEY'] })
+  const first = runs.start(bot, '')
+  await until(first, 'completed')
+  expect(finished(first)[0]).toBe('before:next:')
+  const [memory] = store.listMemories(bot.id)
+  expect(memory?.value).toContain('and more')
+  expect(memory?.value).not.toContain('canary-value-1')
+  const second = runs.start(bot, '')
+  await until(second, 'completed')
+  expect(finished(second)[0]).toContain('and more')
+})
+
+test('a wait step waits, and stopping the run ends it', async () => {
+  const quick = runs.start(save('W1', [{ id: 'w', type: 'wait', minutes: 0.01 }], []), '')
+  await until(quick, 'completed')
+  const slow = runs.start(save('W2', [{ id: 'w', type: 'wait', minutes: 60 }, { id: 'x', type: 'shell', command: 'x' }], line('w', 'x')), '')
+  await vi.waitFor(() => expect(store.runEvents(slow.id).at(-1)?.event.type).toBe('step.started'))
+  await runs.stop(slow.id)
+  expect(statusOf(slow)).toBe('stopped')
+  expect(commands).toEqual([])
+})
+
+test('an agent step can use its own model', async () => {
+  const other = store.saveProvider(undefined, { name: 'O', baseUrl: 'https://o.test', api: 'chat', keyEnc: null }).id
+  runs.start(save('A', [{ id: 'a', type: 'agent', prompt: 'x', model: { providerId: other, modelId: 'special' } }], []), '')
+  await vi.waitFor(() => expect(workers[0]?.sent[0]).toBeDefined())
+  expect(workers[0]?.sent[0]).toMatchObject({ models: { strategy: 'single', candidates: [{ baseUrl: 'https://o.test', modelId: 'special' }] } })
+})
+
+test('a run stops at its cost limit, across agents', async () => {
+  store.setPrice({ providerId, modelId: 'm' }, 10, 10)
+  const bot = save('C', [{ id: 'a', type: 'agent', prompt: 'x' }, { id: 'b', type: 'agent', prompt: 'y' }], line('a', 'b'))
+  const limited = store.saveBot(bot.id, { ...bot.config, limits: { ...bot.config.limits, maxCostUsd: 0.5 } })
+  const run = runs.start(limited, '')
+  await vi.waitFor(() => expect(workers).toHaveLength(1))
+  const usage = { inputTokens: 30_000, outputTokens: 20_000, totalTokens: 50_000 }
+  workers[0]?.emit({ type: 'audit', id: 1, event: { type: 'model.result', modelId: 'm', text: 'hi', stopReason: 'endTurn', usage, durationMs: 1, error: null } })
+  workers[0]?.emit({ type: 'done', status: 'completed', reason: null })
+  expect(store.runEvents(run.id).find(({ event }) => event.type === 'model.result')?.event).toMatchObject({ costUsd: 0.5 })
+  await vi.waitFor(() => expect(workers).toHaveLength(2))
+  workers[1]?.emit({ type: 'gate', id: 2, request: { kind: 'model' } })
+  await until(run, 'limit')
+  expect(store.getRun(run.id)?.reason).toBe('Reached the cost limit')
+})
+
+test('keys of every provider a bot uses are hidden, in the log and in what an agent remembers', async () => {
+  const other = store.saveProvider(undefined, { name: 'O', baseUrl: 'https://o.test', api: 'chat', keyEnc: null }).id
+  const routing = { strategy: 'fallback' as const, others: [{ providerId: other, modelId: 'n', use: '' }], use: '', classifier: null }
+  const bot = save('K', [{ id: 'a', type: 'agent', prompt: 'x' }], [], { routing, secrets: ['KEY'] })
+  const run = runs.start(bot, '')
+  await vi.waitFor(() => expect(workers).toHaveLength(1))
+  expect(workers[0]?.sent[0]).toMatchObject({ models: { candidates: [{ apiKey: null }, { apiKey: 'sk-second-provider' }] } })
+  workers[0]?.emit({ type: 'host', id: 3, request: { kind: 'memory', action: 'remember', key: 'k', value: 'has sk-second-provider and canary-value-1' } })
+  await vi.waitFor(() => expect(workers[0]?.sent.at(-1)).toMatchObject({ type: 'host', id: 3, message: 'Remembered k' }))
+  expect(store.recall(bot.id, 'k')).toMatch(/^has (?!.*(sk-second|canary))/)
+  agentReplies('It is sk-second-provider')
+  await until(run, 'completed')
+  expect(JSON.stringify(store.runEvents(run.id))).not.toContain('sk-second-provider')
 })

@@ -1,6 +1,7 @@
 import { z } from 'zod'
 import { BotConfig, type Bot } from './bot.ts'
-import type { AuditRecord, Run, RunUpdate, VerifyResult } from './events.ts'
+import type { AuditRecord, Memory, Run, RunUpdate, VerifyResult } from './events.ts'
+import { ModelRef, type ModelInfo } from './model.ts'
 import type { Approval } from './policy.ts'
 import { ProviderInput, type Provider } from './provider.ts'
 import { SecretInput, type Secret } from './secret.ts'
@@ -20,15 +21,20 @@ export const IPC_INPUTS = {
   'providers:save': ProviderInput,
   'providers:delete': Id,
   'providers:models': Id,
+  'models:info': ModelRef,
+  'models:setPrice': z.strictObject({ model: ModelRef, input: z.number().nonnegative(), output: z.number().nonnegative() }),
+  'memory:list': Id,
+  'memory:delete': z.strictObject({ botId: Id, key: z.string() }),
   'secrets:list': Nothing,
   'secrets:save': SecretInput,
   'secrets:delete': Id,
   'approvals:pending': Nothing,
-  'approvals:decide': z.strictObject({ id: Id, approved: z.boolean() }),
+  'approvals:decide': z.strictObject({ id: Id, approved: z.boolean(), answer: z.string().max(50_000).optional() }),
   'runs:list': Nothing,
   'runs:events': Id,
   'runs:start': z.strictObject({ botId: Id, task: z.string().trim().max(100_000) }),
   'runs:stop': Id,
+  'runs:export': Id,
   'runs:control': z.strictObject({ runId: Id, taken: z.boolean() }),
   'runs:allowSite': z.strictObject({ runId: Id, host: z.string().max(253) }),
   'desktop:open': z.strictObject({ runId: Id, viewId: Id }),
@@ -62,7 +68,11 @@ export type IpcOutputs = {
   'providers:list': Provider[]
   'providers:save': Provider
   'providers:delete': null
-  'providers:models': string[]
+  'providers:models': ModelInfo[]
+  'models:info': ModelInfo | null
+  'models:setPrice': null
+  'memory:list': Memory[]
+  'memory:delete': null
   'secrets:list': Secret[]
   'secrets:save': Secret
   'secrets:delete': null
@@ -72,6 +82,8 @@ export type IpcOutputs = {
   'runs:events': AuditRecord[]
   'runs:start': Run
   'runs:stop': null
+  /** False when the user cancelled. */
+  'runs:export': boolean
   'runs:control': null
   'runs:allowSite': null
   'desktop:open': null

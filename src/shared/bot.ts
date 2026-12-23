@@ -1,6 +1,8 @@
 import { z } from 'zod'
 import { HostPattern } from './hosts.ts'
+import { costOf, ModelRef, NO_ROUTING, Routing, type ModelInfo } from './model.ts'
 import { DEFAULT_POLICY, Policy } from './policy.ts'
+import { Schedule } from './schedule.ts'
 import { SecretName } from './secret.ts'
 import { Workflow, workflowProblems } from './workflow.ts'
 
@@ -11,10 +13,8 @@ export const BotConfig = z
   /** An agent picks its own steps. A workflow follows the steps in `workflow`. */
   kind: z.enum(['agent', 'workflow']),
   instructions: z.string().max(50_000),
-  model: z.strictObject({
-    providerId: z.string().min(1, 'Choose a provider'),
-    modelId: z.string().trim().min(1, 'Model is required').max(200),
-  }),
+  model: ModelRef,
+  routing: Routing.default(NO_ROUTING),
   sandbox: z.strictObject({
     memoryMb: z.number().int().min(256).max(65_536),
     cpus: z.number().min(0.25).max(64),
@@ -23,15 +23,25 @@ export const BotConfig = z
     maxTurns: z.number().int().min(1).max(1000),
     maxTokens: z.number().int().min(1000).max(100_000_000),
     maxMinutes: z.number().min(1).max(1440),
+    /** Needs a known price for every model the bot uses. */
+    maxCostUsd: z.number().positive().max(100_000).nullable().default(null),
   }),
   // Defaults let bots saved before these existed still load.
   network: z.strictObject({ allow: z.array(HostPattern).max(500) }).default({ allow: [] }),
   secrets: z.array(SecretName).max(100).default([]),
   policy: Policy.default(DEFAULT_POLICY),
+  /** Runs by itself while Mithril is open. */
+  schedule: Schedule.nullable().default(null),
   // Kept while the bot is an agent, so switching back and forth loses nothing.
   workflow: Workflow.optional(),
 })
   .superRefine((config, context) => {
+    const { strategy, others, classifier } = config.routing
+    if (strategy !== 'single' && others.length === 0) context.addIssue({ code: 'custom', path: ['routing'], message: 'Add at least one other model' })
+    if (strategy === 'classifier' && !classifier) context.addIssue({ code: 'custom', path: ['routing'], message: 'Choose the model that picks' })
+    if (config.schedule && config.kind === 'agent' && !config.schedule.task.trim()) {
+      context.addIssue({ code: 'custom', path: ['schedule'], message: 'Say what the bot should do on its schedule' })
+    }
     if (config.kind !== 'workflow') return
     const problems = workflowProblems(config.workflow ?? { steps: [], edges: [] }, config.secrets)
     if (config.policy.shell === 'deny' && config.workflow?.steps.some(({ type }) => type === 'shell')) {
@@ -42,6 +52,34 @@ export const BotConfig = z
 export type BotConfig = z.infer<typeof BotConfig>
 
 export type Bot = { id: string; config: BotConfig; updatedAt: string }
+
+/** Every model a bot could call. */
+export function modelsOf(config: BotConfig): ModelRef[] {
+  const { strategy, others, classifier } = config.routing
+  const steps = config.kind === 'workflow' ? (config.workflow?.steps ?? []) : []
+  return [
+    config.model,
+    ...(strategy === 'single' ? [] : others.map(({ providerId, modelId }) => ({ providerId, modelId }))),
+    ...(strategy === 'classifier' && classifier ? [classifier] : []),
+    ...steps.flatMap((step) => (step.type === 'agent' && step.model ? [step.model] : [])),
+  ]
+}
+
+/** Problems that depend on what the models can do. Unknown facts are not problems, except a price for a cost limit. */
+export function modelProblems(config: BotConfig, infoOf: (model: ModelRef) => ModelInfo | null): string[] {
+  const { strategy, classifier } = config.routing
+  const working = modelsOf(config).filter((model) => strategy !== 'classifier' || model !== classifier)
+  // With image routing, only the second model has to understand screenshots.
+  const seeing = strategy === 'images' ? working.filter((model) => model !== config.model).slice(0, 1) : working
+  const usesScreen = config.policy.computer !== 'deny' || strategy === 'images'
+  return [
+    ...working.filter((model) => infoOf(model)?.tools === false).map(({ modelId }) => `${modelId} cannot use tools, which bots need`),
+    ...(usesScreen ? seeing : []).filter((model) => infoOf(model)?.vision === false).map(({ modelId }) => `${modelId} cannot read images, which mouse and keyboard control needs`),
+    ...(config.limits.maxCostUsd === null ? [] : modelsOf(config))
+      .filter((model) => costOf({ inputTokens: 1, outputTokens: 1 }, infoOf(model)) === null)
+      .map(({ modelId }) => `Set a price for ${modelId} to use a cost limit`),
+  ]
+}
 
 /** Bots that `config` hands work to, by name. */
 export const handoffTargets = (config: BotConfig): string[] =>
@@ -71,9 +109,11 @@ export const defaultBot = (providerId = ''): BotConfig => ({
   kind: 'agent',
   instructions: '',
   model: { providerId, modelId: '' },
+  routing: NO_ROUTING,
   sandbox: { memoryMb: 2048, cpus: 2 },
-  limits: { maxTurns: 40, maxTokens: 500_000, maxMinutes: 30 },
+  limits: { maxTurns: 40, maxTokens: 500_000, maxMinutes: 30, maxCostUsd: null },
   network: { allow: [] },
   secrets: [],
   policy: DEFAULT_POLICY,
+  schedule: null,
 })

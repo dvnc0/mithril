@@ -366,8 +366,8 @@ test('the user can allow a site directly, but not on a finished run', async () =
 
 test('saved files are stored by their hash and recorded', async () => {
   const run = await started()
-  emit({ type: 'artifact', id: 5, path: '/workspace/out/report.txt' })
-  await vi.waitFor(() => expect(sent.at(-1)).toMatchObject({ type: 'artifact', id: 5, message: expect.stringContaining('Saved report.txt') }))
+  emit({ type: 'host', id: 5, request: { kind: 'artifact', path: '/workspace/out/report.txt' } })
+  await vi.waitFor(() => expect(sent.at(-1)).toMatchObject({ type: 'host', id: 5, message: expect.stringContaining('Saved report.txt') }))
   const event = store.runEvents(run.id).at(-1)?.event
   if (event?.type !== 'artifact.saved') throw new Error('No artifact recorded')
   expect(Buffer.from(new BlobStore(blobDir).read(event.hash)).toString()).toBe('report')

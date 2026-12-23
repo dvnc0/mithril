@@ -1,4 +1,5 @@
 import { z } from 'zod'
+import { ModelRef } from './model.ts'
 import { errorMessage } from './errors.ts'
 import { expressionReferences, templateReferences } from './expression.ts'
 
@@ -17,7 +18,11 @@ const step = <Type extends string, Shape extends z.ZodRawShape>(type: Type, shap
 const allowFailure = z.boolean().default(false)
 
 export const Step = z.discriminatedUnion('type', [
-  step('agent', { prompt: Text.min(1, 'Say what the agent should do') }),
+  step('agent', {
+    prompt: Text.min(1, 'Say what the agent should do'),
+    /** Used instead of the bot's own models. */
+    model: ModelRef.optional(),
+  }),
   step('shell', { command: Text.min(1, 'Enter a command'), allowFailure }),
   step('http', {
     method: z.enum(['GET', 'POST', 'PUT', 'PATCH', 'DELETE']).default('GET'),
@@ -30,6 +35,16 @@ export const Step = z.discriminatedUnion('type', [
   step('loop', { until: z.string().min(1, 'Enter a condition'), maxTimes: z.number().int().min(1).max(100).default(5) }),
   step('approval', { message: z.string().min(1, 'Enter a question').max(2000) }),
   step('file', { action: z.enum(['read', 'write', 'save']), path: z.string().min(1, 'Enter a path').max(1000), content: Text.default('') }),
+  /** Shown to the user, and the run's answer if nothing follows it. */
+  step('message', { text: Text.min(1, 'Enter a message'), notify: z.boolean().default(false) }),
+  step('question', { question: z.string().min(1, 'Enter a question').max(2000) }),
+  step('memory', {
+    action: z.enum(['remember', 'recall', 'forget']),
+    key: z.string().min(1, 'Enter a name for the memory').max(200),
+    value: Text.default(''),
+  }),
+  step('wait', { minutes: z.number().min(0.01, 'Enter how long to wait').max(1440) }),
+  step('pick', { source: Text.min(1, 'Choose where the JSON comes from'), path: z.string().max(500) }),
   step('handoff', { bot: z.string().min(1, 'Choose a bot').max(80), task: Text.min(1, 'Say what the bot should do'), files: z.array(z.string().min(1)).max(20).default([]) }),
 ])
 export type Step = z.infer<typeof Step>
@@ -38,6 +53,7 @@ export type StepType = Step['type']
 /** The ways out of a step. Most have one, called `next`. */
 export const PORTS: Record<StepType, readonly Port[]> = {
   agent: ['next'], shell: ['next'], http: ['next'], approval: ['next'], file: ['next'], handoff: ['next'],
+  message: ['next'], question: ['next'], memory: ['next'], wait: ['next'], pick: ['next'],
   condition: ['true', 'false'],
   loop: ['again', 'done'],
 }
@@ -54,6 +70,7 @@ export type Workflow = z.infer<typeof Workflow>
 const VALUES: Record<StepType, readonly string[]> = {
   agent: ['output'], shell: ['output', 'exitCode'], http: ['output', 'status'], condition: ['output'], loop: ['output'],
   approval: ['output'], file: ['output'], handoff: ['output'],
+  message: ['output'], question: ['output'], memory: ['output'], wait: ['output'], pick: ['output'],
 }
 
 export function firstStep({ steps, edges }: Workflow): Step | undefined {
@@ -116,6 +133,14 @@ const texts = (item: Step): string[] => {
       return [item.path, item.content]
     case 'handoff':
       return [item.task, ...item.files]
+    case 'message':
+      return [item.text]
+    case 'question':
+      return [item.question]
+    case 'memory':
+      return [item.key, item.value]
+    case 'pick':
+      return [item.source]
     default:
       return []
   }
@@ -164,6 +189,16 @@ export function renameStep({ steps, edges }: Workflow, from: string, to: string)
         return { ...item, id, message: template(item.message) }
       case 'file':
         return { ...item, id, path: template(item.path), content: template(item.content) }
+      case 'message':
+        return { ...item, id, text: template(item.text) }
+      case 'question':
+        return { ...item, id, question: template(item.question) }
+      case 'memory':
+        return { ...item, id, key: template(item.key), value: template(item.value) }
+      case 'wait':
+        return { ...item, id }
+      case 'pick':
+        return { ...item, id, source: template(item.source) }
       case 'handoff':
         return { ...item, id, task: template(item.task), files: item.files.map(template) }
     }

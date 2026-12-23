@@ -3,16 +3,18 @@ import { EgressProxy, type EgressPolicy } from '../egress/proxy.ts'
 import { withPlaceholders, type GrantedSecret } from '../egress/secrets.ts'
 import type { SandboxRuntime } from '../sandbox/runtime.ts'
 import type { Bot, BotConfig } from '../shared/bot.ts'
+import { modelsOf } from '../shared/bot.ts'
 import { errorMessage } from '../shared/errors.ts'
 import { type AuditEvent, type Run, type RunStatus, type RunUpdate, type WorkerEvent } from '../shared/events.ts'
 import { normalizeHost } from '../shared/hosts.ts'
+import { costOf, type ModelRef } from '../shared/model.ts'
 import { TOOL_NAMES } from '../shared/policy.ts'
-import { FromWorker, PausedState, type ToWorker } from '../shared/worker.ts'
+import { FromWorker, PausedState, type HostRequest, type ToWorker, type WorkerModel, type WorkerStart } from '../shared/worker.ts'
 import type { BlobStore } from './blobs.ts'
 import { writeBriefing } from './briefing.ts'
 import { Gatekeeper } from './gatekeeper.ts'
 import { redactDeep, redactText } from './redact.ts'
-import { decide, failed, httpCommand, locate, quote, readHttpOutput, render, shellCommand, succeeded, type ContainerCommand, type Position, type StepResult } from './steps.ts'
+import { decide, failed, httpCommand, locate, pick, quote, readHttpOutput, render, shellCommand, succeeded, type ContainerCommand, type Position, type StepResult } from './steps.ts'
 import type { Store } from './store.ts'
 
 export interface WorkerHandle {
@@ -33,7 +35,10 @@ type Deps = {
   /** Private directory for proxy sockets. */
   egressRoot: string
   publish: (update: RunUpdate) => void
+  notify?: (title: string, body: string) => void
 }
+
+type StartOptions = { parentRunId?: string | null; trigger?: 'user' | 'schedule' | 'handoff' }
 
 type StopReason = Extract<AuditEvent, { type: 'run.stop_requested' }>['by']
 
@@ -43,7 +48,8 @@ type ActiveRun = {
   phase: 'starting' | 'running' | 'waiting'
   /** Values that must never reach the log, the UI, or the model. */
   hidden: string[]
-  apiKey: string | null
+  /** By provider. */
+  apiKeys: Map<string, string | null>
   secrets: GrantedSecret[]
   /** Stand-ins for the secrets, by name. */
   placeholders: Map<string, string>
@@ -61,6 +67,8 @@ type ActiveRun = {
   /** While the user is using the bot's computer, the bot's next step waits here. */
   userControl: boolean
   heldSteps: (() => void)[]
+  /** Ends a wait step early. */
+  wake: (() => void) | null
   /** True when an earlier part of this run used a different container. */
   newComputer: boolean
   stopping: StopReason | null
@@ -110,22 +118,22 @@ export class RunManager {
     }
   }
 
-  start(bot: Bot, task: string, parentRunId: string | null = null): Run {
+  start(bot: Bot, task: string, { parentRunId = null, trigger = 'user' }: StartOptions = {}): Run {
     if (this.isActive(bot.id)) throw new Error('This bot is already running or waiting for you')
-    if (!this.deps.store.getProvider(bot.config.model.providerId)) {
-      throw new Error("This bot's provider no longer exists. Choose another in Settings.")
+    if (modelsOf(bot.config).some(({ providerId }) => !this.deps.store.getProvider(providerId))) {
+      throw new Error('A provider this bot uses no longer exists. Choose another in Settings.')
     }
     const run = this.deps.store.createRun(bot, task, parentRunId)
     this.deps.publish({ type: 'run', run })
     const active = this.activate(run, bot.config, 0, false)
     this.track(active, async () => {
-      this.record(active, { type: 'run.started', botId: bot.id, config: bot.config, task, parentRunId })
+      this.record(active, { type: 'run.started', botId: bot.id, config: bot.config, task, parentRunId, trigger })
       await this.launch(active, null)
     })
     return run
   }
 
-  decide(approvalId: string, approved: boolean): void {
+  decide(approvalId: string, approved: boolean, answer: string | null = null): void {
     const { store } = this.deps
     const approval = store.getApproval(approvalId)
     if (approval?.status !== 'pending') throw new Error('This was already decided')
@@ -133,7 +141,8 @@ export class RunManager {
     const status = approved ? 'approved' : 'denied'
     const record = store.transaction(() => {
       store.setApprovalStatus(approvalId, status)
-      return store.append(runId, { type: 'approval.decided', approvalId, subject, approved })
+      if (answer !== null) store.setApprovalAnswer(approvalId, answer)
+      return store.append(runId, { type: 'approval.decided', approvalId, subject, approved, answer })
     })
     this.deps.publish({ type: 'record', record })
     this.deps.publish({ type: 'approval', approval: { ...approval, status } })
@@ -164,8 +173,8 @@ export class RunManager {
       }
     }
     active.worker?.send({ type: 'stop' })
-    // While starting, launch() sees `stopping` and finishes the run itself.
-    if (active.phase !== 'starting') await this.finish(active, by === 'time limit' ? 'limit' : 'stopped', stopText(by))
+    // While starting, launch() sees `stopping` and finishes the run itself. A wait step has nothing to start.
+    if (active.phase !== 'starting' || active.wake) await this.finish(active, by === 'time limit' ? 'limit' : 'stopped', stopText(by))
   }
 
   /** The computer a run is using right now, if it has one. */
@@ -198,7 +207,7 @@ export class RunManager {
     const record = store.transaction(() => {
       const approval = store.createApproval(runId, subject)
       store.setApprovalStatus(approval.id, 'approved')
-      return store.append(runId, { type: 'approval.decided', approvalId: approval.id, subject, approved: true })
+      return store.append(runId, { type: 'approval.decided', approvalId: approval.id, subject, approved: true, answer: null })
     })
     publish({ type: 'record', record })
     this.active.get(runId)?.notes.add(`The user allowed access to ${host}`)
@@ -217,8 +226,8 @@ export class RunManager {
 
   private activate(run: Run, config: BotConfig, activeMs: number, newComputer: boolean): ActiveRun {
     const active: ActiveRun = {
-      run, config, phase: 'starting', hidden: [], apiKey: null, secrets: [], placeholders: new Map(), egress: null, container: null, worker: null,
-      timer: null, runningSince: null, activeMs, notes: new Set(), blocked: new Map(), userControl: false, heldSteps: [], newComputer, stopping: null, finished: null,
+      run, config, phase: 'starting', hidden: [], apiKeys: new Map(), secrets: [], placeholders: new Map(), egress: null, container: null, worker: null,
+      timer: null, runningSince: null, activeMs, notes: new Set(), blocked: new Map(), userControl: false, heldSteps: [], wake: null, newComputer, stopping: null, finished: null,
       gatekeeper: this.gatekeeperFor(run, config, []),
     }
     this.active.set(run.id, active)
@@ -295,11 +304,32 @@ export class RunManager {
     const text = (template: string) => render(template, scope, active.placeholders)
     if (step.type === 'condition' || step.type === 'loop') return decide(step, position)
     if (step.type === 'approval') {
-      const answer = active.gatekeeper.step(step.id, text(step.message))
-      if (answer === 'approved') return succeeded('approved')
-      if (answer === 'denied') await this.finish(active, 'stopped', `You said no at ${step.id}`)
+      const { status } = active.gatekeeper.step('step', step.id, text(step.message))
+      if (status === 'approved') return succeeded('approved')
+      if (status === 'denied') await this.finish(active, 'stopped', `You said no at ${step.id}`)
       else this.pause(active, null)
       return 'later'
+    }
+    if (step.type === 'question') {
+      const { status, answer } = active.gatekeeper.step('question', step.id, text(step.question))
+      if (status === 'approved') return succeeded(answer)
+      if (status === 'denied') await this.finish(active, 'stopped', `You did not answer ${step.id}`)
+      else this.pause(active, null)
+      return 'later'
+    }
+    if (step.type === 'message') {
+      const message = text(step.text)
+      if (step.notify) this.deps.notify?.(active.config.name, redactText(message, active.hidden))
+      return succeeded(message)
+    }
+    if (step.type === 'pick') return pick(text(step.source), step.path)
+    if (step.type === 'wait') return this.wait(active, step.minutes)
+    if (step.type === 'memory') {
+      try {
+        return succeeded(this.memory(active, step.action, text(step.key), text(step.value)) ?? '')
+      } catch (error) {
+        return failed(errorMessage(error))
+      }
     }
     if (step.type === 'handoff' && position.childRunId) return this.handoffResult(position.childRunId)
 
@@ -307,7 +337,7 @@ export class RunManager {
     const container = active.container ?? ''
     switch (step.type) {
       case 'agent':
-        await this.startAgent(active, text(step.prompt), resume)
+        await this.startAgent(active, text(step.prompt), resume, step.model)
         return 'later'
       case 'handoff':
         return this.handOff(active, container, step.id, step.bot, text(step.task), step.files.map(text))
@@ -356,6 +386,33 @@ export class RunManager {
     }
   }
 
+  private async wait(active: ActiveRun, minutes: number): Promise<StepResult | 'later'> {
+    this.stopClock(active)
+    await new Promise<void>((resolve) => {
+      const timer = setTimeout(resolve, minutes * 60_000)
+      active.wake = () => {
+        clearTimeout(timer)
+        resolve()
+      }
+    })
+    active.wake = null
+    if (active.finished) return 'later'
+    this.startClock(active)
+    return succeeded(`Waited ${minutes} minutes`)
+  }
+
+  /** Null means there is no such memory. Values are redacted, so a secret cannot be kept this way. */
+  private memory({ run, hidden }: ActiveRun, action: 'remember' | 'recall' | 'forget', key: string, value: string): string | null {
+    const { store } = this.deps
+    const name = redactText(key, hidden)
+    if (!name.trim() || name.length > 200) throw new Error('The name of a memory must have 1 to 200 characters')
+    if (value.length > 50_000) throw new Error('A memory can hold at most 50,000 characters')
+    if (action === 'recall') return store.recall(run.botId, name)
+    if (action === 'forget') store.forget(run.botId, name)
+    else store.remember(run.botId, name, redactText(value, hidden))
+    return action === 'forget' ? `Forgot ${name}` : value
+  }
+
   /** Runs a step's command in the container, logged like an agent's tool call. */
   private async execStep(
     active: ActiveRun, container: string, name: string, input: object, { command, stdin }: ContainerCommand,
@@ -398,7 +455,7 @@ export class RunManager {
       })
       if (active.finished) return 'later'
       const attached = copied.length > 0 ? `\n\nAttached files:\n${copied.map((path) => `- ${path}`).join('\n')}` : ''
-      const child = this.start(bot, task + attached, active.run.id)
+      const child = this.start(bot, task + attached, { parentRunId: active.run.id, trigger: 'handoff' })
       this.record(active, { type: 'handoff.started', stepId, botId: bot.id, botName: name, childRunId: child.id, files: copied })
     } catch (error) {
       return failed(errorMessage(error))
@@ -423,11 +480,9 @@ export class RunManager {
   }
 
   /** Starts an agent worker on a task, optionally continuing from a pause. */
-  private async startAgent(active: ActiveRun, task: string, resume: PausedState | null): Promise<void> {
+  private async startAgent(active: ActiveRun, task: string, resume: PausedState | null, only?: ModelRef): Promise<void> {
     const { store } = this.deps
     const { config, run } = active
-    const provider = store.getProvider(config.model.providerId)
-    if (!provider) throw new Error("This bot's provider no longer exists")
     if (!(await this.ensureComputer(active))) return
 
     const remaining = this.remainingLimits(active)
@@ -449,20 +504,35 @@ export class RunManager {
       container,
       task,
       instructions: config.instructions,
-      briefing: writeBriefing(config, active.secrets, store.runApprovals(run.id), active.newComputer),
-      model: { baseUrl: provider.baseUrl, api: provider.api, apiKey: active.apiKey, modelId: config.model.modelId },
+      briefing: writeBriefing(config, active.secrets, store.runApprovals(run.id), active.newComputer, store.listMemories(run.botId).map(({ key }) => key)),
+      models: this.workerModels(active, only),
       limits: { maxTurns: remaining.turns, maxTokens: remaining.tokens },
       resume,
       tools: TOOL_NAMES.filter((name) => config.policy[name] !== 'deny'),
     })
   }
 
+  private workerModels({ config, apiKeys }: ActiveRun, only?: ModelRef): WorkerStart['models'] {
+    const connect = ({ providerId, modelId }: ModelRef, use = ''): WorkerModel => {
+      const provider = this.deps.store.getProvider(providerId)
+      if (!provider) throw new Error('A provider this bot uses no longer exists')
+      return { baseUrl: provider.baseUrl, api: provider.api, apiKey: apiKeys.get(providerId) ?? null, modelId, use }
+    }
+    if (only) return { strategy: 'single', candidates: [connect(only)], classifier: null }
+    const { strategy, others, use, classifier } = config.routing
+    return {
+      strategy,
+      candidates: [connect(config.model, use), ...(strategy === 'single' ? [] : others.map((other) => connect(other, other.use)))],
+      classifier: strategy === 'classifier' && classifier ? connect(classifier) : null,
+    }
+  }
+
   private async startComputer(active: ActiveRun): Promise<void> {
     const { sandbox, startEgress = EgressProxy.start } = this.deps
     const { config, run } = active
-    active.apiKey = await this.deps.apiKeyFor(config.model.providerId)
+    for (const { providerId } of modelsOf(config)) active.apiKeys.set(providerId, await this.deps.apiKeyFor(providerId))
     active.secrets = await this.deps.secretsFor(config.secrets)
-    active.hidden = [...active.secrets.map(({ value }) => value), ...(active.apiKey ? [active.apiKey] : [])]
+    active.hidden = [...active.secrets.map(({ value }) => value), ...[...active.apiKeys.values()].filter((key) => key !== null)]
     active.gatekeeper = this.gatekeeperFor(run, config, active.secrets.flatMap(({ hosts }) => hosts))
 
     const placed = withPlaceholders(active.secrets)
@@ -518,6 +588,7 @@ export class RunManager {
         }
         case 'gate': {
           const step = () => {
+            if (message.request.kind === 'model' && this.overBudget(active)) return void this.finish(active, 'limit', 'Reached the cost limit')
             const verdict = active.gatekeeper.gate(redactDeep(message.request, active.hidden))
             worker.send({ type: 'verdict', id: message.id, verdict })
           }
@@ -525,9 +596,9 @@ export class RunManager {
           else step()
           return
         }
-        case 'artifact':
-          return void this.saveArtifact(active, message.path).catch((error: unknown) => `Not saved. ${errorMessage(error)}`).then((text) => {
-            if (active.worker === worker) worker.send({ type: 'artifact', id: message.id, message: text })
+        case 'host':
+          return void this.answerHost(active, message.request).catch((error: unknown) => `That did not work. ${errorMessage(error)}`).then((text) => {
+            if (active.worker === worker) worker.send({ type: 'host', id: message.id, message: text })
           })
         case 'paused':
           return this.pause(active, message.state)
@@ -540,8 +611,31 @@ export class RunManager {
     }
   }
 
-  /** Fills in what only the main process knows: the stored screenshot and notes for the model. */
+  private async answerHost(active: ActiveRun, request: HostRequest): Promise<string> {
+    if (request.kind === 'artifact') return this.saveArtifact(active, request.path)
+    const value = this.memory(active, request.action, request.key, request.value)
+    if (request.action === 'remember') return `Remembered ${request.key}`
+    return value ?? `There is no memory called ${request.key}`
+  }
+
+  private overBudget({ run, config }: ActiveRun): boolean {
+    const { maxCostUsd } = config.limits
+    if (maxCostUsd === null) return false
+    const spent = this.deps.store.runEvents(run.id).reduce((sum, { event }) => sum + (event.type === 'model.result' ? (event.costUsd ?? 0) : 0), 0)
+    return spent >= maxCostUsd
+  }
+
+  /** The same model name can come from two providers, so the higher price counts. */
+  private priceOf(config: BotConfig, modelId: string, usage: { inputTokens: number; outputTokens: number }): number | null {
+    const costs = modelsOf(config)
+      .filter((model) => model.modelId === modelId)
+      .flatMap((model) => costOf(usage, this.deps.store.modelInfo(model)) ?? [])
+    return costs.length > 0 ? Math.max(...costs) : null
+  }
+
+  /** Fills in what only the main process knows: the cost, the stored screenshot, and notes for the model. */
   private complete(active: ActiveRun, event: WorkerEvent, image: string | undefined): WorkerEvent {
+    if (event.type === 'model.result') return { ...event, costUsd: event.usage && this.priceOf(active.config, event.modelId, event.usage) }
     if (event.type !== 'tool.result') return event
     const reasons = Map.groupBy(active.blocked, ([, reason]) => reason)
     const blocked = [...reasons].map(([reason, sites]) => `Blocked ${sites.map(([host]) => host).join(', ')}: ${reason}`)
@@ -666,6 +760,7 @@ export class RunManager {
 
   private async tearDown(active: ActiveRun, status: RunStatus, reason: string | null): Promise<void> {
     this.stopClock(active)
+    active.wake?.()
     active.worker?.kill()
     let finalReason = reason === null ? null : redactText(reason, active.hidden)
     try {

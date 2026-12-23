@@ -1,8 +1,9 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { DatabaseSync } from 'node:sqlite'
 import { BotConfig, type Bot } from '../shared/bot.ts'
-import { AuditEvent, RunStatus, type AuditRecord, type Run, type VerifyResult } from '../shared/events.ts'
+import { AuditEvent, RunStatus, type AuditRecord, type Memory, type Run, type VerifyResult } from '../shared/events.ts'
 import { ApprovalStatus, ApprovalSubject, type Approval } from '../shared/policy.ts'
+import { ModelInfo, type ModelRef } from '../shared/model.ts'
 import type { Provider } from '../shared/provider.ts'
 import type { Secret } from '../shared/secret.ts'
 
@@ -23,6 +24,15 @@ const SCHEMA = `
   ) STRICT;
   CREATE INDEX IF NOT EXISTS approvals_run ON approvals (run_id);
   CREATE TABLE IF NOT EXISTS paused_runs (run_id TEXT PRIMARY KEY, state TEXT NOT NULL, active_ms INTEGER NOT NULL) STRICT;
+  CREATE TABLE IF NOT EXISTS memories (
+    bot_id TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL, updated_at TEXT NOT NULL, PRIMARY KEY (bot_id, key)
+  ) STRICT;
+  CREATE TABLE IF NOT EXISTS models (
+    provider_id TEXT NOT NULL, model_id TEXT NOT NULL, info TEXT NOT NULL, PRIMARY KEY (provider_id, model_id)
+  ) STRICT;
+  CREATE TABLE IF NOT EXISTS prices (
+    provider_id TEXT NOT NULL, model_id TEXT NOT NULL, input REAL NOT NULL, output REAL NOT NULL, PRIMARY KEY (provider_id, model_id)
+  ) STRICT;
   CREATE TABLE IF NOT EXISTS audit (
     seq INTEGER PRIMARY KEY, run_id TEXT, ts TEXT NOT NULL, event TEXT NOT NULL, hash TEXT NOT NULL
   ) STRICT;
@@ -37,6 +47,8 @@ const SCHEMA = `
     BEGIN SELECT RAISE(ABORT, 'audit log is append-only'); END;
 `
 
+const MAX_MEMORIES = 500
+
 type Row = Record<string, unknown>
 type StoredProvider = Omit<Provider, 'id' | 'hasKey'> & { keyEnc: Uint8Array | null }
 
@@ -47,8 +59,14 @@ export class Store {
     this.db = new DatabaseSync(path)
     this.db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;')
     this.db.exec(SCHEMA)
-    const columns = this.db.prepare("SELECT name FROM pragma_table_info('runs')").all()
-    if (!columns.some(({ name }) => name === 'parent_run_id')) this.db.exec('ALTER TABLE runs ADD COLUMN parent_run_id TEXT')
+    this.addColumn('runs', 'parent_run_id')
+    this.addColumn('approvals', 'answer')
+  }
+
+  /** For databases made before the column existed. */
+  private addColumn(table: 'runs' | 'approvals', column: string): void {
+    const columns = this.db.prepare('SELECT name FROM pragma_table_info(?)').all(table)
+    if (!columns.some(({ name }) => name === column)) this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} TEXT`)
   }
 
   close(): void {
@@ -107,6 +125,7 @@ export class Store {
   deleteBot(id: string): void {
     this.transaction(() => {
       this.db.prepare('DELETE FROM bots WHERE id = ?').run(id)
+      this.db.prepare('DELETE FROM memories WHERE bot_id = ?').run(id)
       this.append(null, change('bot', id, 'deleted', null))
     })
   }
@@ -141,6 +160,7 @@ export class Store {
 
   deleteProvider(id: string): void {
     this.transaction(() => {
+      for (const table of ['models', 'prices']) this.db.prepare(`DELETE FROM ${table} WHERE provider_id = ?`).run(id)
       this.db.prepare('DELETE FROM providers WHERE id = ?').run(id)
       this.append(null, change('provider', id, 'deleted', null))
     })
@@ -182,9 +202,9 @@ export class Store {
   }
 
   createApproval(runId: string, subject: ApprovalSubject): Approval {
-    const approval: Approval = { id: shortId(), runId, subject, status: 'pending', createdAt: new Date().toISOString() }
+    const approval: Approval = { id: shortId(), runId, subject, status: 'pending', answer: null, createdAt: new Date().toISOString() }
     this.db
-      .prepare('INSERT INTO approvals VALUES (?, ?, ?, ?, ?)')
+      .prepare('INSERT INTO approvals (id, run_id, subject, status, created_at) VALUES (?, ?, ?, ?, ?)')
       .run(approval.id, runId, JSON.stringify(subject), approval.status, approval.createdAt)
     return approval
   }
@@ -196,6 +216,63 @@ export class Store {
 
   setApprovalStatus(id: string, status: ApprovalStatus): void {
     this.db.prepare('UPDATE approvals SET status = ? WHERE id = ?').run(status, id)
+  }
+
+  setApprovalAnswer(id: string, answer: string): void {
+    this.db.prepare('UPDATE approvals SET answer = ? WHERE id = ?').run(answer, id)
+  }
+
+  listMemories(botId: string): Memory[] {
+    return this.db
+      .prepare('SELECT * FROM memories WHERE bot_id = ? ORDER BY key')
+      .all(botId)
+      .map((row) => ({ key: String(row['key']), value: String(row['value']), updatedAt: String(row['updated_at']) }))
+  }
+
+  recall(botId: string, key: string): string | null {
+    const row = this.db.prepare('SELECT value FROM memories WHERE bot_id = ? AND key = ?').get(botId, key)
+    return row ? String(row['value']) : null
+  }
+
+  remember(botId: string, key: string, value: string): void {
+    const count = Number(this.db.prepare('SELECT count(*) AS n FROM memories WHERE bot_id = ? AND key != ?').get(botId, key)?.['n'])
+    if (count >= MAX_MEMORIES) throw new Error(`This bot already has ${MAX_MEMORIES} memories. Forget some first.`)
+    this.db
+      .prepare('INSERT INTO memories VALUES (?, ?, ?, ?) ON CONFLICT (bot_id, key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at')
+      .run(botId, key, value, new Date().toISOString())
+  }
+
+  forget(botId: string, key: string): void {
+    this.db.prepare('DELETE FROM memories WHERE bot_id = ? AND key = ?').run(botId, key)
+  }
+
+  /** Remembers what a provider says about its models, for costs and checks. */
+  saveModels(providerId: string, models: ModelInfo[]): void {
+    this.transaction(() => {
+      this.db.prepare('DELETE FROM models WHERE provider_id = ?').run(providerId)
+      const insert = this.db.prepare('INSERT OR REPLACE INTO models VALUES (?, ?, ?)')
+      for (const info of models) insert.run(providerId, info.id, JSON.stringify(info))
+    })
+  }
+
+  hasModels(providerId: string): boolean {
+    return this.db.prepare('SELECT 1 FROM models WHERE provider_id = ? LIMIT 1').get(providerId) !== undefined
+  }
+
+  /** What is known about a model. A price the user entered wins over the provider's. */
+  modelInfo({ providerId, modelId }: ModelRef): ModelInfo | null {
+    const row = this.db.prepare('SELECT info FROM models WHERE provider_id = ? AND model_id = ?').get(providerId, modelId)
+    const price = this.db.prepare('SELECT input, output FROM prices WHERE provider_id = ? AND model_id = ?').get(providerId, modelId)
+    if (!row && !price) return null
+    const known = row ? ModelInfo.parse(JSON.parse(String(row['info']))) : { id: modelId, inputPrice: null, outputPrice: null, vision: null, tools: null }
+    return price ? { ...known, inputPrice: Number(price['input']), outputPrice: Number(price['output']) } : known
+  }
+
+  setPrice({ providerId, modelId }: ModelRef, input: number, output: number): void {
+    this.transaction(() => {
+      this.db.prepare('INSERT OR REPLACE INTO prices VALUES (?, ?, ?, ?)').run(providerId, modelId, input, output)
+      this.append(null, change('price', `${providerId}/${modelId}`, 'updated', { input, output }))
+    })
   }
 
   /** Newest first. */
@@ -371,6 +448,7 @@ const toApproval = (row: Row): Approval => ({
   runId: String(row['run_id']),
   subject: ApprovalSubject.parse(JSON.parse(String(row['subject']))),
   status: ApprovalStatus.parse(row['status']),
+  answer: row['answer'] === null ? null : String(row['answer']),
   createdAt: String(row['created_at']),
 })
 

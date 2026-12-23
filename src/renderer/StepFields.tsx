@@ -1,5 +1,7 @@
 import { useState } from 'react'
 import { type Step, type Workflow } from '../shared/workflow.ts'
+import type { Provider } from '../shared/provider.ts'
+import { ModelChoice } from './ModelFields.tsx'
 import { STEP_LABELS, tryRename } from './steps.ts'
 import { ErrorNote, Field, NumberField } from './ui.tsx'
 
@@ -8,6 +10,7 @@ type Props = {
   workflow: Workflow
   secrets: string[]
   botNames: string[]
+  providers: Provider[]
   onChange: (step: Step) => void
   onRenamed: (workflow: Workflow, id: string) => void
   onDelete: () => void
@@ -15,7 +18,7 @@ type Props = {
 
 const OUTPUTS: Partial<Record<Step['type'], string[]>> = { shell: ['output', 'exitCode'], http: ['output', 'status'] }
 
-export function StepFields({ step, workflow, secrets, botNames, onChange, onRenamed, onDelete }: Props) {
+export function StepFields({ step, workflow, secrets, botNames, providers, onChange, onRenamed, onDelete }: Props) {
   const [name, setName] = useState(step.id)
   const [error, setError] = useState<string | null>(null)
   const rename = () => {
@@ -41,7 +44,7 @@ export function StepFields({ step, workflow, secrets, botNames, onChange, onRena
         <input value={name} onChange={(event) => setName(event.target.value)} onBlur={rename} onKeyDown={(event) => event.key === 'Enter' && rename()} />
       </Field>
       <ErrorNote message={error} />
-      <Details step={step} botNames={botNames} onChange={onChange} />
+      <Details step={step} botNames={botNames} providers={providers} onChange={onChange} />
       <p className="hint">
         {plain ? 'Values you can test: ' : 'Values you can use: '}
         {values.map((value) => (
@@ -56,10 +59,26 @@ export function StepFields({ step, workflow, secrets, botNames, onChange, onRena
   )
 }
 
-function Details({ step, botNames, onChange }: Pick<Props, 'step' | 'botNames' | 'onChange'>) {
+function Details({ step, botNames, providers, onChange }: Pick<Props, 'step' | 'botNames' | 'providers' | 'onChange'>) {
   switch (step.type) {
     case 'agent':
-      return <TextField label="Prompt" rows={9} value={step.prompt} onChange={(prompt) => onChange({ ...step, prompt })} />
+      return (
+        <>
+          <TextField label="Prompt" rows={9} value={step.prompt} onChange={(prompt) => onChange({ ...step, prompt })} />
+          <label className="check">
+            <input
+              type="checkbox"
+              checked={step.model !== undefined}
+              onChange={(event) => {
+                const { id, type, prompt, position } = step
+                onChange({ id, type, prompt, ...(position && { position }), ...(event.target.checked && { model: { providerId: providers[0]?.id ?? '', modelId: '' } }) })
+              }}
+            />
+            Use a different model for this step
+          </label>
+          {step.model && <ModelChoice label="Step model" providers={providers} value={step.model} onChange={(model) => onChange({ ...step, model })} />}
+        </>
+      )
     case 'shell':
       return (
         <>
@@ -118,6 +137,50 @@ function Details({ step, botNames, onChange }: Pick<Props, 'step' | 'botNames' |
             <input value={step.path} onChange={(event) => onChange({ ...step, path: event.target.value })} />
           </Field>
           {step.action === 'write' && <TextField label="Content" rows={6} value={step.content} onChange={(content) => onChange({ ...step, content })} />}
+        </>
+      )
+    case 'message':
+      return (
+        <>
+          <TextField label="Message" rows={7} value={step.text} onChange={(text) => onChange({ ...step, text })} />
+          <label className="check">
+            <input type="checkbox" checked={step.notify} onChange={(event) => onChange({ ...step, notify: event.target.checked })} />
+            Also show a desktop notification
+          </label>
+        </>
+      )
+    case 'question':
+      return <TextField label="Question for you" rows={4} value={step.question} onChange={(question) => onChange({ ...step, question })} />
+    case 'memory':
+      return (
+        <>
+          <Field label="Action">
+            <select value={step.action} onChange={(event) => onChange({ ...step, action: event.target.value as typeof step.action })}>
+              <option value="remember">Remember</option>
+              <option value="recall">Recall</option>
+              <option value="forget">Forget</option>
+            </select>
+          </Field>
+          <Field label="Name of the memory" hint={step.action === 'recall' ? 'Gives an empty value if there is none' : undefined}>
+            <input value={step.key} onChange={(event) => onChange({ ...step, key: event.target.value })} />
+          </Field>
+          {step.action === 'remember' && <TextField label="Value" rows={5} value={step.value} onChange={(value) => onChange({ ...step, value })} />}
+        </>
+      )
+    case 'wait':
+      return (
+        <>
+          <NumberField label="Minutes" value={step.minutes} step={1} onChange={(minutes) => onChange({ ...step, minutes })} />
+          <p className="hint">Does not count towards the time limit. Closing Mithril while a run waits stops the run.</p>
+        </>
+      )
+    case 'pick':
+      return (
+        <>
+          <TextField label="JSON" rows={3} value={step.source} onChange={(source) => onChange({ ...step, source })} />
+          <Field label="Which value" hint="Like items[0].name. Blank for everything.">
+            <input value={step.path} onChange={(event) => onChange({ ...step, path: event.target.value })} />
+          </Field>
         </>
       )
     case 'handoff':
