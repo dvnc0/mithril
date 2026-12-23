@@ -14,7 +14,7 @@
     "allowImportingTsExtensions": true,
     "skipLibCheck": true,
     "noEmit": true,
-    "types": ["node", "vite/client"]
+    "types": ["node", "vite/client", "electron-vite/node"]
   },
   "include": ["src", "tests", "*.config.ts"]
 }

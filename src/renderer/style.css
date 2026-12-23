@@ -23,7 +23,8 @@ h2 { font-size: 13px; font-weight: 600; color: var(--muted); }
 
 .app { display: grid; grid-template-columns: 220px minmax(0, 1fr); height: 100%; }
 aside { background: var(--panel); border-right: 1px solid var(--line); padding: 16px 10px; display: flex; flex-direction: column; gap: 14px; min-height: 0; }
-.brand { font-size: 17px; font-weight: 650; color: var(--accent); padding: 0 10px; }
+.brand { font-size: 17px; font-weight: 650; color: var(--accent); padding: 0 10px; display: flex; align-items: center; gap: 9px; }
+.brand img { width: 26px; height: 26px; }
 .side-head { display: flex; gap: 6px; align-items: center; padding-left: 10px; }
 aside nav { display: flex; flex-direction: column; gap: 2px; overflow-y: auto; }
 aside nav button { display: flex; align-items: center; gap: 8px; width: 100%; text-align: left; background: none; border-color: transparent; }

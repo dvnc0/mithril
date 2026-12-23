@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import type { Bot } from '../shared/bot.ts'
 import type { Run, VerifyResult } from '../shared/events.ts'
 import type { SystemStatus } from '../shared/ipc.ts'
+import logo from '../../resources/icon.svg'
 import type { McpServer } from '../shared/mcp.ts'
 import type { Approval } from '../shared/policy.ts'
 import type { Provider } from '../shared/provider.ts'
@@ -77,7 +78,10 @@ export function App() {
     <OpenRun value={(runId) => setView({ page: 'runs', runId })}>
     <div className="app">
       <aside>
-        <div className="brand">Mithril</div>
+        <div className="brand">
+          <img src={logo} alt="" />
+          Mithril
+        </div>
         <div className="side-head">
           <h2>Bots</h2>
           <span className="spacer" />
