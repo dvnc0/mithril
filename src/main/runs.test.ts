@@ -1,12 +1,15 @@
 import { afterEach, beforeEach, expect, test, vi } from 'vitest'
 import type { SandboxRuntime } from '../sandbox/runtime.ts'
-import { defaultBot, type Bot } from '../shared/bot.ts'
+import type { EgressPolicy, EgressProxy } from '../egress/proxy.ts'
+import { defaultBot, type Bot, type BotConfig } from '../shared/bot.ts'
 import type { Run } from '../shared/events.ts'
 import type { ToWorker } from '../shared/worker.ts'
 import { RunManager, type SpawnWorker } from './runs.ts'
 import { Store } from './store.ts'
 
 const KEY = 'sk-canary-123456'
+const SECRET = 'secret "canary" 789'
+const STATE = { snapshot: { messages: [] }, interruptIds: ['i1'] }
 
 let store: Store
 let bot: Bot
@@ -17,6 +20,8 @@ let killed: number
 let sandbox: { [K in keyof SandboxRuntime]: SandboxRuntime[K] }
 let published: string[]
 let runs: RunManager
+let policy: EgressPolicy
+let manager: () => RunManager
 
 beforeEach(() => {
   store = new Store(':memory:')
@@ -41,9 +46,21 @@ beforeEach(() => {
     exit = onExit
     return { send: (message) => sent.push(message), kill: () => (killed += 1) }
   }
-  runs = new RunManager({
-    store, sandbox, spawnWorker, apiKeyFor: async () => KEY, publish: (update) => published.push(JSON.stringify(update)),
-  })
+  manager = () =>
+    new RunManager({
+      store,
+      sandbox,
+      spawnWorker,
+      apiKeyFor: async () => KEY,
+      secretsFor: async (names) => names.map((name) => ({ name, hosts: ['api.bound.dev'], value: SECRET })),
+      startEgress: async (options) => {
+        policy = options.policy
+        return { close: async () => {} } as EgressProxy
+      },
+      egressRoot: '/nowhere',
+      publish: (update) => published.push(JSON.stringify(update)),
+    })
+  runs = manager()
 })
 afterEach(() => {
   vi.useRealTimers()
@@ -61,7 +78,7 @@ test('an event is logged before the worker is allowed to continue', async () => 
   const run = await started()
   emit({ type: 'audit', id: 7, event: { type: 'tool.call', toolUseId: 't', name: 'shell', input: { command: 'ls' } } })
   expect(store.runEvents(run.id).at(-1)?.event.type).toBe('tool.call')
-  expect(sent.at(-1)).toEqual({ type: 'ack', id: 7 })
+  expect(sent.at(-1)).toMatchObject({ type: 'logged', id: 7 })
 })
 
 test('a run that cannot be logged is stopped and never acknowledged', async () => {
@@ -71,7 +88,7 @@ test('a run that cannot be logged is stopped and never acknowledged', async () =
   })
   emit({ type: 'audit', id: 1, event: { type: 'model.call', modelId: 'm' } })
   await vi.waitFor(() => expect(statusOf(run)).toBe('failed'))
-  expect(sent.filter(({ type }) => type === 'ack')).toEqual([])
+  expect(sent.filter(({ type }) => type === 'logged')).toEqual([])
   expect(killed).toBe(1)
   expect(sandbox.stop).toHaveBeenCalledWith('box')
 })
@@ -97,11 +114,12 @@ test('stopping kills the worker and the computer, and finishes once', async () =
 })
 
 test('stopping while the computer is starting still shuts it down', async () => {
-  let ready: (name: string) => void = () => {}
+  let ready: ((name: string) => void) | null = null
   sandbox.start = () => new Promise((resolve) => (ready = resolve))
   const run = runs.start(bot, 'task')
+  await vi.waitFor(() => expect(ready).not.toBeNull())
   await runs.stop(run.id)
-  ready('box')
+  ready!('box')
   await runs.stopAll()
   expect(statusOf(run)).toBe('stopped')
   expect(sandbox.stop).toHaveBeenCalledWith('box')
@@ -134,4 +152,132 @@ test('runs left open by a crash are marked interrupted', () => {
   const run = store.createRun(bot, 'task')
   runs.recover()
   expect(statusOf(run)).toBe('interrupted')
+})
+
+const configure = (patch: Partial<BotConfig>) => {
+  bot = store.saveBot(bot.id, { ...bot.config, ...patch })
+}
+const ASK_SHELL = { shell: 'ask', 'network.newDomain': 'ask', 'secrets.use': 'ask' } as const
+const toolGate = (id: number, command = 'deploy') => ({
+  type: 'gate', id, request: { kind: 'tool', toolUseId: 'call_0', name: 'shell', input: { command } },
+})
+const verdict = () => {
+  const message = sent.at(-1)
+  return message?.type === 'verdict' ? message.verdict.verdict : null
+}
+const approveAll = (on: RunManager, approved = true) => {
+  for (const { id } of store.pendingApprovals()) on.decide(id, approved)
+}
+
+test('a command that needs approval pauses the run, then runs exactly once', async () => {
+  configure({ policy: ASK_SHELL })
+  const run = await started()
+  emit(toolGate(1))
+  expect(verdict()).toBe('pause')
+  emit({ type: 'paused', state: STATE })
+  expect(statusOf(run)).toBe('waiting')
+  expect(sandbox.stop).not.toHaveBeenCalled()
+  expect(() => runs.start(bot, 'again')).toThrow(/waiting for you/)
+
+  approveAll(runs)
+  await vi.waitFor(() => expect(sent.at(-1)).toMatchObject({ type: 'start', resume: STATE }))
+  expect(sandbox.start).toHaveBeenCalledTimes(1)
+  emit(toolGate(1, 'something else'))
+  expect(verdict()).toBe('pause')
+  emit(toolGate(2))
+  expect(verdict()).toBe('proceed')
+  emit(toolGate(3))
+  expect(verdict()).toBe('pause')
+})
+
+test('an approval outlives the app: another instance resumes on a new computer', async () => {
+  configure({ policy: ASK_SHELL })
+  const run = await started()
+  emit(toolGate(1))
+  emit({ type: 'paused', state: STATE })
+  await runs.stopAll()
+  expect(sandbox.stop).toHaveBeenCalledWith('box')
+  expect(statusOf(run)).toBe('waiting')
+
+  const reopened = manager()
+  reopened.recover()
+  expect(statusOf(run)).toBe('waiting')
+  configure({ policy: { ...ASK_SHELL, shell: 'deny' } })
+  approveAll(reopened)
+  await vi.waitFor(() => expect(sent.at(-1)).toMatchObject({ type: 'start', resume: STATE, briefing: expect.stringContaining('restarted') }))
+  emit(toolGate(2))
+  expect(verdict()).toBe('proceed')
+  emit({ type: 'done', status: 'completed', reason: null })
+  await vi.waitFor(() => expect(statusOf(run)).toBe('completed'))
+  expect(store.getPausedRun(run.id)).toBeNull()
+  expect(store.verify().ok).toBe(true)
+})
+
+test('a waiting run can be stopped, with or without a restart', async () => {
+  configure({ policy: ASK_SHELL })
+  for (const restart of [false, true]) {
+    sent = []
+    const run = await started()
+    emit(toolGate(1))
+    emit({ type: 'paused', state: STATE })
+    if (restart) {
+      await runs.stopAll()
+      runs = manager()
+    }
+    await runs.stop(run.id)
+    expect(statusOf(run)).toBe('stopped')
+    expect(store.pendingApprovals()).toEqual([])
+  }
+})
+
+test('an unlisted site is blocked, explained to the model, and allowed once approved', async () => {
+  configure({ network: { allow: ['listed.dev'] } })
+  const run = await started()
+  expect(policy.network('listed.dev')).toEqual({ allow: true })
+  const blocked = policy.network('new.dev')
+  expect(blocked.allow).toBe(false)
+  policy.network('new.dev')
+  expect(store.pendingApprovals()).toHaveLength(1)
+  policy.logRequest({ host: 'new.dev', method: 'CONNECT', path: null }, blocked)
+
+  emit({ type: 'audit', id: 1, event: { type: 'tool.result', toolUseId: 't', name: 'shell', status: 'success', output: 'failed', durationMs: 1 } })
+  expect(sent.at(-1)).toMatchObject({ event: { output: expect.stringContaining('[Mithril blocked new.dev') } })
+  emit({ type: 'gate', id: 2, request: { kind: 'model' } })
+  expect(verdict()).toBe('pause')
+  emit({ type: 'paused', state: STATE })
+  approveAll(runs)
+  await vi.waitFor(() => expect(sent.at(-1)).toMatchObject({ briefing: expect.stringContaining('approved access to new.dev') }))
+  expect(policy.network('new.dev')).toEqual({ allow: true })
+  expect(policy.network('sub.new.dev').allow).toBe(false)
+  expect(statusOf(run)).toBe('running')
+})
+
+test('a denial sticks for the rest of the run', async () => {
+  await started()
+  policy.network('new.dev')
+  approveAll(runs, false)
+  expect(policy.network('new.dev')).toEqual({ allow: false, reason: 'the user denied access to new.dev' })
+  expect(store.pendingApprovals()).toEqual([])
+})
+
+test('secret values never reach the container, the model, the log, or the UI', async () => {
+  configure({ secrets: ['API_TOKEN'] })
+  const run = await started()
+  expect(JSON.stringify(vi.mocked(sandbox.start).mock.calls)).toMatch(/"API_TOKEN":"mst_[0-9a-f]{32}"/)
+  emit({ type: 'audit', id: 1, event: { type: 'tool.result', toolUseId: 't', name: 'shell', status: 'success', output: `got ${SECRET}`, durationMs: 1 } })
+  emit({ type: 'delta', delta: { kind: 'text', text: SECRET } })
+  emit({ type: 'paused', state: { ...STATE, snapshot: { text: SECRET } } })
+  const everything = [vi.mocked(sandbox.start).mock.calls, sent, published.map((text) => JSON.parse(text)), store.runEvents(run.id), store.getPausedRun(run.id)]
+  expect(JSON.stringify(everything)).not.toContain(JSON.stringify(SECRET).slice(1, -1))
+})
+
+test('time and token limits carry across a pause', async () => {
+  configure({ policy: ASK_SHELL, limits: { ...bot.config.limits, maxTokens: 1000 } })
+  const run = await started()
+  const usage = { inputTokens: 900, outputTokens: 100, totalTokens: 1000 }
+  emit({ type: 'audit', id: 1, event: { type: 'model.result', text: '', stopReason: 'toolUse', usage, durationMs: 1, error: null } })
+  emit(toolGate(2))
+  emit({ type: 'paused', state: STATE })
+  approveAll(runs)
+  await vi.waitFor(() => expect(statusOf(run)).toBe('limit'))
 })

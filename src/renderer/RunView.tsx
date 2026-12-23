@@ -1,10 +1,11 @@
 import { useEffect, useState } from 'react'
 import type { AuditRecord, Run } from '../shared/events.ts'
+import type { Approval } from '../shared/policy.ts'
 import { call, onRunUpdate } from './api.ts'
-import { NO_LIVE_TEXT, Timeline, type LiveText } from './Timeline.tsx'
+import { describeInput, NO_LIVE_TEXT, Timeline, type LiveText } from './Timeline.tsx'
 import { ErrorNote, StatusBadge, useAction } from './ui.tsx'
 
-export function RunView({ run }: { run: Run }) {
+export function RunView({ run, approvals }: { run: Run; approvals: Approval[] }) {
   const [records, setRecords] = useState<AuditRecord[]>([])
   const [live, setLive] = useState<LiveText>(NO_LIVE_TEXT)
   const { busy, error, run: act } = useAction()
@@ -51,7 +52,7 @@ export function RunView({ run }: { run: Run }) {
       <div className="run-bar">
         <StatusBadge status={run.status} />
         <span className="hint">{new Date(run.startedAt).toLocaleString()}</span>
-        {run.status === 'running' && (
+        {(run.status === 'running' || run.status === 'waiting') && (
           <button
             className="danger"
             disabled={busy}
@@ -63,6 +64,50 @@ export function RunView({ run }: { run: Run }) {
       </div>
       <ErrorNote message={error} />
       <Timeline records={records} live={live} />
+      {approvals
+        .filter((approval) => approval.runId === run.id)
+        .map((approval) => (
+          <ApprovalCard key={approval.id} approval={approval} />
+        ))}
     </div>
+  )
+}
+
+function ApprovalCard({ approval }: { approval: Approval }) {
+  const { busy, error, run: act } = useAction()
+  const { subject } = approval
+  const decide = (approved: boolean) => act(async () => void (await call('approvals:decide', { id: approval.id, approved })))
+  return (
+    <section className="approval" aria-label="Approval needed">
+      <div className="approval-text">
+        {subject.kind === 'tool' && (
+          <>
+            <strong>Run this command?</strong>
+            <pre>{describeInput(subject.input)}</pre>
+          </>
+        )}
+        {subject.kind === 'network' && (
+          <>
+            <strong>Let this bot reach {subject.host}?</strong>
+            <span className="hint">Applies to the rest of this run. The bot could send anything on its computer there.</span>
+          </>
+        )}
+        {subject.kind === 'secret' && (
+          <>
+            <strong>
+              Send {subject.name} to {subject.host}?
+            </strong>
+            <span className="hint">Applies to the rest of this run. The bot never sees the value.</span>
+          </>
+        )}
+        <ErrorNote message={error} />
+      </div>
+      <button disabled={busy} onClick={() => void decide(false)}>
+        Deny
+      </button>
+      <button className="primary" disabled={busy} onClick={() => void decide(true)}>
+        Approve
+      </button>
+    </section>
   )
 }

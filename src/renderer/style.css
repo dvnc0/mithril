@@ -87,3 +87,13 @@ legend { color: var(--muted); padding: 0 6px; }
 .tool header span { flex-shrink: 0; }
 .finish { border-top: 1px solid var(--line); padding-top: 12px; }
 @media (max-width: 1000px) { .row { flex-wrap: wrap; } }
+.dot-waiting { background: var(--warn); }
+.badge-waiting { color: var(--warn); }
+.stack { display: flex; flex-direction: column; gap: 14px; }
+.policy { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.policy select { width: 160px; }
+.check { display: flex; align-items: center; gap: 8px; padding: 4px 0; }
+.check input { width: auto; }
+.approval { display: flex; align-items: center; gap: 10px; border: 1px solid var(--warn); border-radius: 8px; background: var(--panel); padding: 12px 14px; flex-shrink: 0; }
+.approval-text { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 4px; }
+.approval pre { margin: 0; font: 12.5px/1.5 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; max-height: 160px; overflow-y: auto; }

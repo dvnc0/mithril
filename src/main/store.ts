@@ -2,7 +2,9 @@ import { createHash, randomUUID } from 'node:crypto'
 import { DatabaseSync } from 'node:sqlite'
 import { BotConfig, type Bot } from '../shared/bot.ts'
 import { AuditEvent, RunStatus, type AuditRecord, type Run, type VerifyResult } from '../shared/events.ts'
+import { ApprovalStatus, ApprovalSubject, type Approval } from '../shared/policy.ts'
 import type { Provider } from '../shared/provider.ts'
+import type { Secret } from '../shared/secret.ts'
 
 const SCHEMA = `
   CREATE TABLE IF NOT EXISTS bots (id TEXT PRIMARY KEY, config TEXT NOT NULL, updated_at TEXT NOT NULL) STRICT;
@@ -13,6 +15,14 @@ const SCHEMA = `
     id TEXT PRIMARY KEY, bot_id TEXT NOT NULL, bot_name TEXT NOT NULL, task TEXT NOT NULL,
     status TEXT NOT NULL, reason TEXT, started_at TEXT NOT NULL, finished_at TEXT
   ) STRICT;
+  CREATE TABLE IF NOT EXISTS secrets (
+    id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE, hosts TEXT NOT NULL, value_enc BLOB NOT NULL
+  ) STRICT;
+  CREATE TABLE IF NOT EXISTS approvals (
+    id TEXT PRIMARY KEY, run_id TEXT NOT NULL, subject TEXT NOT NULL, status TEXT NOT NULL, created_at TEXT NOT NULL
+  ) STRICT;
+  CREATE INDEX IF NOT EXISTS approvals_run ON approvals (run_id);
+  CREATE TABLE IF NOT EXISTS paused_runs (run_id TEXT PRIMARY KEY, state TEXT NOT NULL, active_ms INTEGER NOT NULL) STRICT;
   CREATE TABLE IF NOT EXISTS audit (
     seq INTEGER PRIMARY KEY, run_id TEXT, ts TEXT NOT NULL, event TEXT NOT NULL, hash TEXT NOT NULL
   ) STRICT;
@@ -44,6 +54,7 @@ export class Store {
   }
 
   transaction<T>(work: () => T): T {
+    if (this.db.isTransaction) return work()
     this.db.exec('BEGIN IMMEDIATE')
     try {
       const result = work()
@@ -121,6 +132,90 @@ export class Store {
     })
   }
 
+  listSecrets(): Secret[] {
+    return this.db.prepare('SELECT * FROM secrets ORDER BY name').all().map(toSecret)
+  }
+
+  getSecret(by: { id: string } | { name: string }): (Secret & { valueEnc: Uint8Array }) | null {
+    const row =
+      'id' in by
+        ? this.db.prepare('SELECT * FROM secrets WHERE id = ?').get(by.id)
+        : this.db.prepare('SELECT * FROM secrets WHERE name = ?').get(by.name)
+    if (!row || !(row['value_enc'] instanceof Uint8Array)) return null
+    return { ...toSecret(row), valueEnc: row['value_enc'] }
+  }
+
+  saveSecret(id: string | undefined, secret: { name: string; hosts: string[]; valueEnc: Uint8Array }): Secret {
+    const { name, hosts, valueEnc } = secret
+    const secretId = id ?? shortId()
+    this.transaction(() => {
+      this.db
+        .prepare(
+          `INSERT INTO secrets VALUES (?, ?, ?, ?)
+           ON CONFLICT (id) DO UPDATE SET hosts = excluded.hosts, value_enc = excluded.value_enc`,
+        )
+        .run(secretId, name, JSON.stringify(hosts), valueEnc)
+      this.append(null, change('secret', secretId, id ? 'updated' : 'created', { name, hosts }))
+    })
+    return { id: secretId, name, hosts }
+  }
+
+  deleteSecret(id: string): void {
+    this.transaction(() => {
+      this.db.prepare('DELETE FROM secrets WHERE id = ?').run(id)
+      this.append(null, change('secret', id, 'deleted', null))
+    })
+  }
+
+  createApproval(runId: string, subject: ApprovalSubject): Approval {
+    const approval: Approval = { id: shortId(), runId, subject, status: 'pending', createdAt: new Date().toISOString() }
+    this.db
+      .prepare('INSERT INTO approvals VALUES (?, ?, ?, ?, ?)')
+      .run(approval.id, runId, JSON.stringify(subject), approval.status, approval.createdAt)
+    return approval
+  }
+
+  getApproval(id: string): Approval | null {
+    const row = this.db.prepare('SELECT * FROM approvals WHERE id = ?').get(id)
+    return row ? toApproval(row) : null
+  }
+
+  setApprovalStatus(id: string, status: ApprovalStatus): void {
+    this.db.prepare('UPDATE approvals SET status = ? WHERE id = ?').run(status, id)
+  }
+
+  /** Newest first. */
+  runApprovals(runId: string): Approval[] {
+    return this.db.prepare('SELECT * FROM approvals WHERE run_id = ? ORDER BY rowid DESC').all(runId).map(toApproval)
+  }
+
+  pendingApprovals(): Approval[] {
+    return this.db.prepare("SELECT * FROM approvals WHERE status = 'pending' ORDER BY rowid").all().map(toApproval)
+  }
+
+  savePausedRun(runId: string, state: unknown, activeMs: number): void {
+    this.db.prepare('INSERT OR REPLACE INTO paused_runs VALUES (?, ?, ?)').run(runId, JSON.stringify(state), Math.round(activeMs))
+  }
+
+  getPausedRun(runId: string): { state: unknown; activeMs: number } | null {
+    const row = this.db.prepare('SELECT * FROM paused_runs WHERE run_id = ?').get(runId)
+    return row ? { state: JSON.parse(String(row['state'])), activeMs: Number(row['active_ms']) } : null
+  }
+
+  getRun(id: string): Run | null {
+    const row = this.db.prepare('SELECT * FROM runs WHERE id = ?').get(id)
+    return row ? toRun(row) : null
+  }
+
+  setRunStatus(id: string, status: 'running' | 'waiting'): Run {
+    this.db.prepare('UPDATE runs SET status = ? WHERE id = ?').run(status, id)
+    return this.mustGetRun(id)
+  }
+
+  isWaiting(botId: string): boolean {
+    return this.db.prepare("SELECT 1 FROM runs WHERE bot_id = ? AND status = 'waiting'").get(botId) !== undefined
+  }
+
   createRun(bot: Bot, task: string): Run {
     const run: Run = {
       id: shortId(),
@@ -139,12 +234,20 @@ export class Store {
   }
 
   finishRun(id: string, status: RunStatus, reason: string | null): Run {
-    this.db
-      .prepare('UPDATE runs SET status = ?, reason = ?, finished_at = ? WHERE id = ?')
-      .run(status, reason, new Date().toISOString(), id)
-    const row = this.db.prepare('SELECT * FROM runs WHERE id = ?').get(id)
-    if (!row) throw new Error(`Unknown run ${id}`)
-    return toRun(row)
+    this.transaction(() => {
+      this.db
+        .prepare('UPDATE runs SET status = ?, reason = ?, finished_at = ? WHERE id = ?')
+        .run(status, reason, new Date().toISOString(), id)
+      this.db.prepare("UPDATE approvals SET status = 'cancelled' WHERE run_id = ? AND status = 'pending'").run(id)
+      this.db.prepare('DELETE FROM paused_runs WHERE run_id = ?').run(id)
+    })
+    return this.mustGetRun(id)
+  }
+
+  private mustGetRun(id: string): Run {
+    const run = this.getRun(id)
+    if (!run) throw new Error(`Unknown run ${id}`)
+    return run
   }
 
   listRuns(limit = 200): Run[] {
@@ -165,8 +268,7 @@ export class Store {
       this.db.prepare('INSERT INTO audit VALUES (?, ?, ?, ?, ?)').run(seq, runId, ts, json, hash)
       this.db.prepare('UPDATE audit_head SET seq = ?, hash = ? WHERE id = 1').run(seq, hash)
     }
-    if (this.db.isTransaction) write()
-    else this.transaction(write)
+    this.transaction(write)
     return { seq, runId, ts, event }
   }
 
@@ -232,6 +334,20 @@ const toProvider = (row: Row): Provider => ({
   baseUrl: String(row['base_url']),
   api: row['api'] === 'responses' ? 'responses' : 'chat',
   hasKey: row['key_enc'] !== null,
+})
+
+const toSecret = (row: Row): Secret => ({
+  id: String(row['id']),
+  name: String(row['name']),
+  hosts: JSON.parse(String(row['hosts'])) as string[],
+})
+
+const toApproval = (row: Row): Approval => ({
+  id: String(row['id']),
+  runId: String(row['run_id']),
+  subject: ApprovalSubject.parse(JSON.parse(String(row['subject']))),
+  status: ApprovalStatus.parse(row['status']),
+  createdAt: String(row['created_at']),
 })
 
 const toRun = (row: Row): Run => ({

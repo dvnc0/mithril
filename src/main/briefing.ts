@@ -1,0 +1,31 @@
+import type { BotConfig } from '../shared/bot.ts'
+import type { Approval } from '../shared/policy.ts'
+
+/** Tells the model what it can reach and what the user has decided so far in this run. */
+export function writeBriefing(
+  config: BotConfig, secrets: { name: string; hosts: string[] }[], approvals: Approval[], newComputer: boolean,
+): string {
+  const lines: string[] = []
+  const { allow } = config.network
+  if (allow.length > 0) lines.push(`Sites you may reach: ${allow.join(', ')}.`)
+  lines.push(
+    {
+      allow: 'You may reach any public website.',
+      ask: 'Reaching any other site pauses the run to ask the user.',
+      deny: 'All other sites are blocked.',
+    }[config.policy['network.newDomain']],
+  )
+  lines.push('Network access works through a proxy that is already configured, for http on port 80 and https on port 443 only.')
+  for (const { name, hosts } of secrets) {
+    lines.push(
+      `Secret ${name}: the environment variable $${name} holds a stand-in. Put it in a request header (or curl --user) to ${hosts.join(', ')} over https, and the real value is filled in on the way out. It does not work anywhere else.`,
+    )
+  }
+  for (const { subject, status } of approvals.toReversed()) {
+    if (subject.kind === 'tool' || (status !== 'approved' && status !== 'denied')) continue
+    const what = subject.kind === 'network' ? `access to ${subject.host}` : `using ${subject.name} with ${subject.host}`
+    lines.push(`The user ${status} ${what}.`)
+  }
+  if (newComputer) lines.push('Your computer restarted during this run: /tmp was cleared and background processes ended. /workspace is intact.')
+  return lines.map((line) => `- ${line}`).join('\n')
+}

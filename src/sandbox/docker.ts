@@ -9,11 +9,19 @@ const run = promisify(execFile)
 
 const OUTPUT_HALF = 15_000
 const TIMEOUT_EXIT = 124
+const PROXY = 'http://127.0.0.1:3128'
+const CA_FILE = '/run/mithril/ca.pem'
+const PROXY_ENV = {
+  http_proxy: PROXY, https_proxy: PROXY, HTTP_PROXY: PROXY, HTTPS_PROXY: PROXY,
+  no_proxy: 'localhost,127.0.0.1', NO_PROXY: 'localhost,127.0.0.1',
+  SSL_CERT_FILE: CA_FILE, CURL_CA_BUNDLE: CA_FILE, REQUESTS_CA_BUNDLE: CA_FILE, GIT_SSL_CAINFO: CA_FILE,
+  NODE_EXTRA_CA_CERTS: CA_FILE, NODE_USE_ENV_PROXY: '1',
+}
 /** Time the host allows after the in-container timeout before giving up on the docker client. */
 const CLIENT_GRACE_MS = 5_000
 
 export class DockerRuntime implements SandboxRuntime {
-  readonly image = 'mithril-sandbox:1'
+  readonly image = 'mithril-sandbox:2'
 
   /** `instance` keeps separate Mithril installs (such as tests) from removing each other's containers. */
   constructor(private readonly instance: string) {
@@ -60,6 +68,8 @@ export class DockerRuntime implements SandboxRuntime {
       '--log-driver', 'none',
       '--pull', 'never',
       '--mount', `type=volume,source=${this.volume(spec.botId)},target=/workspace`,
+      '--mount', `type=bind,source=${spec.egressDir},target=/run/mithril,readonly`,
+      ...Object.entries({ ...spec.env, ...PROXY_ENV }).flatMap(([name, value]) => ['--env', `${name}=${value}`]),
       this.image,
     ]
     try {

@@ -2,7 +2,7 @@
 
 Build and run isolated AI bots, each with its own sandboxed computer. See [SPEC.md](SPEC.md) for the design.
 
-Needs Node 24+, pnpm, Docker, and a system keyring (GNOME Keyring or KWallet).
+Needs Node 24+, pnpm, Docker, `openssl`, and a system keyring (GNOME Keyring or KWallet).
 
 ```
 pnpm install

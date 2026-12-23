@@ -40,6 +40,7 @@ export function useAction() {
 
 const STATUS_LABELS: Record<RunStatus, string> = {
   running: 'Running',
+  waiting: 'Needs approval',
   completed: 'Completed',
   stopped: 'Stopped',
   limit: 'Limit reached',

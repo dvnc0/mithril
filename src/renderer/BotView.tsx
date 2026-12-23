@@ -1,7 +1,9 @@
 import { useState } from 'react'
 import { BotConfig, defaultBot, type Bot } from '../shared/bot.ts'
 import type { Run } from '../shared/events.ts'
+import type { Approval, PolicyChoice } from '../shared/policy.ts'
 import type { Provider } from '../shared/provider.ts'
+import type { Secret } from '../shared/secret.ts'
 import { call } from './api.ts'
 import { RunView } from './RunView.tsx'
 import { ErrorNote, Field, StatusBadge, useAction } from './ui.tsx'
@@ -9,13 +11,15 @@ import { ErrorNote, Field, StatusBadge, useAction } from './ui.tsx'
 type Props = {
   bot: Bot | null
   providers: Provider[]
+  secrets: Secret[]
+  approvals: Approval[]
   runs: Run[]
   ready: boolean
   onSaved: (bot: Bot) => void
   onDeleted: () => void
 }
 
-export function BotView({ bot, providers, runs, ready, onSaved, onDeleted }: Props) {
+export function BotView({ bot, providers, secrets, approvals, runs, ready, onSaved, onDeleted }: Props) {
   const [tab, setTab] = useState<'run' | 'settings'>(bot ? 'run' : 'settings')
   return (
     <>
@@ -33,20 +37,21 @@ export function BotView({ bot, providers, runs, ready, onSaved, onDeleted }: Pro
         )}
       </header>
       {bot && tab === 'run' ? (
-        <RunTab bot={bot} runs={runs} ready={ready} />
+        <RunTab bot={bot} runs={runs} approvals={approvals} ready={ready} />
       ) : (
-        <Settings bot={bot} providers={providers} onSaved={onSaved} onDeleted={onDeleted} />
+        <Settings bot={bot} providers={providers} secrets={secrets} onSaved={onSaved} onDeleted={onDeleted} />
       )}
     </>
   )
 }
 
-function RunTab({ bot, runs, ready }: { bot: Bot; runs: Run[]; ready: boolean }) {
+function RunTab({ bot, runs, approvals, ready }: { bot: Bot; runs: Run[]; approvals: Approval[]; ready: boolean }) {
   const [task, setTask] = useState('')
   const [selectedId, setSelectedId] = useState<string | null>(null)
   const { busy, error, run: act } = useAction()
   const selected = runs.find((run) => run.id === selectedId) ?? runs[0]
   const running = runs.some((run) => run.status === 'running')
+  const waiting = runs.some((run) => run.status === 'waiting')
 
   const start = () =>
     act(async () => {
@@ -71,8 +76,8 @@ function RunTab({ bot, runs, ready }: { bot: Bot; runs: Run[]; ready: boolean })
           value={task}
           onChange={(event) => setTask(event.target.value)}
         />
-        <button className="primary" disabled={busy || running || !ready || !task.trim()}>
-          {running ? 'Running…' : 'Start run'}
+        <button className="primary" disabled={busy || running || waiting || !ready || !task.trim()}>
+          {running ? 'Running…' : waiting ? 'Waiting for you' : 'Start run'}
         </button>
       </form>
       <ErrorNote message={error} />
@@ -86,7 +91,7 @@ function RunTab({ bot, runs, ready }: { bot: Bot; runs: Run[]; ready: boolean })
         </select>
       )}
       {selected ? (
-        <RunView key={selected.id} run={selected} />
+        <RunView key={selected.id} run={selected} approvals={approvals} />
       ) : (
         <p className="empty">No runs yet. Describe a task above and the bot will work on it in its own computer.</p>
       )}
@@ -94,8 +99,9 @@ function RunTab({ bot, runs, ready }: { bot: Bot; runs: Run[]; ready: boolean })
   )
 }
 
-function Settings({ bot, providers, onSaved, onDeleted }: Pick<Props, 'bot' | 'providers' | 'onSaved' | 'onDeleted'>) {
+function Settings({ bot, providers, secrets, onSaved, onDeleted }: Pick<Props, 'bot' | 'providers' | 'secrets' | 'onSaved' | 'onDeleted'>) {
   const [config, setConfig] = useState(() => bot?.config ?? defaultBot(providers[0]?.id))
+  const [sites, setSites] = useState(() => config.network.allow.join('\n'))
   const [models, setModels] = useState<string[]>([])
   const [saved, setSaved] = useState(false)
   const { busy, error, run: act } = useAction()
@@ -105,6 +111,7 @@ function Settings({ bot, providers, onSaved, onDeleted }: Pick<Props, 'bot' | 'p
     setConfig((current) => ({ ...current, ...patch }))
   }
   const setModel = (patch: Partial<BotConfig['model']>) => update({ model: { ...config.model, ...patch } })
+  const setPolicy = (patch: Partial<BotConfig['policy']>) => update({ policy: { ...config.policy, ...patch } })
   const setLimit = (patch: Partial<BotConfig['limits']>) => update({ limits: { ...config.limits, ...patch } })
   const setSandbox = (patch: Partial<BotConfig['sandbox']>) => update({ sandbox: { ...config.sandbox, ...patch } })
 
@@ -114,7 +121,12 @@ function Settings({ bot, providers, onSaved, onDeleted }: Pick<Props, 'bot' | 'p
       onSubmit={(event) => {
         event.preventDefault()
         void act(async () => {
-          onSaved(await call('bots:save', { ...(bot && { id: bot.id }), config }))
+          onSaved(
+            await call('bots:save', {
+              ...(bot && { id: bot.id }),
+              config: { ...config, network: { allow: sites.split(/[\s,]+/).filter(Boolean) } },
+            }),
+          )
           setSaved(true)
         })
       }}
@@ -166,6 +178,40 @@ function Settings({ bot, providers, onSaved, onDeleted }: Pick<Props, 'bot' | 'p
         </div>
       </fieldset>
       <fieldset>
+        <legend>Access</legend>
+        <div className="stack">
+          <Field label="Allowed sites" hint="One per line. Use *.example.com to include subdomains.">
+            <textarea
+              rows={3}
+              value={sites}
+              onChange={(event) => {
+                setSaved(false)
+                setSites(event.target.value)
+              }}
+            />
+          </Field>
+          <PolicyField label="Other sites" value={config.policy['network.newDomain']} onChange={(choice) => setPolicy({ 'network.newDomain': choice })} />
+          <PolicyField label="Shell commands" value={config.policy.shell} onChange={(shell) => setPolicy({ shell })} />
+          <PolicyField label="Using a secret" value={config.policy['secrets.use']} onChange={(choice) => setPolicy({ 'secrets.use': choice })} />
+          <div role="group" aria-label="Secrets this bot may use">
+            <span className="field-label">Secrets this bot may use</span>
+            {secrets.length === 0 && <p className="hint">Add secrets on the Secrets page first.</p>}
+            {secrets.map(({ name, hosts }) => (
+              <label key={name} className="check">
+                <input
+                  type="checkbox"
+                  checked={config.secrets.includes(name)}
+                  onChange={(event) =>
+                    update({ secrets: event.target.checked ? [...config.secrets, name] : config.secrets.filter((other) => other !== name) })
+                  }
+                />
+                <code>{name}</code> <span className="hint">also allows reaching {hosts.join(', ')}</span>
+              </label>
+            ))}
+          </div>
+        </div>
+      </fieldset>
+      <fieldset>
         <legend>Limits per run</legend>
         <div className="row">
           <NumberField label="Steps" value={config.limits.maxTurns} step={1} onChange={(maxTurns) => setLimit({ maxTurns })} />
@@ -212,6 +258,19 @@ function Settings({ bot, providers, onSaved, onDeleted }: Pick<Props, 'bot' | 'p
         )}
       </div>
     </form>
+  )
+}
+
+function PolicyField(props: { label: string; value: PolicyChoice; onChange: (choice: PolicyChoice) => void }) {
+  return (
+    <label className="policy">
+      <span className="field-label">{props.label}</span>
+      <select value={props.value} onChange={(event) => props.onChange(event.target.value as PolicyChoice)}>
+        <option value="allow">Allow</option>
+        <option value="ask">Ask me first</option>
+        <option value="deny">Block</option>
+      </select>
+    </label>
   )
 }
 

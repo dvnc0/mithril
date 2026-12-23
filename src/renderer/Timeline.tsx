@@ -1,5 +1,6 @@
 import { useEffect, useRef, type ReactNode } from 'react'
 import type { AuditRecord } from '../shared/events.ts'
+import type { ApprovalSubject } from '../shared/policy.ts'
 import { formatDuration, StatusBadge } from './ui.tsx'
 
 export type LiveText = { text: string; output: Record<string, string> }
@@ -38,6 +39,8 @@ function Entry({ record, records, live }: { record: AuditRecord; records: AuditR
       return <Note record={record}>Computer started</Note>
     case 'model.call':
     case 'tool.result':
+    case 'approval.requested':
+    case 'run.paused':
     case 'config.changed':
       return null
     case 'model.result':
@@ -52,7 +55,9 @@ function Entry({ record, records, live }: { record: AuditRecord; records: AuditR
         </>
       )
     case 'tool.call': {
-      const result = records.map((other) => other.event).find((other) => other.type === 'tool.result' && other.toolUseId === event.toolUseId)
+      const result = records.find(
+        (other) => other.seq > record.seq && other.event.type === 'tool.result' && other.event.toolUseId === event.toolUseId,
+      )?.event
       const done = result?.type === 'tool.result' ? result : null
       const output = done?.output ?? live.output[event.toolUseId] ?? ''
       return (
@@ -67,6 +72,19 @@ function Entry({ record, records, live }: { record: AuditRecord; records: AuditR
         </section>
       )
     }
+    case 'network.request':
+      return (
+        <Note record={record}>
+          {event.allowed ? 'Connected to' : 'Blocked'} <code>{event.path ? `${event.method} ${event.host}${event.path}` : event.host}</code>
+          {event.reason && ` (${event.reason.split('. ')[0]})`}
+        </Note>
+      )
+    case 'secret.used':
+      return <Note record={record}>Used secret {event.name} with {event.host}</Note>
+    case 'approval.decided':
+      return <Note record={record}>You {event.approved ? 'approved' : 'denied'} {describeSubject(event.subject)}</Note>
+    case 'run.resumed':
+      return <Note record={record}>Resumed{event.newComputer && ' on a restarted computer'}</Note>
     case 'run.stop_requested':
       return <Note record={record}>Stop requested ({event.by})</Note>
     case 'run.finished':
@@ -86,7 +104,18 @@ function Note({ record, children }: { record: AuditRecord; children: ReactNode }
   )
 }
 
-function describeInput(input: unknown): string {
+export function describeSubject(subject: ApprovalSubject): string {
+  switch (subject.kind) {
+    case 'tool':
+      return `running: ${describeInput(subject.input)}`
+    case 'network':
+      return `access to ${subject.host}`
+    case 'secret':
+      return `sending ${subject.name} to ${subject.host}`
+  }
+}
+
+export function describeInput(input: unknown): string {
   if (typeof input === 'object' && input !== null && 'command' in input && typeof input.command === 'string') return input.command
   return JSON.stringify(input)
 }

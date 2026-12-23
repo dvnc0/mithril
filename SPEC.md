@@ -1,6 +1,6 @@
 # Spec: Mithril
 
-Status: approved 2026-12-23 · Milestone 1 built
+Status: approved 2026-12-23 · Milestones 1 and 2 built
 
 ## Objective
 
@@ -87,7 +87,8 @@ inside that container's browser. It defaults to `ask`. Prefer API tokens.
 
 Default deny with a per-bot domain allowlist; unknown domains follow the bot's `network.newDomain`
 policy. Private, loopback, and link-local addresses are always blocked after DNS resolution, so a bot
-cannot reach the LAN or host services. "Allow all public" is an explicit per-bot option.
+cannot reach the LAN or host services. Setting `network.newDomain: allow` opens
+all public sites. Granting a bot a secret also allows the sites that secret is bound to.
 
 ### Providers and routing
 
@@ -240,9 +241,31 @@ Each milestone ends in something runnable.
 - `node:sqlite` replaced better-sqlite3 (no native rebuild), and the `docker` CLI replaced dockerode.
 - Mithril runs `docker exec` itself instead of using Strands' `DockerSandbox`, because cancelling that
   kills only the host-side client and leaves the command running in the container.
-- Strands agents are always created with `sandbox: false`; otherwise its default tools could run on the host.
+- Strands' built-in tools must never be registered: without its sandbox feature they run on the host. Every
+  tool goes through Mithril's own container exec, and a test checks which tools the model is offered.
 - E2E tests attach over DevTools because Playwright's Electron launcher forces the insecure password store.
 - Workspace volumes have no disk quota: Docker's default volume driver cannot enforce one.
+
+### Milestone 2 notes
+
+- **Approvals pause between steps.** The agent is snapshotted to SQLite and its worker exits; a decision
+  starts a new worker from the snapshot. The same path handles an app restart, which also gets a new container.
+- **A blocked request fails right away** instead of hanging until someone answers. The model is told what was
+  blocked, the run pauses, and after approval the model retries. A half-finished script may therefore run twice.
+- Approvals for sites and secrets last for the run; approvals for commands cover one exact call.
+- Time spent waiting does not count toward the time limit. Token and step limits carry across pauses.
+- Certificates come from the host's `openssl`. The per-run authority's key is deleted before the bot starts.
+- Secrets must be single-line and at least 8 characters, and cannot be renamed.
+- `files.export` policy arrives with file export in milestone 3.
+
+Known limits:
+
+- Only http on port 80 and https on port 443 work. WebSockets fail on sites with a bound secret.
+- On other sites the proxy sees only the host name the bot asks for, so on a shared CDN a bot could reach a
+  different site hosted by the same CDN.
+- A bound site that returns a secret in a transformed form (hashed, or re-encoded) is not redacted.
+- A wildcard secret binding covers one subdomain level for https (`a.example.com`, not `a.b.example.com`).
+- The proxy runs in the main process, so a very chatty bot could make the UI less responsive.
 
 ## Risks
 

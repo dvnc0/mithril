@@ -14,9 +14,9 @@
     "typecheck": "tsc --noEmit",
     "lint": "eslint .",
     "test": "vitest run src",
-    "test:sandbox": "vitest run tests/sandbox",
+    "test:sandbox": "vitest run tests/sandbox --testTimeout 30000",
     "test:e2e": "electron-vite build && playwright test",
-    "sandbox:build": "docker build -t mithril-sandbox:1 sandbox-image"
+    "sandbox:build": "docker build -t mithril-sandbox:2 sandbox-image"
   },
   "dependencies": {
     "@opentelemetry/api": "1.10.0",

@@ -1,7 +1,9 @@
 import { z } from 'zod'
 import { BotConfig, type Bot } from './bot.ts'
 import type { AuditRecord, Run, RunUpdate, VerifyResult } from './events.ts'
+import type { Approval } from './policy.ts'
 import { ProviderInput, type Provider } from './provider.ts'
+import { SecretInput, type Secret } from './secret.ts'
 
 const Id = z.string().min(1).max(100)
 const Nothing = z.undefined()
@@ -15,6 +17,11 @@ export const IPC_INPUTS = {
   'providers:save': ProviderInput,
   'providers:delete': Id,
   'providers:models': Id,
+  'secrets:list': Nothing,
+  'secrets:save': SecretInput,
+  'secrets:delete': Id,
+  'approvals:pending': Nothing,
+  'approvals:decide': z.strictObject({ id: Id, approved: z.boolean() }),
   'runs:list': Nothing,
   'runs:events': Id,
   'runs:start': z.strictObject({ botId: Id, task: z.string().trim().min(1, 'Describe the task').max(100_000) }),
@@ -41,6 +48,11 @@ export type IpcOutputs = {
   'providers:save': Provider
   'providers:delete': null
   'providers:models': string[]
+  'secrets:list': Secret[]
+  'secrets:save': Secret
+  'secrets:delete': null
+  'approvals:pending': Approval[]
+  'approvals:decide': null
   'runs:list': Run[]
   'runs:events': AuditRecord[]
   'runs:start': Run
