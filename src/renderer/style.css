@@ -24,7 +24,7 @@ h2 { font-size: 13px; font-weight: 600; color: var(--muted); }
 .app { display: grid; grid-template-columns: 220px minmax(0, 1fr); height: 100%; }
 aside { background: var(--panel); border-right: 1px solid var(--line); padding: 16px 10px; display: flex; flex-direction: column; gap: 14px; min-height: 0; }
 .brand { font-size: 17px; font-weight: 650; color: var(--accent); padding: 0 10px; }
-.side-head { display: flex; justify-content: space-between; align-items: center; padding-left: 10px; }
+.side-head { display: flex; gap: 6px; align-items: center; padding-left: 10px; }
 aside nav { display: flex; flex-direction: column; gap: 2px; overflow-y: auto; }
 aside nav button { display: flex; justify-content: space-between; align-items: center; gap: 8px; width: 100%; text-align: left; background: none; border-color: transparent; }
 aside nav button[aria-current] { background: var(--raised); }
@@ -125,3 +125,32 @@ summary { cursor: pointer; }
 .button input { position: absolute; width: 1px; height: 1px; opacity: 0; }
 .link { background: none; border: 0; padding: 0; color: var(--accent); }
 @media (max-width: 1150px) { .run-body:has(.computer) { grid-template-columns: minmax(0, 1fr); overflow-y: auto; } }
+.form-wide { max-width: none; flex: 1; min-height: 0; }
+.kinds { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+.kinds label { display: grid; grid-template-columns: auto 1fr; column-gap: 8px; align-items: center; border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px; cursor: pointer; }
+.kinds label:has(:checked) { border-color: var(--accent); }
+.kinds input { width: auto; }
+.kinds .hint { grid-column: 2; }
+.canvas-tab { display: flex; flex-direction: column; gap: 10px; flex: 1; min-height: 420px; }
+.palette { display: flex; flex-wrap: wrap; gap: 6px; }
+.palette button { cursor: grab; }
+.canvas-body { display: flex; gap: 12px; flex: 1; min-height: 0; }
+.canvas { position: relative; flex: 1; min-width: 0; border: 1px solid var(--line); border-radius: 8px; overflow: hidden; }
+.canvas-empty { position: absolute; inset: 0; display: grid; place-items: center; color: var(--muted); pointer-events: none; }
+.react-flow { --xy-background-color: var(--bg); --xy-edge-stroke: var(--muted); --xy-edge-stroke-selected: var(--accent); }
+.react-flow__handle { width: 12px; height: 12px; background: var(--accent); border-color: var(--bg); }
+.step-card { width: 220px; background: var(--raised); border: 1px solid var(--line); border-radius: 8px; padding: 8px 12px 10px; }
+.selected > .step-card { border-color: var(--accent); }
+.step-problem { border-style: dashed; border-color: var(--warn); }
+.step-kind { color: var(--muted); font-size: 12px; }
+.step-summary { color: var(--muted); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-height: 18px; }
+.inspector { width: 320px; flex-shrink: 0; border: 1px solid var(--line); border-radius: 8px; padding: 14px; overflow-y: auto; }
+.inspector code { font: 12px var(--mono); }
+.problems { margin: 0; padding: 0 0 0 18px; color: var(--warn); max-height: 90px; overflow-y: auto; flex-shrink: 0; }
+.yaml { display: flex; flex-direction: column; gap: 10px; flex: 1; min-height: 420px; }
+.yaml textarea { flex: 1; font: 13px/1.5 var(--mono); resize: none; }
+.yaml .error { white-space: pre-wrap; }
+.notice dl { display: grid; grid-template-columns: auto 1fr; gap: 4px 16px; margin: 0; }
+.notice dt { color: var(--muted); }
+.notice dd { margin: 0; overflow-wrap: anywhere; }
+.step-head { color: var(--text); border-top: 1px solid var(--line); padding-top: 12px; }

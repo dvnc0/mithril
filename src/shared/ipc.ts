@@ -27,7 +27,7 @@ export const IPC_INPUTS = {
   'approvals:decide': z.strictObject({ id: Id, approved: z.boolean() }),
   'runs:list': Nothing,
   'runs:events': Id,
-  'runs:start': z.strictObject({ botId: Id, task: z.string().trim().min(1, 'Describe the task').max(100_000) }),
+  'runs:start': z.strictObject({ botId: Id, task: z.string().trim().max(100_000) }),
   'runs:stop': Id,
   'runs:control': z.strictObject({ runId: Id, taken: z.boolean() }),
   'runs:allowSite': z.strictObject({ runId: Id, host: z.string().max(253) }),

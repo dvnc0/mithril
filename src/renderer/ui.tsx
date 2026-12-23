@@ -1,4 +1,4 @@
-import { useState, type ReactNode } from 'react'
+import { createContext, useState, type ReactNode } from 'react'
 import { errorMessage } from '../shared/errors.ts'
 import type { RunStatus } from '../shared/events.ts'
 
@@ -20,6 +20,9 @@ export function ErrorNote({ message }: { message: string | null }) {
   ) : null
 }
 
+/** Shows a run by its id, for links between runs that handed off to each other. */
+export const OpenRun = createContext<(runId: string) => void>(() => {})
+
 /** Runs async work while tracking whether it is busy and how it failed. */
 export function useAction() {
   const [busy, setBusy] = useState(false)
@@ -38,9 +41,22 @@ export function useAction() {
   return { busy, error, run }
 }
 
+export function NumberField(props: { label: string; value: number; step: number; onChange: (value: number) => void }) {
+  return (
+    <Field label={props.label}>
+      <input
+        type="number"
+        step={props.step}
+        value={Number.isNaN(props.value) ? '' : props.value}
+        onChange={(event) => props.onChange(event.target.valueAsNumber)}
+      />
+    </Field>
+  )
+}
+
 const STATUS_LABELS: Record<RunStatus, string> = {
   running: 'Running',
-  waiting: 'Needs approval',
+  waiting: 'Waiting',
   completed: 'Completed',
   stopped: 'Stopped',
   limit: 'Limit reached',
@@ -48,8 +64,8 @@ const STATUS_LABELS: Record<RunStatus, string> = {
   interrupted: 'Interrupted',
 }
 
-export function StatusBadge({ status }: { status: RunStatus }) {
-  return <span className={`badge badge-${status}`}>{STATUS_LABELS[status]}</span>
+export function StatusBadge({ status, needsUser = false }: { status: RunStatus; needsUser?: boolean }) {
+  return <span className={`badge badge-${status}`}>{needsUser ? 'Needs approval' : STATUS_LABELS[status]}</span>
 }
 
 export const formatSize = (bytes: number) =>

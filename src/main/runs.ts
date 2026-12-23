@@ -12,6 +12,7 @@ import type { BlobStore } from './blobs.ts'
 import { writeBriefing } from './briefing.ts'
 import { Gatekeeper } from './gatekeeper.ts'
 import { redactDeep, redactText } from './redact.ts'
+import { decide, failed, httpCommand, locate, quote, readHttpOutput, render, shellCommand, succeeded, type ContainerCommand, type Position, type StepResult } from './steps.ts'
 import type { Store } from './store.ts'
 
 export interface WorkerHandle {
@@ -44,6 +45,8 @@ type ActiveRun = {
   hidden: string[]
   apiKey: string | null
   secrets: GrantedSecret[]
+  /** Stand-ins for the secrets, by name. */
+  placeholders: Map<string, string>
   gatekeeper: Gatekeeper
   egress: Pick<EgressProxy, 'close'> | null
   container: string | null
@@ -65,12 +68,15 @@ type ActiveRun = {
 }
 
 const MAX_BLOCKED = 20
+const STEP_TIMEOUT_SEC = 600
+const MAX_STEP_FILE_BYTES = 100_000
 const MAX_ARTIFACT_BYTES = 200 * 1024 * 1024
 
 export class RunManager {
   private readonly active = new Map<string, ActiveRun>()
   private readonly launches = new Set<Promise<void>>()
   private readonly busyBots = new Set<string>()
+  private closing = false
 
   constructor(private readonly deps: Deps) {}
 
@@ -78,6 +84,11 @@ export class RunManager {
   recover(): void {
     const reason = 'Mithril closed while this run was in progress'
     for (const run of this.deps.store.unfinishedRuns()) this.finishRecord(run.id, 'interrupted', reason)
+  }
+
+  /** Carries on runs whose handoff ended while the app was closing. Needs leftover containers to be gone. */
+  resumeWaiting(): void {
+    for (const run of this.deps.store.waitingRuns()) this.resumeIfDecided(run.id)
   }
 
   isActive(botId: string): boolean {
@@ -99,16 +110,16 @@ export class RunManager {
     }
   }
 
-  start(bot: Bot, task: string): Run {
+  start(bot: Bot, task: string, parentRunId: string | null = null): Run {
     if (this.isActive(bot.id)) throw new Error('This bot is already running or waiting for you')
     if (!this.deps.store.getProvider(bot.config.model.providerId)) {
       throw new Error("This bot's provider no longer exists. Choose another in Settings.")
     }
-    const run = this.deps.store.createRun(bot, task)
+    const run = this.deps.store.createRun(bot, task, parentRunId)
     this.deps.publish({ type: 'run', run })
     const active = this.activate(run, bot.config, 0, false)
     this.track(active, async () => {
-      this.record(active, { type: 'run.started', botId: bot.id, config: bot.config, task })
+      this.record(active, { type: 'run.started', botId: bot.id, config: bot.config, task, parentRunId })
       await this.launch(active, null)
     })
     return run
@@ -129,7 +140,15 @@ export class RunManager {
     this.resumeIfDecided(runId)
   }
 
+  /** Stops a run and any run it is waiting on. */
   async stop(runId: string, by: StopReason = 'user'): Promise<void> {
+    const children = this.deps.store.openChildren(runId)
+    // This run first, or it would carry on when its handoff ends.
+    await this.stopOne(runId, by)
+    await Promise.all(children.map(({ id }) => this.stop(id, by)))
+  }
+
+  private async stopOne(runId: string, by: StopReason): Promise<void> {
     const active = this.active.get(runId)
     if (!active) {
       // Waiting since before the app restarted, so there is nothing to shut down.
@@ -187,6 +206,7 @@ export class RunManager {
 
   /** For quitting: running bots stop, and bots awaiting approval stay resumable. */
   async stopAll(): Promise<void> {
+    this.closing = true
     await Promise.all(
       [...this.active.values()].map((active) =>
         active.phase === 'waiting' && !active.finished ? this.suspend(active) : this.stop(active.run.id, 'app exit'),
@@ -197,7 +217,7 @@ export class RunManager {
 
   private activate(run: Run, config: BotConfig, activeMs: number, newComputer: boolean): ActiveRun {
     const active: ActiveRun = {
-      run, config, phase: 'starting', hidden: [], apiKey: null, secrets: [], egress: null, container: null, worker: null,
+      run, config, phase: 'starting', hidden: [], apiKey: null, secrets: [], placeholders: new Map(), egress: null, container: null, worker: null,
       timer: null, runningSince: null, activeMs, notes: new Set(), blocked: new Map(), userControl: false, heldSteps: [], newComputer, stopping: null, finished: null,
       gatekeeper: this.gatekeeperFor(run, config, []),
     }
@@ -219,22 +239,202 @@ export class RunManager {
     this.launches.add(launch)
   }
 
-  /** Starts the computer if needed, then an agent worker, optionally continuing from a pause. */
-  private async launch(active: ActiveRun, resume: PausedState | null): Promise<void> {
+  /** Starts or continues a run. */
+  private launch(active: ActiveRun, resume: PausedState | null): Promise<void> {
+    return active.config.kind === 'workflow' ? this.advance(active, resume) : this.startAgent(active, active.run.task, resume)
+  }
+
+  /** Starts the computer unless it is running. False means the run was stopped meanwhile. */
+  private async ensureComputer(active: ActiveRun): Promise<boolean> {
+    if (!active.container) {
+      active.phase = 'starting'
+      await this.startComputer(active)
+    }
+    if (active.stopping && !active.finished) await this.finish(active, 'stopped', stopText(active.stopping))
+    if (active.finished) return false
+    active.phase = 'running'
+    this.startClock(active)
+    return true
+  }
+
+  /** Takes a workflow's next steps until one has to wait for an agent, the user, or another bot. */
+  private async advance(active: ActiveRun, resume: PausedState | null): Promise<void> {
+    const { store } = this.deps
+    const { workflow } = active.config
+    if (!workflow) throw new Error('This workflow has no steps')
+    let saved = resume
+    while (!active.finished) {
+      if (active.stopping) return this.finish(active, 'stopped', stopText(active.stopping))
+      if (active.userControl) {
+        const held = saved
+        return void active.heldSteps.push(() => this.track(active, () => this.advance(active, held)))
+      }
+      if (this.remainingLimits(active).ms <= 0) return this.finish(active, 'limit', 'Reached the time limit')
+      const position = locate(workflow, active.run.task, store.runEvents(active.run.id).map(({ event }) => event))
+      if (!position) return this.finish(active, 'completed', null)
+      const { step } = position
+      if (!position.started) this.record(active, { type: 'step.started', stepId: step.id, kind: step.type })
+      const result = await this.perform(active, position, saved)
+      saved = null
+      if (result === 'later' || active.finished) return
+      if (!this.finishStep(active, step.id, result)) return
+    }
+  }
+
+  /** Logs how a step ended. False means that ended the run too. */
+  private finishStep(active: ActiveRun, stepId: string, { status, port, values, reason }: StepResult): boolean {
+    this.record(active, { type: 'step.finished', stepId, status, port, values })
+    if (reason === undefined) return true
+    void this.finish(active, 'failed', `${stepId}: ${reason}`)
+    return false
+  }
+
+  /** Does one step. 'later' means something else will continue the workflow. */
+  private async perform(active: ActiveRun, position: Position, resume: PausedState | null): Promise<StepResult | 'later'> {
+    const { step, scope } = position
+    const text = (template: string) => render(template, scope, active.placeholders)
+    if (step.type === 'condition' || step.type === 'loop') return decide(step, position)
+    if (step.type === 'approval') {
+      const answer = active.gatekeeper.step(step.id, text(step.message))
+      if (answer === 'approved') return succeeded('approved')
+      if (answer === 'denied') await this.finish(active, 'stopped', `You said no at ${step.id}`)
+      else this.pause(active, null)
+      return 'later'
+    }
+    if (step.type === 'handoff' && position.childRunId) return this.handoffResult(position.childRunId)
+
+    if (!(await this.ensureComputer(active))) return 'later'
+    const container = active.container ?? ''
+    switch (step.type) {
+      case 'agent':
+        await this.startAgent(active, text(step.prompt), resume)
+        return 'later'
+      case 'handoff':
+        return this.handOff(active, container, step.id, step.bot, text(step.task), step.files.map(text))
+      case 'shell': {
+        const work = shellCommand(step.command, scope, active.placeholders)
+        // What the user approves shows the values that will be used.
+        const shown = text(step.command)
+        const verdict = active.gatekeeper.gate({ kind: 'tool', toolUseId: `step:${step.id}`, name: 'shell', input: { command: shown } })
+        if (verdict.verdict === 'deny') return failed(verdict.reason)
+        if (verdict.verdict === 'pause') return this.pauseStep(active)
+        const done = await this.execStep(active, container, 'shell', { command: shown }, work)
+        if (done === 'later') return done
+        const values = { output: done.output, exitCode: String(done.exitCode) }
+        const fine = done.exitCode === 0 || step.allowFailure
+        return { status: done.exitCode === 0 ? 'success' : 'error', port: 'next', values, ...(!fine && { reason: `the command failed with exit code ${done.exitCode}` }) }
+      }
+      case 'http': {
+        const { url, ...work } = httpCommand(step, text)
+        const host = normalizeHost(URL.parse(url)?.hostname ?? '')
+        if (!host) return failed(`${url} is not the address of a public site`)
+        const verdict = active.gatekeeper.network(host)
+        if (!verdict.allow) return active.gatekeeper.isPending(host) ? this.pauseStep(active) : failed(verdict.reason)
+        const done = await this.execStep(active, container, 'http', { method: step.method, url }, work)
+        if (done === 'later') return done
+        const values = readHttpOutput(done.output)
+        const good = done.exitCode === 0 && /^[23]/.test(values.status)
+        const reason = done.exitCode === 0 ? `the site answered with status ${values.status}` : `the request failed: ${values.output.trim()}`
+        return { status: good ? 'success' : 'error', port: 'next', values, ...(!good && !step.allowFailure && { reason }) }
+      }
+      case 'file': {
+        const path = text(step.path)
+        if (step.action === 'write') {
+          const command = 'mkdir -p -- "$(dirname -- "$FILE")" && cat > "$FILE"'
+          const work = { command: `FILE=${shellPath(path)}; ${command}`, stdin: text(step.content) }
+          const done = await this.execStep(active, container, 'file', { action: 'write', path }, work)
+          if (done === 'later') return done
+          return done.exitCode === 0 ? succeeded(path) : failed(done.output.trim())
+        }
+        try {
+          if (step.action === 'save') return succeeded(await this.saveArtifact(active, path))
+          return succeeded((await this.deps.sandbox.readFile(container, path, MAX_STEP_FILE_BYTES)).toString())
+        } catch (error) {
+          return failed(errorMessage(error))
+        }
+      }
+    }
+  }
+
+  /** Runs a step's command in the container, logged like an agent's tool call. */
+  private async execStep(
+    active: ActiveRun, container: string, name: string, input: object, { command, stdin }: ContainerCommand,
+  ): Promise<{ output: string; exitCode: number } | 'later'> {
+    const started = Date.now()
+    const toolUseId = `step-${started}`
+    this.record(active, redactDeep({ type: 'tool.call', toolUseId, name, input } as const, active.hidden))
+    const { output, exitCode, timedOut } = await this.deps.sandbox.exec(container, command, { timeoutSec: STEP_TIMEOUT_SEC, stdin })
+    if (active.finished) return 'later'
+    const clean = redactText(timedOut ? `${output}\n[timed out]` : output, active.hidden)
+    const code = exitCode ?? 1
+    const result = { type: 'tool.result', toolUseId, name, status: code === 0 ? 'success' : 'error', output: clean, image: null, durationMs: Date.now() - started } as const
+    this.record(active, this.complete(active, result, undefined))
+    // Something it needed is waiting for the user, so the step runs again after the decision.
+    if (active.gatekeeper.hasPending()) return this.pauseStep(active)
+    return { output: clean, exitCode: code }
+  }
+
+  private pauseStep(active: ActiveRun): 'later' {
+    this.pause(active, null)
+    return 'later'
+  }
+
+  /** Starts another bot's run and waits for it. Only the task text and the listed files cross over. */
+  private async handOff(active: ActiveRun, container: string, stepId: string, name: string, task: string, files: string[]): Promise<StepResult | 'later'> {
+    const { store, sandbox, blobs } = this.deps
+    const bot = store.listBots().find(({ config }) => config.name === name)
+    if (!bot) return failed(`there is no bot called ${name}`)
+    if (this.isActive(bot.id)) return failed(`${name} is busy with another run`)
+    const copied: string[] = []
+    try {
+      await this.whileIdle(bot.id, async () => {
+        for (const path of files) {
+          const data = await sandbox.readFile(container, path, MAX_ARTIFACT_BYTES)
+          const fileName = basename(path)
+          this.record(active, { type: 'file.uploaded', botId: bot.id, name: fileName, size: data.length, hash: blobs.save(data) })
+          await sandbox.upload(bot.id, fileName, data)
+          copied.push(`/workspace/uploads/${fileName}`)
+        }
+      })
+      if (active.finished) return 'later'
+      const attached = copied.length > 0 ? `\n\nAttached files:\n${copied.map((path) => `- ${path}`).join('\n')}` : ''
+      const child = this.start(bot, task + attached, active.run.id)
+      this.record(active, { type: 'handoff.started', stepId, botId: bot.id, botName: name, childRunId: child.id, files: copied })
+    } catch (error) {
+      return failed(errorMessage(error))
+    }
+    return this.pauseStep(active)
+  }
+
+  private handoffResult(childRunId: string): StepResult {
+    const child = this.deps.store.getRun(childRunId)
+    if (child?.status === 'completed') return succeeded(this.answerOf(childRunId))
+    return failed(`${child?.botName ?? 'The other bot'} did not finish (${[child?.status, child?.reason].filter(Boolean).join(': ')})`)
+  }
+
+  /** What a run produced: an agent's last message, or the output of a workflow's last step. */
+  private answerOf(runId: string): string {
+    const last = this.deps.store
+      .runEvents(runId)
+      .map(({ event }) => event)
+      .findLast((event) => (event.type === 'model.result' && event.text !== '') || event.type === 'step.finished')
+    if (last?.type === 'step.finished') return last.values['output'] ?? ''
+    return last?.type === 'model.result' ? last.text : ''
+  }
+
+  /** Starts an agent worker on a task, optionally continuing from a pause. */
+  private async startAgent(active: ActiveRun, task: string, resume: PausedState | null): Promise<void> {
     const { store } = this.deps
     const { config, run } = active
     const provider = store.getProvider(config.model.providerId)
     if (!provider) throw new Error("This bot's provider no longer exists")
-    if (!active.container) await this.startComputer(active)
-    if (active.stopping) return this.finish(active, 'stopped', stopText(active.stopping))
+    if (!(await this.ensureComputer(active))) return
 
     const remaining = this.remainingLimits(active)
     if (remaining.ms <= 0 || remaining.turns <= 0 || remaining.tokens <= 0) {
       return this.finish(active, 'limit', 'Reached a limit for this run')
     }
     const container = active.container ?? ''
-    active.phase = 'running'
-    this.startClock(active)
     const worker: WorkerHandle = this.deps.spawnWorker({
       onMessage: (raw) => {
         if (active.worker === worker) this.onMessage(active, worker, raw)
@@ -247,7 +447,7 @@ export class RunManager {
     worker.send({
       type: 'start',
       container,
-      task: run.task,
+      task,
       instructions: config.instructions,
       briefing: writeBriefing(config, active.secrets, store.runApprovals(run.id), active.newComputer),
       model: { baseUrl: provider.baseUrl, api: provider.api, apiKey: active.apiKey, modelId: config.model.modelId },
@@ -267,6 +467,7 @@ export class RunManager {
 
     const placed = withPlaceholders(active.secrets)
     const dir = join(this.deps.egressRoot, run.id)
+    active.placeholders = new Map(placed.map(({ name, placeholder }) => [name, placeholder]))
     active.egress = await startEgress({ dir, secrets: placed, policy: this.egressPolicy(active) })
     active.container = await sandbox.start({
       botId: run.botId,
@@ -325,12 +526,13 @@ export class RunManager {
           return
         }
         case 'artifact':
-          return void this.saveArtifact(active, message.path).then((text) => {
+          return void this.saveArtifact(active, message.path).catch((error: unknown) => `Not saved. ${errorMessage(error)}`).then((text) => {
             if (active.worker === worker) worker.send({ type: 'artifact', id: message.id, message: text })
           })
         case 'paused':
           return this.pause(active, message.state)
         case 'done':
+          if (active.config.kind === 'workflow' && message.status === 'completed') return this.finishAgentStep(active, worker)
           return void this.finish(active, message.status, message.reason)
       }
     } catch (error) {
@@ -354,21 +556,31 @@ export class RunManager {
   }
 
   private async saveArtifact(active: ActiveRun, path: string): Promise<string> {
-    if (!active.container) return 'The computer is not running.'
-    try {
-      const data = await this.deps.sandbox.readFile(active.container, path, MAX_ARTIFACT_BYTES)
-      if (active.finished) return 'The run ended.'
-      const name = basename(path)
-      const hash = this.deps.blobs.save(data)
-      this.record(active, { type: 'artifact.saved', name, path, hash, size: data.length })
-      return `Saved ${name} (${data.length} bytes). The user can now download it.`
-    } catch (error) {
-      return `Not saved. ${errorMessage(error)}`
-    }
+    if (!active.container) throw new Error('The computer is not running')
+    const data = await this.deps.sandbox.readFile(active.container, path, MAX_ARTIFACT_BYTES)
+    if (active.finished) throw new Error('The run ended')
+    const name = basename(path)
+    const hash = this.deps.blobs.save(data)
+    this.record(active, { type: 'artifact.saved', name, path, hash, size: data.length })
+    return `Saved ${name} (${data.length} bytes). The user can now download it.`
   }
 
-  /** The agent is saved and its worker ends, but its computer keeps running while the app is open. */
-  private pause(active: ActiveRun, state: PausedState): void {
+  private finishAgentStep(active: ActiveRun, worker: WorkerHandle): void {
+    active.worker = null
+    worker.kill()
+    const events = this.deps.store.runEvents(active.run.id).map(({ event }) => event)
+    const started = events.findLast((event) => event.type === 'step.started')
+    if (started?.type !== 'step.started') throw new Error('No step was in progress')
+    const answer = events.slice(events.lastIndexOf(started)).findLast((event) => event.type === 'model.result' && event.text !== '')
+    const output = answer?.type === 'model.result' ? answer.text : ''
+    if (this.finishStep(active, started.stepId, succeeded(output))) this.track(active, () => this.advance(active, null))
+  }
+
+  /**
+   * An agent is saved and its worker ends, but its computer keeps running while the app is open. Other
+   * steps have nothing to save, because the log says where the workflow is.
+   */
+  private pause(active: ActiveRun, state: PausedState | null): void {
     const { store } = this.deps
     this.stopClock(active)
     const worker = active.worker
@@ -387,10 +599,11 @@ export class RunManager {
   private resumeIfDecided(runId: string): void {
     const { store } = this.deps
     const run = store.getRun(runId)
-    if (run?.status !== 'waiting' || store.runApprovals(runId).some(({ status }) => status === 'pending')) return
+    if (this.closing || run?.status !== 'waiting' || store.openChildren(runId).length > 0) return
+    if (store.runApprovals(runId).some(({ status }) => status === 'pending')) return
     const paused = store.getPausedRun(runId)
     const existing = this.active.get(runId)
-    if (existing?.finished) return
+    if (existing?.finished || existing?.stopping) return
     const config = existing?.config ?? this.configOf(runId)
     const active = existing ?? this.activate(run, config, paused?.activeMs ?? 0, true)
     active.phase = 'starting'
@@ -398,7 +611,7 @@ export class RunManager {
     this.deps.publish({ type: 'run', run: active.run })
     this.track(active, async () => {
       this.record(active, { type: 'run.resumed', newComputer: !existing })
-      await this.launch(active, PausedState.parse(paused?.state))
+      await this.launch(active, PausedState.nullable().parse(paused?.state))
     })
   }
 
@@ -477,6 +690,8 @@ export class RunManager {
     }
     publish({ type: 'run', run: store.finishRun(runId, status, reason) })
     for (const approval of cancelled) publish({ type: 'approval', approval: { ...approval, status: 'cancelled' } })
+    const parent = store.getRun(runId)?.parentRunId
+    if (parent) this.resumeIfDecided(parent)
   }
 
   private record(active: ActiveRun, event: AuditEvent): void {
@@ -488,3 +703,6 @@ export class RunManager {
 function stopText(by: StopReason): string {
   return { user: 'Stopped by you', 'time limit': 'Reached the time limit', 'app exit': 'Mithril was closed' }[by]
 }
+
+/** Paths are relative to the bot's workspace, the folder commands start in. */
+const shellPath = (path: string) => quote(path.startsWith('-') ? `./${path}` : path)

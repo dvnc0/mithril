@@ -8,6 +8,7 @@ import { DockerRuntime } from '../sandbox/docker.ts'
 import { errorMessage } from '../shared/errors.ts'
 import { BlobStore } from './blobs.ts'
 import { DesktopViews } from './desktop.ts'
+import { botProblems, handoffTargets } from '../shared/bot.ts'
 import { registerIpc } from './ipc.ts'
 import { fetchModels } from './models.ts'
 import { RunManager, type SpawnWorker } from './runs.ts'
@@ -109,6 +110,7 @@ async function main(): Promise<void> {
   const cleanup = sandbox
     .removeOrphans()
     .catch((error: unknown) => console.error('Could not clean up old containers:', errorMessage(error)))
+    .then(() => runs.resumeWaiting())
 
   registerIpc(
     {
@@ -117,10 +119,15 @@ async function main(): Promise<void> {
         if (!store.getProvider(config.model.providerId)) throw new Error('Choose a provider')
         const missing = config.secrets.find((name) => !store.getSecret({ name }))
         if (missing) throw new Error(`There is no secret named ${missing}`)
+        const [problem] = botProblems(id, config, store.listBots())
+        if (problem) throw new Error(problem)
         return store.saveBot(id, config)
       },
       'bots:delete': (id) =>
         runs.whileIdle(id, async () => {
+          const name = store.getBot(id)?.config.name
+          const user = store.listBots().find((bot) => name !== undefined && handoffTargets(bot.config).includes(name))
+          if (user) throw new Error(`${user.config.name} hands off to this bot. Remove that step first.`)
           await sandbox.resetWorkspace(id)
           store.deleteBot(id)
           return null
@@ -176,6 +183,7 @@ async function main(): Promise<void> {
         await cleanup
         const bot = store.getBot(botId)
         if (!bot) throw new Error('That bot no longer exists')
+        if (!task && bot.config.kind === 'agent') throw new Error('Describe the task')
         return runs.start(bot, task)
       },
       'runs:stop': async (id) => {

@@ -2,11 +2,14 @@ import { z } from 'zod'
 import { HostPattern } from './hosts.ts'
 import { DEFAULT_POLICY, Policy } from './policy.ts'
 import { SecretName } from './secret.ts'
+import { Workflow, workflowProblems } from './workflow.ts'
 
-export const BotConfig = z.strictObject({
+export const BotConfig = z
+  .strictObject({
   schemaVersion: z.literal(1),
   name: z.string().trim().min(1, 'Name is required').max(80),
-  kind: z.literal('agent'),
+  /** An agent picks its own steps. A workflow follows the steps in `workflow`. */
+  kind: z.enum(['agent', 'workflow']),
   instructions: z.string().max(50_000),
   model: z.strictObject({
     providerId: z.string().min(1, 'Choose a provider'),
@@ -25,10 +28,42 @@ export const BotConfig = z.strictObject({
   network: z.strictObject({ allow: z.array(HostPattern).max(500) }).default({ allow: [] }),
   secrets: z.array(SecretName).max(100).default([]),
   policy: Policy.default(DEFAULT_POLICY),
+  // Kept while the bot is an agent, so switching back and forth loses nothing.
+  workflow: Workflow.optional(),
 })
+  .superRefine((config, context) => {
+    if (config.kind !== 'workflow') return
+    const problems = workflowProblems(config.workflow ?? { steps: [], edges: [] }, config.secrets)
+    if (config.policy.shell === 'deny' && config.workflow?.steps.some(({ type }) => type === 'shell')) {
+      problems.push('This workflow has shell steps, but shell commands are blocked for this bot')
+    }
+    for (const message of problems) context.addIssue({ code: 'custom', path: ['workflow'], message })
+  })
 export type BotConfig = z.infer<typeof BotConfig>
 
 export type Bot = { id: string; config: BotConfig; updatedAt: string }
+
+/** Bots that `config` hands work to, by name. */
+export const handoffTargets = (config: BotConfig): string[] =>
+  config.kind === 'workflow' ? (config.workflow?.steps ?? []).flatMap((step) => (step.type === 'handoff' ? [step.bot] : [])) : []
+
+/** Problems that depend on the user's other bots. Handoffs refer to bots by name, so names must be unique. */
+export function botProblems(id: string | undefined, config: BotConfig, others: Bot[]): string[] {
+  const rest = others.filter((bot) => bot.id !== id)
+  if (rest.some((bot) => bot.config.name === config.name)) return [`Another bot is already called ${config.name}`]
+  const targets = new Map([...rest.map(({ config: other }) => [other.name, handoffTargets(other)] as const), [config.name, handoffTargets(config)] as const])
+  const missing = handoffTargets(config).filter((name) => !targets.has(name))
+  if (missing.length > 0) return missing.map((name) => `There is no bot called ${name} to hand off to`)
+  const seen = new Set<string>()
+  const queue = [...handoffTargets(config)]
+  for (let name = queue.pop(); name !== undefined; name = queue.pop()) {
+    if (name === config.name) return ['Handoffs would lead back to this bot']
+    if (seen.has(name)) continue
+    seen.add(name)
+    queue.push(...(targets.get(name) ?? []))
+  }
+  return []
+}
 
 export const defaultBot = (providerId = ''): BotConfig => ({
   schemaVersion: 1,

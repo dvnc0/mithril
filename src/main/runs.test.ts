@@ -382,3 +382,19 @@ test('many blocked sites make one note', async () => {
   expect(event.output).toContain('Blocked a.dev, b.dev: not allowed sites')
   expect(event.output.match(/Mithril:/g)).toHaveLength(1)
 })
+
+test('page parts can be allowed for browsing bots, but never against the user’s wishes', async () => {
+  const parts = { ...DEFAULT_POLICY, 'network.pageContent': 'allow' } as const
+  configure({ policy: parts })
+  await started()
+  expect(policy.network('cdn.dev', true).allow).toBe(true)
+  expect(policy.network('cdn.dev', false).allow).toBe(false)
+  for (const { id } of store.pendingApprovals()) runs.decide(id, false)
+  expect(policy.network('cdn.dev', true).allow).toBe(false)
+})
+
+test('blocking other sites also blocks page parts', async () => {
+  configure({ policy: { ...DEFAULT_POLICY, 'network.pageContent': 'allow', 'network.newDomain': 'deny' } })
+  await started()
+  expect(policy.network('cdn.dev', true).allow).toBe(false)
+})

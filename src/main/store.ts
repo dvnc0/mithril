@@ -47,6 +47,8 @@ export class Store {
     this.db = new DatabaseSync(path)
     this.db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;')
     this.db.exec(SCHEMA)
+    const columns = this.db.prepare("SELECT name FROM pragma_table_info('runs')").all()
+    if (!columns.some(({ name }) => name === 'parent_run_id')) this.db.exec('ALTER TABLE runs ADD COLUMN parent_run_id TEXT')
   }
 
   close(): void {
@@ -76,7 +78,8 @@ export class Store {
   }
 
   saveBot(id: string | undefined, config: BotConfig): Bot {
-    if (id !== undefined && !this.getBot(id)) throw new Error('That bot no longer exists')
+    const before = id === undefined ? null : this.getBot(id)
+    if (id !== undefined && !before) throw new Error('That bot no longer exists')
     const bot: Bot = { id: id ?? shortId(), config, updatedAt: new Date().toISOString() }
     this.transaction(() => {
       this.db
@@ -86,8 +89,19 @@ export class Store {
         )
         .run(bot.id, JSON.stringify(config), bot.updatedAt)
       this.append(null, change('bot', bot.id, id ? 'updated' : 'created', config))
+      if (before && before.config.name !== config.name) this.renameHandoffs(before.config.name, config.name)
     })
     return bot
+  }
+
+  /** Handoffs refer to bots by name, so they follow a renamed bot. */
+  private renameHandoffs(from: string, to: string): void {
+    for (const { id, config } of this.listBots()) {
+      const { workflow } = config
+      if (!workflow?.steps.some((step) => step.type === 'handoff' && step.bot === from)) continue
+      const steps = workflow.steps.map((step) => (step.type === 'handoff' && step.bot === from ? { ...step, bot: to } : step))
+      this.saveBot(id, { ...config, workflow: { ...workflow, steps } })
+    }
   }
 
   deleteBot(id: string): void {
@@ -216,11 +230,12 @@ export class Store {
     return this.db.prepare("SELECT 1 FROM runs WHERE bot_id = ? AND status = 'waiting'").get(botId) !== undefined
   }
 
-  createRun(bot: Bot, task: string): Run {
+  createRun(bot: Bot, task: string, parentRunId: string | null = null): Run {
     const run: Run = {
       id: shortId(),
       botId: bot.id,
       botName: bot.config.name,
+      parentRunId,
       task,
       status: 'running',
       reason: null,
@@ -228,8 +243,8 @@ export class Store {
       finishedAt: null,
     }
     this.db
-      .prepare('INSERT INTO runs VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
-      .run(run.id, run.botId, run.botName, run.task, run.status, run.reason, run.startedAt, run.finishedAt)
+      .prepare('INSERT INTO runs (id, bot_id, bot_name, parent_run_id, task, status, started_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
+      .run(run.id, run.botId, run.botName, parentRunId, run.task, run.status, run.startedAt)
     return run
   }
 
@@ -252,6 +267,15 @@ export class Store {
 
   listRuns(limit = 200): Run[] {
     return this.db.prepare('SELECT * FROM runs ORDER BY rowid DESC LIMIT ?').all(limit).map(toRun)
+  }
+
+  waitingRuns(): Run[] {
+    return this.db.prepare("SELECT * FROM runs WHERE status = 'waiting'").all().map(toRun)
+  }
+
+  /** Runs this one handed off to that have not finished. */
+  openChildren(runId: string): Run[] {
+    return this.db.prepare("SELECT * FROM runs WHERE parent_run_id = ? AND status IN ('running', 'waiting')").all(runId).map(toRun)
   }
 
   unfinishedRuns(): Run[] {
@@ -354,6 +378,7 @@ const toRun = (row: Row): Run => ({
   id: String(row['id']),
   botId: String(row['bot_id']),
   botName: String(row['bot_name']),
+  parentRunId: row['parent_run_id'] === null ? null : String(row['parent_run_id']),
   task: String(row['task']),
   status: RunStatus.parse(row['status']),
   reason: row['reason'] === null ? null : String(row['reason']),

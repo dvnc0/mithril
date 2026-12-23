@@ -9,6 +9,8 @@ export const Policy = z.strictObject({
   browser: PolicyChoice.default('allow'),
   computer: PolicyChoice.default('deny'),
   'network.newDomain': PolicyChoice,
+  /** Whether pages in the browser may load parts from any public site. Has no effect if other sites are blocked. */
+  'network.pageContent': z.enum(['allow', 'deny']).default('deny'),
   'secrets.use': PolicyChoice,
 })
 export type Policy = z.infer<typeof Policy>
@@ -22,6 +24,7 @@ export const DEFAULT_POLICY: Policy = {
   browser: 'allow',
   computer: 'deny',
   'network.newDomain': 'ask',
+  'network.pageContent': 'deny',
   'secrets.use': 'ask',
 }
 
@@ -33,6 +36,7 @@ export const ApprovalSubject = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('tool'), toolUseId: z.string(), name: z.string(), input: z.unknown() }),
   z.object({ kind: z.literal('network'), host: z.string() }),
   z.object({ kind: z.literal('secret'), name: z.string(), host: z.string() }),
+  z.object({ kind: z.literal('step'), stepId: z.string(), message: z.string() }),
 ])
 export type ApprovalSubject = z.infer<typeof ApprovalSubject>
 

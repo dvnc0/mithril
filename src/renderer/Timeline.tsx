@@ -1,9 +1,11 @@
-import { useEffect, useRef, useState, type ReactNode } from 'react'
+import { useContext, useEffect, useRef, useState, type ReactNode } from 'react'
 import type { AuditRecord } from '../shared/events.ts'
 import { errorMessage } from '../shared/errors.ts'
 import { call } from './api.ts'
 import { describeCall, describeSubject } from './describe.ts'
-import { formatDuration, formatSize, StatusBadge } from './ui.tsx'
+import { STEP_LABELS } from './steps.ts'
+import type { StepType } from '../shared/workflow.ts'
+import { formatDuration, formatSize, OpenRun, StatusBadge } from './ui.tsx'
 
 export type LiveText = { text: string; output: Record<string, string> }
 export const NO_LIVE_TEXT: LiveText = { text: '', output: {} }
@@ -97,11 +99,42 @@ function Artifact({ runId, name, hash, size }: { runId: string; name: string; ha
   )
 }
 
+/** Agents and commands already show their results, so this covers the other kinds of step. */
+function StepOutcome({ record, records }: { record: AuditRecord; records: AuditRecord[] }) {
+  const { event } = record
+  if (event.type !== 'step.finished') return null
+  const start = records.findLast(({ seq, event: other }) => seq < record.seq && other.type === 'step.started')?.event
+  const kind = start?.type === 'step.started' ? start.kind : ''
+  const output = event.values['output'] ?? ''
+  if (kind === 'handoff') return <div className="entry prose">{output}</div>
+  if (event.status === 'success' && kind === 'condition') return <Note record={record}>{output === 'true' ? 'Yes' : 'No'}</Note>
+  if (event.status === 'success' && kind === 'loop') return <Note record={record}>{output}</Note>
+  return null
+}
+
 function Entry({ record, records, live }: { record: AuditRecord; records: AuditRecord[]; live: LiveText }) {
   const { event } = record
+  const openRun = useContext(OpenRun)
   switch (event.type) {
     case 'run.started':
-      return <div className="entry task">{event.task}</div>
+      return event.task ? <div className="entry task">{event.task}</div> : null
+    case 'step.started':
+      return (
+        <h2 className="entry step-head">
+          {event.stepId} <span className="hint">{STEP_LABELS[event.kind as StepType]?.name ?? event.kind}</span>
+        </h2>
+      )
+    case 'step.finished':
+      return <StepOutcome record={record} records={records} />
+    case 'handoff.started':
+      return (
+        <Note record={record}>
+          Handed off to {event.botName}{' '}
+          <button className="link" onClick={() => openRun(event.childRunId)}>
+            Open its run
+          </button>
+        </Note>
+      )
     case 'sandbox.started':
       return <Note record={record}>Computer started</Note>
     case 'model.call':

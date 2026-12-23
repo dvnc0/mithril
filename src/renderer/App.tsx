@@ -4,15 +4,17 @@ import type { Run, VerifyResult } from '../shared/events.ts'
 import type { SystemStatus } from '../shared/ipc.ts'
 import type { Approval } from '../shared/policy.ts'
 import type { Provider } from '../shared/provider.ts'
+import { fromYaml } from '../shared/document.ts'
 import type { Secret } from '../shared/secret.ts'
 import { call, onRunUpdate } from './api.ts'
-import { BotView, RunList } from './BotView.tsx'
+import { BotView, RunList, type ImportedBot } from './BotView.tsx'
 import { ProvidersView } from './ProvidersView.tsx'
 import { RunView } from './RunView.tsx'
 import { SecretsView } from './SecretsView.tsx'
-import { ErrorNote, useAction } from './ui.tsx'
+import { ErrorNote, OpenRun, useAction } from './ui.tsx'
 
-type View = { page: 'bot'; id: string | null } | { page: 'runs'; runId: string | null } | { page: 'providers' } | { page: 'secrets' }
+type View =
+  | { page: 'bot'; id: string | null; imported?: ImportedBot } | { page: 'runs'; runId: string | null } | { page: 'providers' } | { page: 'secrets' }
 
 export function App() {
   const [bots, setBots] = useState<Bot[]>([])
@@ -60,11 +62,25 @@ export function App() {
   const ready = status !== null && status.docker.ok && status.imageReady
 
   return (
+    <OpenRun value={(runId) => setView({ page: 'runs', runId })}>
     <div className="app">
       <aside>
         <div className="brand">Mithril</div>
         <div className="side-head">
           <h2>Bots</h2>
+          <span className="spacer" />
+          <label className="button">
+            Import
+            <input
+              type="file"
+              accept=".yaml,.yml,.json"
+              onChange={(event) => {
+                const [file] = event.target.files ?? []
+                event.target.value = ''
+                if (file) void act(async () => setView({ page: 'bot', id: null, imported: fromYaml(await file.text(), providers) }))
+              }}
+            />
+          </label>
           <button aria-label="New bot" disabled={providers.length === 0} onClick={() => setView({ page: 'bot', id: null })}>
             New
           </button>
@@ -78,7 +94,7 @@ export function App() {
             >
               <span className="clip">{bot.config.name}</span>
               {runs.some((run) => run.botId === bot.id && run.status === 'running') && <span className="dot" title="Running" />}
-              {runs.some((run) => run.botId === bot.id && run.status === 'waiting') && <span className="dot dot-waiting" title="Needs approval" />}
+              {runs.some((run) => run.botId === bot.id && run.status === 'waiting') && <span className="dot dot-waiting" title="Waiting" />}
             </button>
           ))}
         </nav>
@@ -104,8 +120,10 @@ export function App() {
         )}
         {view?.page === 'bot' && (
           <BotView
-            key={view.id ?? 'new'}
+            key={view.id ?? (view.imported ? `import ${importCount(view.imported)}` : 'new')}
             bot={activeBot}
+            bots={bots}
+            imported={view.imported ?? null}
             providers={providers}
             secrets={secrets}
             approvals={approvals}
@@ -126,7 +144,18 @@ export function App() {
         )}
       </main>
     </div>
+    </OpenRun>
   )
+}
+
+const imports = new WeakMap<ImportedBot, number>()
+let importsSeen = 0
+
+/** Tells one import from the next, so that importing again starts a fresh draft. */
+function importCount(imported: ImportedBot): number {
+  const known = imports.get(imported) ?? ++importsSeen
+  imports.set(imported, known)
+  return known
 }
 
 function SetupNotice({ status, onRefresh }: { status: SystemStatus; onRefresh: () => Promise<void> }) {

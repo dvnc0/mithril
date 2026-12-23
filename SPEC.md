@@ -1,6 +1,6 @@
 # Spec: Mithril
 
-Status: approved 2026-12-23 · Milestones 1 to 3 built
+Status: approved 2026-12-23 · Milestones 1 to 4 built
 
 ## Objective
 
@@ -30,7 +30,7 @@ User: one person, on Linux. Other platforms should not be ruled out, but get no 
 
 TypeScript (strict), pnpm, Electron 45, electron-vite 6, React, `@xyflow/react` 13 (builder),
 `@strands-agents/sdk` 1.29 (pinned exactly: its routing API is marked provisional), Zod 4,
-Node's built-in `node:sqlite`, the `docker` CLI, noVNC (live desktop view), Vitest, Playwright.
+`yaml`, Node's built-in `node:sqlite`, the `docker` CLI, noVNC (live desktop view), Vitest, Playwright.
 
 ## Architecture
 
@@ -110,21 +110,23 @@ same document, so switching views loses nothing.
 schemaVersion: 1
 name: release-notes
 kind: workflow            # or: agent
-models: { strategy: fallback, candidates: [openrouter/model-a, azure/model-b] }
+model: { provider: OpenRouter, modelId: vendor/model-a }   # several models with routing: milestone 5
 sandbox: { memoryMb: 4096, cpus: 2 }
 network: { allow: [api.github.com] }
 secrets: [GITHUB_TOKEN]   # names only; values never appear in config
 policy: { shell: allow, browser: allow, computer: deny, secrets.use: ask, network.newDomain: ask }
-limits: { maxSteps: 60, maxCostUsd: 2 }
+limits: { maxTurns: 60, maxTokens: 500000, maxMinutes: 30 }
 workflow:
-  nodes:
+  steps:
     - { id: fetch, type: agent, prompt: "Collect PRs merged since the last tag" }
     - { id: check, type: approval, message: "Publish these notes?" }
-    - { id: publish, type: handoff, bot: publisher, input: { notes: "{{fetch.output}}" } }
-  edges: [[fetch, check], [check, publish]]
+    - { id: publish, type: handoff, bot: publisher, task: "Publish: {{fetch.output}}" }
+  edges:
+    - { from: fetch, to: check }
+    - { from: check, to: publish }
 ```
 
-- **Node types:** `agent`, `shell`, `http`, `condition`, `loop`, `approval`, `file`, `handoff`.
+- **Step types:** `agent`, `shell`, `http`, `condition`, `loop`, `approval`, `file`, `handoff`.
 - **Handoff:** the target bot runs in its own sandbox with its own secrets and policy. Only declared
   inputs and files cross, and both sides are audited. Handoff cycles are rejected at save time.
 - **Conditions** use a small expression language, never `eval`.
@@ -289,6 +291,25 @@ Known limits:
 - A secret visible on screen will appear in screenshots; only text is redacted.
 - Screenshots and saved files are kept indefinitely in the app's data folder.
 - The bot's computer exists only during a run, so signing in to a site by hand needs a run in progress.
+
+### Milestone 4 notes
+
+- **Workflows run one step at a time.** Each bot has one computer, so steps do not run in parallel. Every step has
+  one way out, except conditions (`true`, `false`) and loops (`again`, `done`). Only a loop may lead backwards.
+- **Mithril runs workflows itself** instead of using Strands' `Graph`, because steps such as approvals and
+  handoffs belong to the main process. Each agent step is a fresh agent that sees only its prompt.
+- **The audit log is the workflow's state.** A resumed run finds its place from the steps the log says are done.
+- **Earlier output is data.** In commands it is passed as shell variables, so it cannot run as code. It could still
+  mislead an agent step, like any other text.
+- **Policies apply to steps too.** A command or request that needs approval runs again after it is given, so a
+  script that was blocked halfway may run twice.
+- **Handoffs** refer to bots by name, so names are unique and renaming a bot updates the workflows that use it. The
+  calling run waits, keeps its computer, and gets the other bot's last answer. If that bot is busy or does not
+  finish, the step fails.
+- **Page content setting.** `network.pageContent: allow` lets the browser load anything from public sites, for pages
+  that need many of them. It is off by default because a misled bot could use it to send data anywhere. It covers
+  all browser traffic, including links the bot follows, but not addresses it opens directly.
+- Imported files open as an unsaved draft with a summary of what the bot could do.
 
 ## Risks
 

@@ -1,11 +1,11 @@
-import { useEffect, useState } from 'react'
+import { useContext, useEffect, useState } from 'react'
 import type { AuditRecord, Run } from '../shared/events.ts'
 import type { Approval } from '../shared/policy.ts'
 import { call, onRunUpdate } from './api.ts'
 import { describeCall } from './describe.ts'
 import { Desktop } from './Desktop.tsx'
 import { NO_LIVE_TEXT, Timeline, type LiveText } from './Timeline.tsx'
-import { ErrorNote, StatusBadge, useAction } from './ui.tsx'
+import { ErrorNote, OpenRun, StatusBadge, useAction } from './ui.tsx'
 
 export function RunView({ run, approvals }: { run: Run; approvals: Approval[] }) {
   const [records, setRecords] = useState<AuditRecord[]>([])
@@ -66,6 +66,8 @@ export function RunView({ run, approvals }: { run: Run; approvals: Approval[] })
       current = false
     }
   }, [run.id, run.status])
+  const openRun = useContext(OpenRun)
+  const parent = run.parentRunId
   const started = records.some(({ event }) => event.type === 'sandbox.started')
   const pending = approvals.filter((approval) => approval.runId === run.id)
   const sites = pending.filter(({ subject }) => subject.kind === 'network')
@@ -74,8 +76,13 @@ export function RunView({ run, approvals }: { run: Run; approvals: Approval[] })
   return (
     <div className="run">
       <div className="run-bar">
-        <StatusBadge status={run.status} />
+        <StatusBadge status={run.status} needsUser={pending.length > 0} />
         <span className="hint">{new Date(run.startedAt).toLocaleString()}</span>
+        {parent && (
+          <button type="button" className="link" onClick={() => openRun(parent)}>
+            Started by a handoff
+          </button>
+        )}
         {(run.status === 'running' || run.status === 'waiting') && (
           <button
             className="danger"
@@ -203,6 +210,7 @@ function ApprovalCard({ approval }: { approval: Approval }) {
             <span className="hint">Applies to the rest of this run. The bot could send anything on its computer there.</span>
           </>
         )}
+        {subject.kind === 'step' && <strong className="prose">{subject.message}</strong>}
         {subject.kind === 'secret' && (
           <>
             <strong>
