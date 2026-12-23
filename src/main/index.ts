@@ -4,6 +4,7 @@ import { copyFile, writeFile } from 'node:fs/promises'
 import { basename, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { app, BrowserWindow, dialog, Notification, session, shell, utilityProcess } from 'electron'
+import icon from '../../resources/icon.png?asset'
 import { DockerRuntime } from '../sandbox/docker.ts'
 import { errorMessage } from '../shared/errors.ts'
 import { BlobStore } from './blobs.ts'
@@ -40,6 +41,7 @@ function createWindow(): BrowserWindow {
     minWidth: 860,
     minHeight: 560,
     title: 'Mithril',
+    icon,
     backgroundColor: '#12171a',
     autoHideMenuBar: true,
     webPreferences: {
@@ -101,7 +103,7 @@ async function main(): Promise<void> {
     )
   const notify = (title: string, body: string) => {
     if (!Notification.isSupported()) return
-    const notification = new Notification({ title, body: body.slice(0, 300) })
+    const notification = new Notification({ icon, title, body: body.slice(0, 300) })
     notification.on('click', () => window?.show())
     notification.show()
   }

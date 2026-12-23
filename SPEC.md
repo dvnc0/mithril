@@ -182,6 +182,7 @@ src/egress/     proxy, allowlist, secret substitution
 src/sandbox/    SandboxRuntime interface, Docker implementation
 src/preload/    contextBridge API
 src/renderer/   React UI
+resources/      app icon (icon.png is rendered from icon.svg)
 sandbox-image/  Dockerfile, seccomp profile, entrypoint
 tests/          sandbox/ and e2e/ (unit tests sit beside source)
 ```
