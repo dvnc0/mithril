@@ -2,6 +2,7 @@
   "name": "mithril",
   "version": "0.1.0",
   "private": true,
+  "license": "Unlicense",
   "type": "module",
   "description": "Isolated AI bots, each with its own sandboxed computer",
   "main": "./out/main/index.js",

@@ -21,6 +21,7 @@ further, and everything it does is logged.
 - [Bots as YAML](#bots-as-yaml)
 - [Safety](#safety)
 - [Development](#development)
+- [License](#license)
 
 ## Getting started
 
@@ -251,3 +252,11 @@ computer's kernel, so they isolate less strongly than a virtual machine.
 
 The app is Electron, React and TypeScript, with [Strands Agents](https://strandsagents.com) running the AI loop. Its data
 is in `~/.config/mithril`.
+
+## License
+
+Mithril is in the public domain under the [Unlicense](LICENSE): use it however you like, with no warranty.
+
+The exception is `sandbox-image/seccomp.json`, which is adapted from Docker's default profile and stays under the
+[Apache License 2.0](https://www.apache.org/licenses/LICENSE-2.0). It adds the namespace and `chroot` calls that
+Chromium's sandbox needs.
