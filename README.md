@@ -1,31 +1,253 @@
+<img src="resources/icon.svg" width="88" alt="" />
+
 # Mithril
 
-Build and run isolated AI bots, each with its own sandboxed computer. See [SPEC.md](SPEC.md) for the design.
+A desktop app for building AI bots that each work alone, on a computer of their own.
 
-Needs Node 24+, pnpm, Docker, `openssl`, and a system keyring (GNOME Keyring or KWallet).
+Every bot gets a sandboxed Linux desktop with a shell, a web browser and its own files. Bots share nothing: one can
+only pass work to another through a handoff you set up. You decide what each bot may do, it asks before going
+further, and everything it does is logged.
+
+![Building a workflow](docs/builder.png)
+
+- [Getting started](#getting-started)
+- [Agents and workflows](#agents-and-workflows)
+- [Workflow steps](#workflow-steps)
+- [Bot settings](#bot-settings)
+- [Providers and models](#providers-and-models)
+- [Secrets](#secrets)
+- [Connections (MCP)](#connections-mcp)
+- [Running a bot](#running-a-bot)
+- [Bots as YAML](#bots-as-yaml)
+- [Safety](#safety)
+- [Development](#development)
+
+## Getting started
+
+Mithril is built for Linux. You need:
+
+- Node 24 or later, and pnpm
+- Docker
+- `openssl`
+- a system keyring, such as GNOME Keyring or KWallet. Without one, Mithril will not store keys or secrets
 
 ```
 pnpm install
-pnpm sandbox:build   # once, and again when sandbox-image/ changes; about 1.2 GB. The app also has a button for this
+pnpm sandbox:build   # builds the bots' computer, about 1.2 GB
 pnpm dev
 ```
 
-A bot is either an **agent**, which works out its own steps, or a **workflow**, which follows steps you draw.
-Edit it as a form, on a canvas, or as YAML; all three show the same bot. Import a bot file from the sidebar and
-export one from the YAML tab.
+Build the sandbox again whenever `sandbox-image/` changes. The app also has a button for it.
 
-Workflow steps can run commands or TypeScript on the bot's computer, drive its browser, call APIs and connected tools,
-ask you questions, and more.
+Then, in the app:
 
-Add MCP servers on the Connections page, with no sign-in, an API key, or a sign-in in your browser. Then choose in each
-bot's settings which of their tools it may use.
+1. **Add a provider** on the Providers page, with its API key.
+2. **Create a bot** with **New**. Give it a name, choose a model, and write its instructions.
+3. **Give it a task** on the Run tab and press **Start run**, or Ctrl+Enter.
 
-Each bot has a shell, a web browser, and a desktop you can watch and take over while it runs, or open yourself between
-runs to sign in to a site or look around. Mouse and
-keyboard control is off by default; turn it on in the bot's settings if its model can read images.
+## Agents and workflows
 
-Under Settings, a bot can use several models (switch when one fails, let a small model pick, or use another for
-screenshots), run on a schedule while Mithril is open, and stop at a cost limit. Bots keep facts between runs; see
-them on the Memory tab.
+| | Agent | Workflow |
+|---|---|---|
+| How it works | You describe a task and the AI works out the steps | It follows steps you draw |
+| Good for | Open-ended work, such as research or fixing something | Work that should go the same way every time |
+| Uses AI | Throughout | Only in its Agent steps, if it has any |
 
-Checks: `pnpm typecheck`, `pnpm lint`, `pnpm test`, `pnpm test:sandbox` (Docker), `pnpm test:e2e` (opens windows).
+You can edit a bot as a form (Settings), as a diagram (Steps, for workflows) or as text (YAML). All three show the same
+bot. Switching a bot between agent and workflow keeps its steps.
+
+## Workflow steps
+
+Click a step to add it below the selected one, or drag it onto the canvas. Drag between the dots to connect steps.
+
+| Group | Step | What it does |
+|---|---|---|
+| Bots | Agent | The AI works on a prompt, using the bot's computer. It can have its own model |
+| | Handoff | Gives work, and files if you like, to another bot and waits for its answer |
+| Actions | Command | Runs a shell command |
+| | TypeScript | Runs your code with Node 24 |
+| | Browser | Opens or reads a page, clicks, types, presses a key, or takes a picture |
+| | API request | Calls an API, with a query, headers, a body and up to 5 extra tries. Can take one value from a JSON answer |
+| | Connected tool | Calls a tool from one of your [connections](#connections-mcp) |
+| | File | Reads or writes a file, or saves it for you to download |
+| Flow | Condition | Goes one of two ways |
+| | Loop | Goes back and repeats until something is true, up to a limit you set |
+| | Wait | Pauses, for up to a day |
+| You | Approval | Asks you before continuing |
+| | Question | Asks you something and uses your answer |
+| | Message | Shows you a result, with a desktop notification if you like |
+| Data | Pick a value | Takes one value out of JSON |
+| | Memory | Keeps a fact for later runs, looks one up, or forgets it |
+
+Steps run one at a time. If a command, code, browser, API or connected tool step fails, the run stops unless you tell
+that step to continue.
+
+### Using earlier results
+
+Click a value under **Insert** to put it in the field you are editing.
+
+| Where | How it looks |
+|---|---|
+| Most fields | `{{task}}`, `{{fetch.output}}`, `{{secrets.GITHUB_TOKEN}}` |
+| Conditions and loops | `count.output > 3 and not (call.status == 404)` |
+| TypeScript | `task`, `steps.fetch.output`, `process.env.GITHUB_TOKEN` |
+
+`task` is what you typed when starting the run. Every step has an `output`; commands also have an `exitCode`, and API
+requests a `status`. In TypeScript, write `steps['sum-up'].output` for a name with a hyphen. Conditions can use `==`, `!=`, `<`, `<=`, `>`, `>=`, `contains`, `and`, `or`, `not` and brackets.
+
+A TypeScript step passes on whatever it returns:
+
+```ts
+const items = JSON.parse(steps.fetch.output)
+return items.filter((item: { open: boolean }) => item.open).length
+```
+
+Types are removed, not checked. Use `await import('node:fs/promises')` for modules.
+
+## Bot settings
+
+**Access.** Each kind of action can be allowed, blocked, or set to ask you first.
+
+| Setting | Starts as | Notes |
+|---|---|---|
+| Allowed sites | none | One per line. `*.example.com` includes subdomains |
+| Other sites | Ask | Allowing this opens every public site |
+| Let web pages load content from any public site | Off | For pages that need many other sites. A misled bot could use it to send data anywhere |
+| Shell commands | Allow | Also covers TypeScript steps. They run only in the bot's own computer |
+| Web browser | Allow | |
+| Mouse and keyboard | Block | Needs a model that can read images |
+| Using a secret | Ask | You also choose which secrets the bot has |
+| Using a connected tool | Ask | You also choose which connections and tools the bot has |
+
+**Computer.** Memory (2048 MB at first) and CPUs (2).
+
+**Limits per run.** A run stops at 40 agent turns, 500,000 tokens or 30 minutes unless you change them. You can add a cost
+limit, which needs a known price for every model the bot uses. Time spent waiting for you does not count.
+
+**Schedule.** Run every so many minutes, or at a time on chosen days. Schedules work only while Mithril is open, and
+missed times are skipped.
+
+**Reset computer** deletes everything on the bot's computer. Otherwise its files and website sign-ins stay between runs.
+
+## Providers and models
+
+Mithril works with any service that speaks the OpenAI API. There are presets for OpenRouter, OpenAI, Azure OpenAI,
+Fireworks and Ollama on your own computer, or you can enter another address. Both Chat Completions and Responses are
+supported.
+
+A bot can use several models:
+
+| Option | What happens |
+|---|---|
+| Always use the model above | One model does everything |
+| Switch to another model if it fails | The others are tried in order |
+| Let a small model pick the best one for each task | It chooses using your notes on what each is good for |
+| Switch to another model for screenshots | Lets a model that cannot read images do the rest |
+
+Costs are estimates. If a provider does not give a model's price, you can enter it yourself.
+
+## Secrets
+
+Add a secret on the Secrets page with the sites that may receive it, then choose which bots may use it. The bot sees
+only a stand-in, as an environment variable:
+
+```
+curl -H "Authorization: Bearer $GITHUB_TOKEN" https://api.github.com/user
+```
+
+Mithril swaps in the real value as the request leaves, only in its headers and only for the sites you listed.
+
+To use a website that needs a login, open the bot's computer and sign in yourself. The bot stays signed in.
+
+## Connections (MCP)
+
+Connect MCP servers to give bots more tools. Enter the server's address and how to sign in:
+
+- **No sign-in**
+- **API key**, in whichever header the server expects
+- **Sign in with your browser**, for OAuth and SSO. If the server asks you to register an app first, use the redirect
+  address `http://127.0.0.1:33418/callback`
+
+Then choose the connection in a bot's settings, with all its tools or only some. Bots see only the tools listed on the
+Connections page, so if the server adds more, reload the list.
+
+Servers that run as a local command are not supported yet. A bot's allowed sites do not limit its connected tools.
+
+## Running a bot
+
+![A finished run](docs/run.png)
+
+- **Attach files** to a task; the bot finds them in `/workspace/uploads`.
+- **Watch the screen** as it works. **Enlarge** makes it bigger, and **Take control** pauses the bot while you use its
+  mouse and keyboard.
+- **Answer requests** as they come up. A run waiting for you survives closing the app.
+- **Download** files the bot saves for you.
+- **Open computer** uses the bot's computer between runs, to sign in to a site or look around.
+
+The Memory tab shows what the bot remembers between runs, and lets you delete it.
+
+Run history has every run, with its commands, model calls, costs, network requests and your decisions. **Export log**
+saves one run, and **Verify log** checks that no entry has been changed.
+
+## Bots as YAML
+
+Export a bot from its YAML tab and bring one in with **Import**, which also reads JSON. Before you create an imported bot,
+Mithril shows what it could reach and do. Files never contain secret values.
+
+```yaml
+schemaVersion: 1
+name: Issue digest
+kind: workflow
+instructions: Be brief.
+model: { provider: OpenRouter, modelId: vendor/model }
+sandbox: { memoryMb: 2048, cpus: 2 }
+limits: { maxTurns: 40, maxTokens: 500000, maxMinutes: 30 }
+network: { allow: [api.github.com] }
+secrets: [GITHUB_TOKEN]
+policy: { shell: allow, network.newDomain: ask, secrets.use: ask }
+schedule: { type: times, at: "09:00", days: [1, 2, 3, 4, 5] } # 0 is Sunday
+workflow:
+  steps:
+    - id: fetch
+      type: http
+      url: https://api.github.com/issues
+      headers: { Authorization: "Bearer {{secrets.GITHUB_TOKEN}}" }
+    - { id: any, type: condition, if: 'fetch.output != "[]"' }
+    - { id: sum-up, type: agent, prompt: "Sum up these issues: {{fetch.output}}" }
+    - { id: show, type: message, text: "{{sum-up.output}}", notify: true }
+  edges:
+    - { from: fetch, to: any }
+    - { from: any, to: sum-up, when: "true" }
+    - { from: sum-up, to: show }
+```
+
+`provider` is the name of a provider in your copy of Mithril.
+
+## Safety
+
+- Each bot runs in a locked-down Docker container with no direct network. Its traffic goes through Mithril, which checks
+  every site and blocks your local network.
+- The AI loop, your keys and the log stay outside the container.
+- Your files are never shared with a bot, apart from those you attach.
+- Known secret values are removed from logs and from what the AI sees.
+
+Some risks remain. A web page or a tool's answer can mislead a bot, and a bot can send what it knows to any site it is
+allowed to use, so keep those lists short. Secrets visible on screen appear in screenshots. Containers share your
+computer's kernel, so they isolate less strongly than a virtual machine.
+
+[SPEC.md](SPEC.md) has the full design, its reasons and the known limits.
+
+## Development
+
+| Command | What it does |
+|---|---|
+| `pnpm dev` | Runs the app and reloads it as you edit |
+| `pnpm build` | Builds into `out/` |
+| `pnpm typecheck`, `pnpm lint` | Check the code |
+| `pnpm test` | Unit tests |
+| `pnpm test:sandbox` | Tests in real containers; needs Docker |
+| `pnpm test:e2e` | Tests the whole app with a stand-in AI; needs Docker and opens windows |
+| `pnpm sandbox:build` | Builds the bots' computer |
+
+The app is Electron, React and TypeScript, with [Strands Agents](https://strandsagents.com) running the AI loop. Its data
+is in `~/.config/mithril`.
