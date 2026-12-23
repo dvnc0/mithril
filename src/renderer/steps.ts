@@ -3,7 +3,10 @@ import { PORTS, renameStep, Step, type Edge, type Port, type StepType, type Work
 export const STEP_LABELS: Record<StepType, { name: string; about: string }> = {
   agent: { name: 'Agent', about: 'The AI works on a prompt, using the bot’s computer' },
   shell: { name: 'Command', about: 'Run a command on the bot’s computer' },
-  http: { name: 'Web request', about: 'Call an API or fetch a page' },
+  code: { name: 'TypeScript', about: 'Run your own code on the bot’s computer' },
+  browser: { name: 'Browser', about: 'Open a page, click, type, or take a picture' },
+  http: { name: 'API request', about: 'Call an API and use its answer' },
+  mcp: { name: 'Connected tool', about: 'Call a tool from one of your connections' },
   condition: { name: 'Condition', about: 'Go one of two ways' },
   loop: { name: 'Loop', about: 'Go back and repeat until something is true' },
   approval: { name: 'Approval', about: 'Ask you before continuing' },
@@ -16,10 +19,22 @@ export const STEP_LABELS: Record<StepType, { name: string; about: string }> = {
   handoff: { name: 'Handoff', about: 'Give work to another bot and wait for its answer' },
 }
 
+/** How the canvas offers them. */
+export const STEP_GROUPS: { name: string; types: StepType[] }[] = [
+  { name: 'Bots', types: ['agent', 'handoff'] },
+  { name: 'Actions', types: ['shell', 'code', 'browser', 'http', 'mcp', 'file'] },
+  { name: 'Flow', types: ['condition', 'loop', 'wait'] },
+  { name: 'You', types: ['approval', 'question', 'message'] },
+  { name: 'Data', types: ['pick', 'memory'] },
+]
+
 const BLANK: { [T in StepType]: Omit<Extract<Step, { type: T }>, 'id'> } = {
   agent: { type: 'agent', prompt: '' },
   shell: { type: 'shell', command: '', allowFailure: false },
-  http: { type: 'http', method: 'GET', url: 'https://', headers: {}, body: '', allowFailure: false },
+  http: { type: 'http', method: 'GET', url: 'https://', headers: {}, query: {}, body: '', retries: 0, pick: '', allowFailure: false },
+  code: { type: 'code', code: '', allowFailure: false },
+  browser: { type: 'browser', action: 'open', url: 'https://', target: '', text: '', allowFailure: false },
+  mcp: { type: 'mcp', server: '', tool: '', input: {}, allowFailure: false },
   condition: { type: 'condition', if: '' },
   loop: { type: 'loop', until: '', maxTimes: 5 },
   approval: { type: 'approval', message: '' },
@@ -117,6 +132,12 @@ export function summary(step: Step): string {
       return step.command
     case 'http':
       return `${step.method} ${step.url}`
+    case 'code':
+      return step.code.trim()
+    case 'browser':
+      return `${step.action} ${step.action === 'open' ? step.url : step.target || step.text}`
+    case 'mcp':
+      return step.tool ? `${step.server}: ${step.tool}` : ''
     case 'condition':
       return `If ${step.if}`
     case 'loop':

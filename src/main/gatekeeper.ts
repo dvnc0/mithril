@@ -2,6 +2,7 @@ import type { Verdict } from '../egress/proxy.ts'
 import type { BotConfig } from '../shared/bot.ts'
 import type { AuditRecord } from '../shared/events.ts'
 import { matchesHost, normalizeHost } from '../shared/hosts.ts'
+import { isMcpToolId } from '../shared/mcp.ts'
 import { TOOL_NAMES, type Approval, type ApprovalSubject, type ToolName } from '../shared/policy.ts'
 import type { GateRequest, GateVerdict } from '../shared/worker.ts'
 import type { Store } from './store.ts'
@@ -32,7 +33,7 @@ export class Gatekeeper {
       const page = this.browserPage(request.input)
       if (page) return page
     }
-    const choice = isToolName(request.name) ? this.config.policy[request.name] : 'deny'
+    const choice = isToolName(request.name) ? this.config.policy[request.name] : isMcpToolId(request.name) ? this.config.policy['mcp.use'] : 'deny'
     if (choice === 'allow') return { verdict: 'proceed' }
     if (choice === 'deny') return { verdict: 'deny', reason: `This bot is not allowed to use ${request.name}.` }
 
@@ -43,7 +44,7 @@ export class Gatekeeper {
       this.store.setApprovalStatus(approval.id, 'used')
       return { verdict: 'proceed' }
     }
-    if (approval?.status === 'denied') return { verdict: 'deny', reason: 'The user denied this command. Do not retry it.' }
+    if (approval?.status === 'denied') return { verdict: 'deny', reason: 'The user denied this. Do not retry it.' }
     if (!approval) this.request({ kind: 'tool', toolUseId, name, input })
     return { verdict: 'pause' }
   }

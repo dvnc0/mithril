@@ -16,9 +16,10 @@
     "test": "vitest run src",
     "test:sandbox": "vitest run tests/sandbox --testTimeout 30000",
     "test:e2e": "electron-vite build && playwright test",
-    "sandbox:build": "docker build -t mithril-sandbox:3 sandbox-image"
+    "sandbox:build": "docker build -t mithril-sandbox:4 sandbox-image"
   },
   "dependencies": {
+    "@modelcontextprotocol/client": "2.6.0",
     "@novnc/novnc": "1.7.0",
     "@opentelemetry/api": "1.10.0",
     "@strands-agents/sdk": "1.29.0",
@@ -26,6 +27,8 @@
     "openai": "^6.49.0",
     "react": "19.3.1",
     "react-dom": "19.3.1",
+    "react-markdown": "10.1.0",
+    "remark-gfm": "4.0.1",
     "yaml": "2.9.1",
     "zod": "4.6.7"
   },

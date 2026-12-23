@@ -2,6 +2,7 @@ import { z } from 'zod'
 import { BotConfig, type Bot } from './bot.ts'
 import type { AuditRecord, Memory, Run, RunUpdate, VerifyResult } from './events.ts'
 import { ModelRef, type ModelInfo } from './model.ts'
+import { McpServerInput, type McpServer } from './mcp.ts'
 import type { Approval } from './policy.ts'
 import { ProviderInput, type Provider } from './provider.ts'
 import { SecretInput, type Secret } from './secret.ts'
@@ -25,6 +26,12 @@ export const IPC_INPUTS = {
   'models:setPrice': z.strictObject({ model: ModelRef, input: z.number().nonnegative(), output: z.number().nonnegative() }),
   'memory:list': Id,
   'memory:delete': z.strictObject({ botId: Id, key: z.string() }),
+  'mcp:list': Nothing,
+  'mcp:save': McpServerInput,
+  'mcp:delete': Id,
+  'mcp:loadTools': Id,
+  'mcp:signIn': Id,
+  'mcp:signOut': Id,
   'secrets:list': Nothing,
   'secrets:save': SecretInput,
   'secrets:delete': Id,
@@ -37,6 +44,8 @@ export const IPC_INPUTS = {
   'runs:export': Id,
   'runs:control': z.strictObject({ runId: Id, taken: z.boolean() }),
   'runs:allowSite': z.strictObject({ runId: Id, host: z.string().max(253) }),
+  'computer:open': Id,
+  'computer:launch': z.strictObject({ runId: Id, app: z.enum(['browser', 'terminal']) }),
   'desktop:open': z.strictObject({ runId: Id, viewId: Id }),
   'desktop:send': z.strictObject({ viewId: Id, data: z.instanceof(Uint8Array) }),
   'desktop:close': Id,
@@ -48,6 +57,7 @@ export const IPC_INPUTS = {
   'artifacts:save': z.strictObject({ runId: Id, hash: Hash }),
   'blobs:image': Hash,
   'audit:verify': Nothing,
+  'system:openLink': z.string().max(4000),
   'system:status': Nothing,
   'system:buildImage': Nothing,
 } as const
@@ -73,6 +83,12 @@ export type IpcOutputs = {
   'models:setPrice': null
   'memory:list': Memory[]
   'memory:delete': null
+  'mcp:list': McpServer[]
+  'mcp:save': McpServer
+  'mcp:delete': null
+  'mcp:loadTools': McpServer
+  'mcp:signIn': McpServer
+  'mcp:signOut': McpServer
   'secrets:list': Secret[]
   'secrets:save': Secret
   'secrets:delete': null
@@ -86,6 +102,9 @@ export type IpcOutputs = {
   'runs:export': boolean
   'runs:control': null
   'runs:allowSite': null
+  /** A run in which the user, not the bot, uses the bot's computer. */
+  'computer:open': Run
+  'computer:launch': null
   'desktop:open': null
   'desktop:send': null
   'desktop:close': null
@@ -95,6 +114,8 @@ export type IpcOutputs = {
   'artifacts:save': boolean
   'blobs:image': Uint8Array
   'audit:verify': VerifyResult
+  /** False when the user decided not to open it. */
+  'system:openLink': boolean
   'system:status': SystemStatus
   'system:buildImage': null
 }

@@ -12,6 +12,8 @@ export const Policy = z.strictObject({
   /** Whether pages in the browser may load parts from any public site. Has no effect if other sites are blocked. */
   'network.pageContent': z.enum(['allow', 'deny']).default('deny'),
   'secrets.use': PolicyChoice,
+  /** Calling tools of connected MCP servers. */
+  'mcp.use': PolicyChoice.default('ask'),
 })
 export type Policy = z.infer<typeof Policy>
 
@@ -26,6 +28,7 @@ export const DEFAULT_POLICY: Policy = {
   'network.newDomain': 'ask',
   'network.pageContent': 'deny',
   'secrets.use': 'ask',
+  'mcp.use': 'ask',
 }
 
 /** Tools a bot can be given. Each has a policy entry of the same name. */

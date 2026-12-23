@@ -3,6 +3,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { BotConfig, type Bot } from '../shared/bot.ts'
 import { AuditEvent, RunStatus, type AuditRecord, type Memory, type Run, type VerifyResult } from '../shared/events.ts'
 import { ApprovalStatus, ApprovalSubject, type Approval } from '../shared/policy.ts'
+import { McpAuth, McpTool, type McpServer } from '../shared/mcp.ts'
 import { ModelInfo, type ModelRef } from '../shared/model.ts'
 import type { Provider } from '../shared/provider.ts'
 import type { Secret } from '../shared/secret.ts'
@@ -24,6 +25,10 @@ const SCHEMA = `
   ) STRICT;
   CREATE INDEX IF NOT EXISTS approvals_run ON approvals (run_id);
   CREATE TABLE IF NOT EXISTS paused_runs (run_id TEXT PRIMARY KEY, state TEXT NOT NULL, active_ms INTEGER NOT NULL) STRICT;
+  CREATE TABLE IF NOT EXISTS mcp_servers (
+    id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE, url TEXT NOT NULL, auth TEXT NOT NULL, secret_enc BLOB, sign_in_enc BLOB,
+    signed_in INTEGER NOT NULL DEFAULT 0, tools TEXT NOT NULL DEFAULT '[]'
+  ) STRICT;
   CREATE TABLE IF NOT EXISTS memories (
     bot_id TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL, updated_at TEXT NOT NULL, PRIMARY KEY (bot_id, key)
   ) STRICT;
@@ -220,6 +225,60 @@ export class Store {
 
   setApprovalAnswer(id: string, answer: string): void {
     this.db.prepare('UPDATE approvals SET answer = ? WHERE id = ?').run(answer, id)
+  }
+
+  listMcpServers(): McpServer[] {
+    return this.db.prepare('SELECT * FROM mcp_servers ORDER BY name').all().map((row) => ({
+      id: String(row['id']),
+      name: String(row['name']),
+      url: String(row['url']),
+      auth: McpAuth.parse(JSON.parse(String(row['auth']))),
+      hasSecret: row['secret_enc'] !== null,
+      signedIn: row['signed_in'] === 1,
+      tools: McpTool.array().parse(JSON.parse(String(row['tools']))),
+    }))
+  }
+
+  getMcpSecrets(id: string): { secret: Uint8Array | null; signIn: Uint8Array | null } {
+    const row = this.db.prepare('SELECT secret_enc, sign_in_enc FROM mcp_servers WHERE id = ?').get(id)
+    return { secret: (row?.['secret_enc'] ?? null) as Uint8Array | null, signIn: (row?.['sign_in_enc'] ?? null) as Uint8Array | null }
+  }
+
+  /** Credentials belong to an address, so changing where a connection leads forgets them. */
+  saveMcpServer(id: string | undefined, input: { name: string; url: string; auth: McpAuth; secretEnc?: Uint8Array }): McpServer {
+    const serverId = id ?? randomUUID()
+    const before = this.listMcpServers().find((server) => server.id === serverId)
+    const sameTarget = before?.url === input.url && JSON.stringify(before.auth) === JSON.stringify(input.auth)
+    this.transaction(() => {
+      this.db
+        .prepare('INSERT INTO mcp_servers (id, name, url, auth) VALUES (?, ?, ?, ?) ON CONFLICT (id) DO UPDATE SET url = excluded.url, auth = excluded.auth')
+        .run(serverId, input.name, input.url, JSON.stringify(input.auth))
+      if (before && !sameTarget) this.db.prepare("UPDATE mcp_servers SET secret_enc = NULL, sign_in_enc = NULL, signed_in = 0, tools = '[]' WHERE id = ?").run(serverId)
+      if (input.secretEnc) this.db.prepare('UPDATE mcp_servers SET secret_enc = ? WHERE id = ?').run(input.secretEnc, serverId)
+      const detail = { name: input.name, url: input.url, auth: input.auth, secretChanged: input.secretEnc !== undefined }
+      this.append(null, change('connection', serverId, before ? 'updated' : 'created', detail))
+    })
+    const saved = this.listMcpServers().find((server) => server.id === serverId)
+    if (!saved) throw new Error('The connection was not saved')
+    return saved
+  }
+
+  setMcpSignIn(id: string, signIn: Uint8Array | null, signedIn = false): void {
+    this.db.prepare('UPDATE mcp_servers SET sign_in_enc = ?, signed_in = ? WHERE id = ?').run(signIn, signedIn ? 1 : 0, id)
+  }
+
+  setMcpTools(id: string, tools: McpTool[]): void {
+    this.transaction(() => {
+      this.db.prepare('UPDATE mcp_servers SET tools = ? WHERE id = ?').run(JSON.stringify(tools), id)
+      this.append(null, change('connection', id, 'updated', { tools: tools.map(({ name }) => name) }))
+    })
+  }
+
+  deleteMcpServer(id: string): void {
+    this.transaction(() => {
+      this.db.prepare('DELETE FROM mcp_servers WHERE id = ?').run(id)
+      this.append(null, change('connection', id, 'deleted', null))
+    })
   }
 
   listMemories(botId: string): Memory[] {

@@ -1,6 +1,6 @@
 # Spec: Mithril
 
-Status: approved 2026-12-23 · Milestones 1 to 5 built
+Status: approved 2026-12-23 · Milestones 1 to 5 built, plus connections and more steps
 
 ## Objective
 
@@ -29,6 +29,7 @@ User: one person, on Linux. Other platforms should not be ruled out, but get no 
 ## Tech Stack
 
 TypeScript (strict), pnpm, Electron 45, electron-vite 6, React, `@xyflow/react` 13 (builder),
+`@modelcontextprotocol/client` 2.6, `react-markdown` with `remark-gfm`,
 `@strands-agents/sdk` 1.29 (pinned exactly: its routing API is marked provisional), Zod 4,
 `yaml`, Node's built-in `node:sqlite`, the `docker` CLI, noVNC (live desktop view), Vitest, Playwright.
 
@@ -37,7 +38,7 @@ TypeScript (strict), pnpm, Electron 45, electron-vite 6, React, `@xyflow/react` 
 ```
 Renderer (React, sandboxed, no Node)
    │ typed, Zod-validated IPC
-Main process: bot store · vault · audit store · approvals · scheduler
+Main process: bot store · vault · audit store · approvals · scheduler · MCP connections
    │ process messages                         │ docker CLI
 Run worker (utilityProcess, one per run)      │
    Strands Agent or Graph + tools             │
@@ -115,7 +116,8 @@ schedule: { type: times, at: "09:00", days: [1, 2, 3, 4, 5] }   # 0 is Sunday
 sandbox: { memoryMb: 4096, cpus: 2 }
 network: { allow: [api.github.com] }
 secrets: [GITHUB_TOKEN]   # names only; values never appear in config
-policy: { shell: allow, browser: allow, computer: deny, secrets.use: ask, network.newDomain: ask }
+connections: [{ server: tracker, tools: [create_issue] }]   # tools: null means all of them
+policy: { shell: allow, browser: allow, computer: deny, secrets.use: ask, network.newDomain: ask, mcp.use: ask }
 limits: { maxTurns: 60, maxTokens: 500000, maxMinutes: 30, maxCostUsd: 2 }
 workflow:
   steps:
@@ -127,7 +129,7 @@ workflow:
     - { from: check, to: publish }
 ```
 
-- **Step types:** `agent`, `shell`, `http`, `condition`, `loop`, `approval`, `question`, `message`, `memory`,
+- **Step types:** `agent`, `shell`, `code` (TypeScript), `browser`, `http`, `mcp` (a connected tool), `condition`, `loop`, `approval`, `question`, `message`, `memory`,
   `wait`, `pick` (a value out of JSON), `file`, `handoff`.
 - **Handoff:** the target bot runs in its own sandbox with its own secrets and policy. Only declared
   inputs and files cross, and both sides are audited. Handoff cycles are rejected at save time.
@@ -155,7 +157,7 @@ inside the container, so they cannot lead to host files.
 ### Screens
 
 Bots · Bot editor (Form / Canvas / YAML tabs) · Live run (desktop, transcript, approvals, stop,
-take control) · Runs and audit · Secrets · Providers
+take control) · Runs and audit · Connections · Secrets · Providers
 
 ## Commands
 
@@ -292,7 +294,6 @@ Known limits:
 
 - A secret visible on screen will appear in screenshots; only text is redacted.
 - Screenshots and saved files are kept indefinitely in the app's data folder.
-- The bot's computer exists only during a run, so signing in to a site by hand needs a run in progress.
 
 ### Milestone 4 notes
 
@@ -328,6 +329,27 @@ Known limits:
 - **Questions** use the approval system, so they survive a restart. **Waits** do not: closing the app stops the run.
 - **Schedules** run while the app is open. Times missed while it is closed or the bot is busy are skipped.
 
+### Connections, code, and computer visits
+
+- **MCP servers** are reached by web address, with no sign-in, an API key in any header, or OAuth in the user's own
+  browser, which also covers SSO. Addresses must be https, except on this computer.
+- **The main process makes every call.** Keys and tokens are encrypted like secrets, never reach a bot or its container,
+  and are removed from tool answers and logs. Changing a connection's address or sign-in method forgets them.
+- **Bots see only tools the user has loaded.** A tool the server adds later stays out until the tools are reloaded. Each
+  bot is given connections, and optionally single tools; `mcp.use` decides whether calls ask first, and does by default.
+- A sign-in that expires during a run fails the call with a message; a run never opens the browser to sign in.
+- Sign-in comes back to `http://127.0.0.1:33418/callback`, which listens only while the user is signing in.
+- **`code` steps** run in the bot's container with Node, under the `shell` policy and the same network rules as any
+  command. Types are stripped, not checked. Earlier output arrives as data in `task` and `steps`.
+- **Opening the computer** between runs is logged as a run without a bot, with the bot's usual memory, CPU, and network rules.
+- **Bot text is shown as Markdown.** HTML in it stays text, pictures are never loaded, and links show their full
+  address and ask before opening.
+
+Known limits:
+
+- Servers that run as a local command are not supported. They would have to run inside the bot's container.
+- Calls to a connection do not pass the egress proxy, so a bot's site list does not limit them.
+
 ## Risks
 
 | Risk | Mitigation |
@@ -336,6 +358,7 @@ Known limits:
 | Bots can create user namespaces, for Chromium's sandbox | Other namespace types stay blocked; a microVM backend would remove the risk |
 | Web pages can prompt-inject a bot | Assume it happens: egress, secret, and export controls sit outside the LLM |
 | A misled bot can store misleading memories that affect later runs | Memory grants no access; policies still apply; the user can delete entries |
+| A connected tool's description or answer can mislead a bot | Calls ask first by default; tools are chosen per bot; other policies still apply |
 | A bot can leak data to a domain it is allowed to use | Narrow allowlists and audit; cannot be fully prevented |
 | Clients that pin certificates or need UDP will fail | Documented; such hosts work only without secret injection, and UDP is unsupported |
 | Strands API changes | Exact pin, and all use confined to `src/worker` |

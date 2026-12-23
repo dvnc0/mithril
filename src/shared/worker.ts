@@ -12,6 +12,7 @@ export type WorkerModel = { baseUrl: string; api: 'chat' | 'responses'; apiKey: 
 /** Things an agent asks the main process to do, answered with text for the model. */
 export const HostRequest = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('artifact'), path: z.string() }),
+  z.object({ kind: z.literal('mcp'), id: z.string(), input: z.record(z.string(), z.unknown()) }),
   z.object({ kind: z.literal('memory'), action: z.enum(['remember', 'recall', 'forget']), key: z.string().max(200), value: z.string().max(50_000) }),
 ])
 export type HostRequest = z.infer<typeof HostRequest>
@@ -27,6 +28,8 @@ export type WorkerStart = {
   limits: { maxTurns: number; maxTokens: number }
   resume: PausedState | null
   tools: ToolName[]
+  /** Tools of connected servers. The main process makes the calls. */
+  connected: { id: string; description: string; inputSchema: Record<string, unknown> }[]
 }
 
 export const GateRequest = z.discriminatedUnion('kind', [

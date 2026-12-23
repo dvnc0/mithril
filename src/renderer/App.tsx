@@ -1,20 +1,24 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import type { Bot } from '../shared/bot.ts'
 import type { Run, VerifyResult } from '../shared/events.ts'
 import type { SystemStatus } from '../shared/ipc.ts'
+import type { McpServer } from '../shared/mcp.ts'
 import type { Approval } from '../shared/policy.ts'
 import type { Provider } from '../shared/provider.ts'
 import { fromYaml } from '../shared/document.ts'
+import { describeSchedule } from '../shared/schedule.ts'
 import type { Secret } from '../shared/secret.ts'
 import { call, onRunUpdate } from './api.ts'
 import { BotView, RunList, type ImportedBot } from './BotView.tsx'
+import { ConnectionsView } from './ConnectionsView.tsx'
+import { Icon } from './Icon.tsx'
 import { ProvidersView } from './ProvidersView.tsx'
 import { RunView } from './RunView.tsx'
 import { SecretsView } from './SecretsView.tsx'
 import { ErrorNote, OpenRun, useAction } from './ui.tsx'
 
 type View =
-  | { page: 'bot'; id: string | null; imported?: ImportedBot } | { page: 'runs'; runId: string | null } | { page: 'providers' } | { page: 'secrets' }
+  | { page: 'bot'; id: string | null; imported?: ImportedBot } | { page: 'runs'; runId: string | null } | { page: 'providers' } | { page: 'secrets' } | { page: 'connections' }
 
 export function App() {
   const [bots, setBots] = useState<Bot[]>([])
@@ -23,12 +27,20 @@ export function App() {
   const [approvals, setApprovals] = useState<Approval[]>([])
   const [runs, setRuns] = useState<Run[]>([])
   const [status, setStatus] = useState<SystemStatus | null>(null)
-  const [view, setView] = useState<View | null>(null)
+  const [servers, setServers] = useState<McpServer[]>([])
+  const [view, showView] = useState<View | null>(null)
+  const dirty = useRef(false)
+  const setView = (next: View) => {
+    if (dirty.current && !confirm('Leave without saving your changes?')) return
+    dirty.current = false
+    showView(next)
+  }
   const { error, run: act } = useAction()
 
   const refreshBots = useCallback(async () => setBots(await call('bots:list')), [])
   const refreshProviders = useCallback(async () => setProviders(await call('providers:list')), [])
   const refreshSecrets = useCallback(async () => setSecrets(await call('secrets:list')), [])
+  const refreshServers = useCallback(async () => setServers(await call('mcp:list')), [])
   const refreshStatus = useCallback(async () => setStatus(await call('system:status')), [])
 
   useEffect(() => {
@@ -46,7 +58,7 @@ export function App() {
     })
     void act(async () => {
       const [botList, providerList, runList, approvalList] = await Promise.all([
-        call('bots:list'), call('providers:list'), call('runs:list'), call('approvals:pending'), refreshSecrets(),
+        call('bots:list'), call('providers:list'), call('runs:list'), call('approvals:pending'), refreshSecrets(), refreshServers(),
       ])
       setApprovals(approvalList)
       setBots(botList)
@@ -92,7 +104,13 @@ export function App() {
               aria-current={view?.page === 'bot' && view.id === bot.id ? 'page' : undefined}
               onClick={() => setView({ page: 'bot', id: bot.id })}
             >
+              <Icon name={bot.config.kind === 'agent' ? 'agent' : 'condition'} />
               <span className="clip">{bot.config.name}</span>
+              {bot.config.schedule && (
+                <span className="side-icon" title={`Runs ${describeSchedule(bot.config.schedule)}`}>
+                  <Icon name="wait" />
+                </span>
+              )}
               {runs.some((run) => run.botId === bot.id && run.status === 'running') && <span className="dot" title="Running" />}
               {runs.some((run) => run.botId === bot.id && run.status === 'waiting') && <span className="dot dot-waiting" title="Waiting" />}
             </button>
@@ -100,13 +118,16 @@ export function App() {
         </nav>
         <nav className="side-foot">
           <button aria-current={view?.page === 'runs' ? 'page' : undefined} onClick={() => setView({ page: 'runs', runId: null })}>
-            Run history
+            <Icon name="history" /> Run history
+          </button>
+          <button aria-current={view?.page === 'connections' ? 'page' : undefined} onClick={() => setView({ page: 'connections' })}>
+            <Icon name="mcp" /> Connections
           </button>
           <button aria-current={view?.page === 'secrets' ? 'page' : undefined} onClick={() => setView({ page: 'secrets' })}>
-            Secrets
+            <Icon name="secrets" /> Secrets
           </button>
           <button aria-current={view?.page === 'providers' ? 'page' : undefined} onClick={() => setView({ page: 'providers' })}>
-            Providers
+            <Icon name="providers" /> Providers
           </button>
         </nav>
       </aside>
@@ -115,6 +136,7 @@ export function App() {
         {status && <SetupNotice status={status} onRefresh={refreshStatus} />}
         {view?.page === 'providers' && <ProvidersView providers={providers} onChanged={refreshProviders} />}
         {view?.page === 'secrets' && <SecretsView secrets={secrets} onChanged={refreshSecrets} />}
+        {view?.page === 'connections' && <ConnectionsView servers={servers} onChanged={refreshServers} />}
         {view?.page === 'runs' && (
           <HistoryView runs={runs} approvals={approvals} runId={view.runId} onOpen={(runId) => setView({ page: 'runs', runId })} />
         )}
@@ -126,6 +148,8 @@ export function App() {
             imported={view.imported ?? null}
             providers={providers}
             secrets={secrets}
+            servers={servers}
+            onDirty={(value) => (dirty.current = value)}
             approvals={approvals}
             runs={runs.filter((run) => run.botId === view.id)}
             ready={ready}
@@ -193,6 +217,8 @@ function SetupNotice({ status, onRefresh }: { status: SystemStatus; onRefresh: (
 
 function HistoryView({ runs, approvals, runId, onOpen }: { runs: Run[]; approvals: Approval[]; runId: string | null; onOpen: (id: string | null) => void }) {
   const [result, setResult] = useState<VerifyResult | null>(null)
+  const [search, setSearch] = useState('')
+  const found = runs.filter(({ botName, task }) => `${botName} ${task}`.toLowerCase().includes(search.trim().toLowerCase()))
   const { busy, error, run: act } = useAction()
   const selected = runs.find((run) => run.id === runId)
   if (selected) {
@@ -220,7 +246,9 @@ function HistoryView({ runs, approvals, runId, onOpen }: { runs: Run[]; approval
           {result.ok ? `All ${result.count} log entries are intact.` : `Entry ${result.seq}: ${result.problem}.`}
         </p>
       )}
-      <RunList runs={runs} onOpen={(run) => onOpen(run.id)} />
+      {runs.length > 0 && <input type="search" aria-label="Search runs" placeholder="Search by bot or task" value={search} onChange={(event) => setSearch(event.target.value)} />}
+      {runs.length > 0 && found.length === 0 && <p className="empty">No runs match.</p>}
+      {(runs.length === 0 || found.length > 0) && <RunList runs={found} onOpen={(run) => onOpen(run.id)} />}
     </>
   )
 }

@@ -7,6 +7,7 @@ import { modelsOf } from '../shared/bot.ts'
 import { errorMessage } from '../shared/errors.ts'
 import { type AuditEvent, type Run, type RunStatus, type RunUpdate, type WorkerEvent } from '../shared/events.ts'
 import { normalizeHost } from '../shared/hosts.ts'
+import { buildInput, toolsOf } from '../shared/mcp.ts'
 import { costOf, type ModelRef } from '../shared/model.ts'
 import { TOOL_NAMES } from '../shared/policy.ts'
 import { FromWorker, PausedState, type HostRequest, type ToWorker, type WorkerModel, type WorkerStart } from '../shared/worker.ts'
@@ -14,7 +15,9 @@ import type { BlobStore } from './blobs.ts'
 import { writeBriefing } from './briefing.ts'
 import { Gatekeeper } from './gatekeeper.ts'
 import { redactDeep, redactText } from './redact.ts'
-import { decide, failed, httpCommand, locate, pick, quote, readHttpOutput, render, shellCommand, succeeded, type ContainerCommand, type Position, type StepResult } from './steps.ts'
+import { BROWSER_COMMAND, readBrowserReply, SCREENSHOT_COMMAND } from '../shared/browser.ts'
+import { codeCommand, decide, failed, httpCommand, locate, pick, quote, readCodeOutput, readHttpOutput, render, shellCommand, succeeded, tidy, type ContainerCommand, type Position, type StepResult } from './steps.ts'
+import type { McpHub, McpSession } from './mcp.ts'
 import type { Store } from './store.ts'
 
 export interface WorkerHandle {
@@ -35,10 +38,11 @@ type Deps = {
   /** Private directory for proxy sockets. */
   egressRoot: string
   publish: (update: RunUpdate) => void
+  mcp?: Pick<McpHub, 'connect' | 'secretsOf'>
   notify?: (title: string, body: string) => void
 }
 
-type StartOptions = { parentRunId?: string | null; trigger?: 'user' | 'schedule' | 'handoff' }
+type StartOptions = { parentRunId?: string | null; trigger?: 'user' | 'schedule' | 'handoff' | 'computer' }
 
 type StopReason = Extract<AuditEvent, { type: 'run.stop_requested' }>['by']
 
@@ -69,6 +73,10 @@ type ActiveRun = {
   heldSteps: (() => void)[]
   /** Ends a wait step early. */
   wake: (() => void) | null
+  /** The user opened the computer for themselves, so there is no agent or workflow. */
+  isVisit: boolean
+  /** Open sessions with MCP servers, by name. */
+  sessions: Map<string, Promise<McpSession>>
   /** True when an earlier part of this run used a different container. */
   newComputer: boolean
   stopping: StopReason | null
@@ -120,17 +128,42 @@ export class RunManager {
 
   start(bot: Bot, task: string, { parentRunId = null, trigger = 'user' }: StartOptions = {}): Run {
     if (this.isActive(bot.id)) throw new Error('This bot is already running or waiting for you')
-    if (modelsOf(bot.config).some(({ providerId }) => !this.deps.store.getProvider(providerId))) {
+    if (trigger !== 'computer' && modelsOf(bot.config).some(({ providerId }) => !this.deps.store.getProvider(providerId))) {
       throw new Error('A provider this bot uses no longer exists. Choose another in Settings.')
     }
     const run = this.deps.store.createRun(bot, task, parentRunId)
     this.deps.publish({ type: 'run', run })
     const active = this.activate(run, bot.config, 0, false)
+    active.isVisit = trigger === 'computer'
     this.track(active, async () => {
       this.record(active, { type: 'run.started', botId: bot.id, config: bot.config, task, parentRunId, trigger })
+      if (active.isVisit) return this.visit(active)
       await this.launch(active, null)
     })
     return run
+  }
+
+  /** Starts a bot's computer for the user. The bot's rules about sites still apply. */
+  openComputer(bot: Bot): Run {
+    return this.start(bot, 'You opened the computer', { trigger: 'computer' })
+  }
+
+  private async visit(active: ActiveRun): Promise<void> {
+    if (!(await this.ensureComputer(active))) return
+    this.stopClock(active)
+    active.userControl = true
+    this.record(active, { type: 'user.control', taken: true })
+  }
+
+  /** Opens a program on a computer the user controls. */
+  async launchApp(runId: string, app: 'browser' | 'terminal'): Promise<void> {
+    const active = this.active.get(runId)
+    if (!active?.container || active.finished || !active.userControl) throw new Error('Take control of the computer first')
+    const work = app === 'browser'
+      ? { command: BROWSER_COMMAND, stdin: JSON.stringify({ action: 'look' }) }
+      : { command: 'setsid xterm -fa Monospace -fs 12 -bg "#12171a" -fg "#e4eaec" >/dev/null 2>&1 &', stdin: '' }
+    const { exitCode, output } = await this.deps.sandbox.exec(active.container, work.command, { timeoutSec: 60, stdin: work.stdin })
+    if (exitCode !== 0) throw new Error(`Could not open it: ${output.slice(0, 300)}`)
   }
 
   decide(approvalId: string, approved: boolean, answer: string | null = null): void {
@@ -174,7 +207,10 @@ export class RunManager {
     }
     active.worker?.send({ type: 'stop' })
     // While starting, launch() sees `stopping` and finishes the run itself. A wait step has nothing to start.
-    if (active.phase !== 'starting' || active.wake) await this.finish(active, by === 'time limit' ? 'limit' : 'stopped', stopText(by))
+    if (active.phase !== 'starting' || active.wake) {
+      if (active.isVisit && by === 'user') await this.finish(active, 'completed', 'You closed the computer')
+      else await this.finish(active, by === 'time limit' ? 'limit' : 'stopped', stopText(by))
+    }
   }
 
   /** The computer a run is using right now, if it has one. */
@@ -187,6 +223,7 @@ export class RunManager {
     const active = this.active.get(runId)
     if (!active?.container || active.finished) throw new Error('This bot’s computer is not running')
     if (active.userControl === taken) return
+    if (active.isVisit) throw new Error('No bot is using this computer. Close it when you are done.')
     this.record(active, { type: 'user.control', taken })
     active.userControl = taken
     if (taken) return this.stopClock(active)
@@ -227,7 +264,7 @@ export class RunManager {
   private activate(run: Run, config: BotConfig, activeMs: number, newComputer: boolean): ActiveRun {
     const active: ActiveRun = {
       run, config, phase: 'starting', hidden: [], apiKeys: new Map(), secrets: [], placeholders: new Map(), egress: null, container: null, worker: null,
-      timer: null, runningSince: null, activeMs, notes: new Set(), blocked: new Map(), userControl: false, heldSteps: [], wake: null, newComputer, stopping: null, finished: null,
+      timer: null, runningSince: null, activeMs, notes: new Set(), blocked: new Map(), userControl: false, heldSteps: [], wake: null, isVisit: false, sessions: new Map(), newComputer, stopping: null, finished: null,
       gatekeeper: this.gatekeeperFor(run, config, []),
     }
     this.active.set(run.id, active)
@@ -331,6 +368,26 @@ export class RunManager {
         return failed(errorMessage(error))
       }
     }
+    if (step.type === 'mcp') {
+      const chosen = this.connectedTools(active).find(({ server, tool }) => server === step.server && tool.name === step.tool)
+      if (!chosen) return failed(`${step.server} has no tool called ${step.tool} that this bot may use`)
+      try {
+        const input = buildInput(chosen.tool, Object.fromEntries(Object.entries(step.input).map(([name, value]) => [name, text(value)])))
+        const verdict = active.gatekeeper.gate({ kind: 'tool', toolUseId: `step:${step.id}`, name: chosen.id, input })
+        if (verdict.verdict === 'deny') return failed(verdict.reason)
+        if (verdict.verdict === 'pause') return this.pauseStep(active)
+        const started = Date.now()
+        const toolUseId = `step-${started}`
+        this.record(active, { type: 'tool.call', toolUseId, name: chosen.id, input })
+        const done = await this.callConnected(active, chosen.id, input).then(succeeded, (error: unknown) => failed(errorMessage(error)))
+        if (active.finished) return 'later'
+        const output = redactText(done.values['output'] ?? '', active.hidden)
+        this.record(active, { type: 'tool.result', toolUseId, name: chosen.id, status: done.status, output, image: null, durationMs: Date.now() - started })
+        return { ...done, values: { output }, ...(step.allowFailure && { reason: undefined }) }
+      } catch (error) {
+        return failed(errorMessage(error))
+      }
+    }
     if (step.type === 'handoff' && position.childRunId) return this.handoffResult(position.childRunId)
 
     if (!(await this.ensureComputer(active))) return 'later'
@@ -363,9 +420,43 @@ export class RunManager {
         const done = await this.execStep(active, container, 'http', { method: step.method, url }, work)
         if (done === 'later') return done
         const values = readHttpOutput(done.output)
+        const answer = values.output
         const good = done.exitCode === 0 && /^[23]/.test(values.status)
-        const reason = done.exitCode === 0 ? `the site answered with status ${values.status}` : `the request failed: ${values.output.trim()}`
+        const reason = done.exitCode === 0 ? `the site answered with status ${values.status}` : `the request failed: ${answer.trim()}`
+        if (good && step.pick) {
+          const picked = pick(answer, step.pick)
+          if (picked.status === 'error' && !step.allowFailure) return picked
+          return { ...picked, reason: undefined, values: { ...picked.values, status: values.status } }
+        }
         return { status: good ? 'success' : 'error', port: 'next', values, ...(!good && !step.allowFailure && { reason }) }
+      }
+      case 'code': {
+        // Code can do whatever a command can, so the same permission covers both.
+        const verdict = active.gatekeeper.gate({ kind: 'tool', toolUseId: `step:${step.id}`, name: 'shell', input: { command: step.code } })
+        if (verdict.verdict === 'deny') return failed(verdict.reason)
+        if (verdict.verdict === 'pause') return this.pauseStep(active)
+        const done = await this.execStep(active, container, 'code', { code: step.code }, codeCommand(step.code, scope))
+        if (done === 'later') return done
+        if (done.exitCode === 0) return succeeded(readCodeOutput(done.output))
+        return { ...failed(`the code failed: ${done.output.trim().slice(0, 500)}`), ...(step.allowFailure && { reason: undefined }) }
+      }
+      case 'browser': {
+        const { action } = step
+        const input = {
+          action: action === 'read' ? 'look' : action,
+          ...(action === 'open' && { url: text(step.url) }),
+          ...((action === 'click' || action === 'type') && { name: text(step.target) }),
+          ...((action === 'type' || action === 'press') && { text: text(step.text) }),
+        }
+        const verdict = active.gatekeeper.gate({ kind: 'tool', toolUseId: `step:${step.id}`, name: 'browser', input })
+        if (verdict.verdict === 'deny') return failed(verdict.reason)
+        if (verdict.verdict === 'pause') return this.pauseStep(active)
+        const isPicture = action === 'screenshot'
+        const work = isPicture ? { command: SCREENSHOT_COMMAND, stdin: '' } : { command: BROWSER_COMMAND, stdin: JSON.stringify(input) }
+        const done = await this.execStep(active, container, 'browser', input, work)
+        if (done === 'later') return done
+        if (done.exitCode === 0) return succeeded(done.output)
+        return { ...failed(done.output.trim().slice(0, 500)), ...(step.allowFailure && { reason: undefined }) }
       }
       case 'file': {
         const path = text(step.path)
@@ -420,12 +511,19 @@ export class RunManager {
     const started = Date.now()
     const toolUseId = `step-${started}`
     this.record(active, redactDeep({ type: 'tool.call', toolUseId, name, input } as const, active.hidden))
-    const { output, exitCode, timedOut } = await this.deps.sandbox.exec(container, command, { timeoutSec: STEP_TIMEOUT_SEC, stdin })
+    const done = await this.deps.sandbox.exec(container, command, { timeoutSec: STEP_TIMEOUT_SEC, stdin, ...(name === 'browser' && { maxOutput: 8_000_000 }) })
     if (active.finished) return 'later'
-    const clean = redactText(timedOut ? `${output}\n[timed out]` : output, active.hidden)
-    const code = exitCode ?? 1
-    const result = { type: 'tool.result', toolUseId, name, status: code === 0 ? 'success' : 'error', output: clean, image: null, durationMs: Date.now() - started } as const
-    this.record(active, this.complete(active, result, undefined))
+    let { output, exitCode: code } = { output: done.output, exitCode: done.exitCode ?? 1 }
+    const image = command === SCREENSHOT_COMMAND && code === 0 ? output : undefined
+    if (image) output = 'Took a picture of the screen'
+    else if (name === 'browser' && code === 0) {
+      const reply = readBrowserReply(output)
+      output = reply.text
+      if (!reply.ok) code = 1
+    }
+    const clean = redactText(done.timedOut ? `${output}\n[timed out]` : output, active.hidden)
+    const result = { type: 'tool.result', toolUseId, name, status: code === 0 ? 'success' : 'error', output: tidy(clean), image: null, durationMs: Date.now() - started } as const
+    this.record(active, this.complete(active, result, image))
     // Something it needed is waiting for the user, so the step runs again after the decision.
     if (active.gatekeeper.hasPending()) return this.pauseStep(active)
     return { output: clean, exitCode: code }
@@ -509,6 +607,7 @@ export class RunManager {
       limits: { maxTurns: remaining.turns, maxTokens: remaining.tokens },
       resume,
       tools: TOOL_NAMES.filter((name) => config.policy[name] !== 'deny'),
+      connected: this.connectedTools(active).map(({ id, server, tool }) => ({ id, description: `[${server}] ${tool.description}`, inputSchema: tool.inputSchema })),
     })
   }
 
@@ -613,9 +712,34 @@ export class RunManager {
 
   private async answerHost(active: ActiveRun, request: HostRequest): Promise<string> {
     if (request.kind === 'artifact') return this.saveArtifact(active, request.path)
+    if (request.kind === 'mcp') return this.callConnected(active, request.id, request.input)
     const value = this.memory(active, request.action, request.key, request.value)
     if (request.action === 'remember') return `Remembered ${request.key}`
     return value ?? `There is no memory called ${request.key}`
+  }
+
+  private connectedTools({ config }: ActiveRun) {
+    return config.policy['mcp.use'] === 'deny' ? [] : toolsOf(config.connections, this.deps.store.listMcpServers())
+  }
+
+  private async callConnected(active: ActiveRun, id: string, input: Record<string, unknown>): Promise<string> {
+    const { mcp } = this.deps
+    const chosen = this.connectedTools(active).find((item) => item.id === id)
+    if (!chosen || !mcp) throw new Error('This bot may not use that tool')
+    const { server, tool } = chosen
+    const session = active.sessions.get(server) ?? mcp.connect(server)
+    active.sessions.set(server, session)
+    try {
+      return await (await session).call(tool.name, input)
+    } catch (error) {
+      // The next call starts over, in case the session is what broke.
+      active.sessions.delete(server)
+      void session.then((open) => open.close()).catch(() => {})
+      throw error
+    } finally {
+      // Tokens can be renewed during a call, so what has to stay hidden is looked up again each time.
+      active.hidden = [...new Set([...active.hidden, ...(await mcp.secretsOf(server))])]
+    }
   }
 
   private overBudget({ run, config }: ActiveRun): boolean {
@@ -747,7 +871,9 @@ export class RunManager {
   }
 
   private async shutDownComputer(active: ActiveRun): Promise<void> {
-    const { egress, container } = active
+    const { egress, container, sessions } = active
+    for (const session of sessions.values()) void session.then((open) => open.close()).catch(() => {})
+    sessions.clear()
     active.egress = null
     active.container = null
     await Promise.all([egress?.close(), container && this.deps.sandbox.stop(container)])

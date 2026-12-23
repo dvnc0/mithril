@@ -3,7 +3,7 @@ import { chmodSync, mkdirSync, rmSync } from 'node:fs'
 import { copyFile, writeFile } from 'node:fs/promises'
 import { basename, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
-import { app, BrowserWindow, dialog, Notification, session, utilityProcess } from 'electron'
+import { app, BrowserWindow, dialog, Notification, session, shell, utilityProcess } from 'electron'
 import { DockerRuntime } from '../sandbox/docker.ts'
 import { errorMessage } from '../shared/errors.ts'
 import { BlobStore } from './blobs.ts'
@@ -12,6 +12,7 @@ import { botProblems, handoffTargets, modelProblems, modelsOf, type BotConfig } 
 import { registerIpc } from './ipc.ts'
 import { fetchModels } from './models.ts'
 import { RunManager, type SpawnWorker } from './runs.ts'
+import { McpHub } from './mcp.ts'
 import { Scheduler } from './scheduler.ts'
 import { Store } from './store.ts'
 import { decryptSecret, encryptSecret, vaultProblem } from './vault.ts'
@@ -104,6 +105,7 @@ async function main(): Promise<void> {
     notification.on('click', () => window?.show())
     notification.show()
   }
+  const mcp = new McpHub({ store, vault: { encrypt: encryptSecret, decrypt: decryptSecret }, openBrowser: (url) => shell.openExternal(url) })
   const secretsFor = (names: string[]) =>
     Promise.all(
       names.map(async (name) => {
@@ -120,6 +122,7 @@ async function main(): Promise<void> {
     apiKeyFor,
     secretsFor,
     egressRoot,
+    mcp,
     notify,
     publish: (update) => {
       if (update.type === 'approval' && update.approval.status === 'pending' && !window?.isFocused()) {
@@ -151,6 +154,8 @@ async function main(): Promise<void> {
       'bots:list': () => store.listBots(),
       'bots:save': async ({ id, config }) => {
         if (modelsOf(config).some(({ providerId }) => !store.getProvider(providerId))) throw new Error('Choose a provider for every model')
+        const unknown = config.connections.find(({ server }) => !store.listMcpServers().some(({ name }) => name === server))
+        if (unknown) throw new Error(`There is no connection called ${unknown.server}`)
         await learnModels(config)
         const [modelProblem] = modelProblems(config, (model) => store.modelInfo(model))
         if (modelProblem) throw new Error(modelProblem)
@@ -201,6 +206,24 @@ async function main(): Promise<void> {
         })
         return null
       },
+      'mcp:list': () => store.listMcpServers(),
+      'mcp:save': async ({ id, name, url, auth, secret }) => {
+        const servers = store.listMcpServers()
+        const existing = servers.find((server) => server.id === id)
+        if (id && existing?.name !== name) throw new Error('A connection cannot be renamed. Create a new one instead.')
+        if (!id && servers.some((server) => server.name === name)) throw new Error(`${name} already exists`)
+        return store.saveMcpServer(id, { name, url, auth, ...(secret !== undefined && { secretEnc: await encryptSecret(secret) }) })
+      },
+      'mcp:delete': (id) => {
+        const name = store.listMcpServers().find((server) => server.id === id)?.name
+        const user = store.listBots().find((bot) => bot.config.connections.some(({ server }) => server === name))
+        if (user) throw new Error(`"${user.config.name}" still uses this connection`)
+        store.deleteMcpServer(id)
+        return null
+      },
+      'mcp:loadTools': (id) => mcp.loadTools(id),
+      'mcp:signIn': (id) => mcp.signIn(id),
+      'mcp:signOut': (id) => mcp.signOut(id),
       'secrets:list': () => store.listSecrets(),
       'secrets:save': async ({ id, name, hosts, value }) => {
         const existing = id ? store.getSecret({ id }) : null
@@ -256,6 +279,16 @@ async function main(): Promise<void> {
         runs.allowSite(runId, host)
         return null
       },
+      'computer:open': async (id) => {
+        await cleanup
+        const bot = store.getBot(id)
+        if (!bot) throw new Error('That bot no longer exists')
+        return runs.openComputer(bot)
+      },
+      'computer:launch': async ({ runId, app }) => {
+        await runs.launchApp(runId, app)
+        return null
+      },
       'desktop:open': ({ runId, viewId }) => {
         const container = runs.containerOf(runId)
         if (!container) throw new Error('This bot’s computer is not running')
@@ -293,6 +326,16 @@ async function main(): Promise<void> {
       },
       'blobs:image': (hash) => blobs.read(hash),
       'audit:verify': () => store.verify(),
+      // Bots write these links, so the user sees the whole address before anything opens.
+      'system:openLink': async (link) => {
+        const url = URL.parse(link)
+        if (!url || !['http:', 'https:'].includes(url.protocol) || !window) throw new Error('Only web addresses can be opened')
+        const { response } = await dialog.showMessageBox(window, {
+          message: `Open ${url.hostname} in your browser?`, detail: url.href, buttons: ['Cancel', 'Open'], defaultId: 0, cancelId: 0,
+        })
+        if (response === 1) await shell.openExternal(url.href)
+        return response === 1
+      },
       'system:status': async () => {
         const dockerProblem = await sandbox.problem()
         const keyringProblem = await vaultProblem()
