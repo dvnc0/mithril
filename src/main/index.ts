@@ -3,7 +3,7 @@ import { chmodSync, mkdirSync, rmSync } from 'node:fs'
 import { copyFile, writeFile } from 'node:fs/promises'
 import { basename, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
-import { app, BrowserWindow, clipboard, dialog, Notification, session, shell, utilityProcess } from 'electron'
+import { app, BrowserWindow, clipboard, dialog, Menu, nativeImage, Notification, session, shell, Tray, utilityProcess } from 'electron'
 import icon from '../../resources/icon.png?asset'
 import { describeOperation } from '../cli/arguments.ts'
 import { OPERATIONS } from '../cli/operations.ts'
@@ -22,7 +22,8 @@ import { RunReports } from './reports.ts'
 import { fetchModels } from './models.ts'
 import { RunManager, type SpawnWorker } from './runs.ts'
 import { McpHub } from './mcp.ts'
-import { Scheduler } from './scheduler.ts'
+import { autostartFile, BACKGROUND_FLAG, setStartAtLogin, startsAtLogin } from './autostart.ts'
+import { Planned, Scheduler } from './scheduler.ts'
 import { Store } from './store.ts'
 import { decryptSecret, encryptSecret, vaultProblem } from './vault.ts'
 
@@ -42,8 +43,11 @@ const spawnWorker: SpawnWorker = ({ onMessage, onExit }) => {
   return { send: (message) => child.postMessage(message), kill: () => void child.kill() }
 }
 
-function createWindow(): BrowserWindow {
+function createWindow(show: boolean): BrowserWindow {
   const window = new BrowserWindow({
+    show,
+    // Without this, a window that starts hidden thinks it can be seen.
+    paintWhenInitiallyHidden: show,
     width: 1280,
     height: 840,
     minWidth: 860,
@@ -91,6 +95,36 @@ async function main(): Promise<void> {
   mkdirSync(egressRoot, { mode: 0o700 })
 
   let window: BrowserWindow | null = null
+  let tray: Tray | null = null
+  let quitting = false
+  const showWindow = () => {
+    if (window?.isMinimized()) window.restore()
+    window?.show()
+    window?.focus()
+  }
+  const runsInBackground = () => store.getSetting('background') === true
+  /** The icon that is left when the window is closed. Says at a glance whether a bot needs the user. */
+  const updateTray = () => {
+    if (!runsInBackground() || quitting) {
+      tray?.destroy()
+      tray = null
+      return
+    }
+    if (!tray) {
+      tray = new Tray(nativeImage.createFromPath(icon).resize({ width: 22, height: 22 }))
+      tray.setToolTip('Mithril')
+      tray.on('click', showWindow)
+    }
+    const waiting = store.pendingApprovals().length
+    const running = store.unfinishedRuns().length
+    tray.setContextMenu(Menu.buildFromTemplate([
+      { label: waiting > 0 ? `${waiting} ${waiting === 1 ? 'request needs' : 'requests need'} you` : 'Nothing needs you', enabled: waiting > 0, click: showWindow },
+      { label: running > 0 ? `${running} ${running === 1 ? 'bot is' : 'bots are'} running` : 'No bots are running', enabled: false },
+      { type: 'separator' },
+      { label: 'Open Mithril', click: showWindow },
+      { label: 'Quit', click: () => app.quit() },
+    ]))
+  }
   const apiKeyFor = async (providerId: string): Promise<string | null> => {
     const encrypted = store.getProvider(providerId)?.keyEnc
     return encrypted ? decryptSecret(encrypted) : null
@@ -112,7 +146,7 @@ async function main(): Promise<void> {
   const notify = (title: string, body: string) => {
     if (!Notification.isSupported()) return
     const notification = new Notification({ icon, title, body: body.slice(0, 300) })
-    notification.on('click', () => window?.show())
+    notification.on('click', showWindow)
     notification.show()
   }
   const mcp = new McpHub({ store, vault: { encrypt: encryptSecret, decrypt: decryptSecret }, openBrowser: (url) => shell.openExternal(url) })
@@ -144,7 +178,10 @@ async function main(): Promise<void> {
         notify('A bot is waiting for you', store.getRun(update.approval.runId)?.botName ?? '')
       }
       send('run:update', update)
-      if (update.type === 'run' || update.type === 'approval') reports.changed()
+      if (update.type === 'run' || update.type === 'approval') {
+        reports.changed()
+        updateTray()
+      }
     },
   })
   runs.recover()
@@ -166,15 +203,32 @@ async function main(): Promise<void> {
       const paused = new Set(store.listWorkspaces().filter(({ schedulesPaused }) => schedulesPaused).map(({ id }) => id))
       return store.listBots().filter(({ workspaceId }) => !paused.has(workspaceId))
     },
-    start: (bot, task) => void runs.start(bot, task, { trigger: 'schedule' }),
+    start: (bot, task) => runs.start(bot, task, { trigger: 'schedule' }).id,
+    runOf: (id) => store.getRun(id),
     skipped: (bot, reason) => {
       store.append(null, { type: 'schedule.skipped', botId: bot.id, reason })
       notify(`${bot.config.name} did not run on schedule`, reason)
     },
+    failed: (bot, run) => notify(`${bot.config.name} failed on schedule`, run.reason ?? 'See its log for what went wrong'),
+    load: () => Planned.array().catch([]).parse(store.getSetting('schedules') ?? []),
+    save: (plans) => store.setSetting('schedules', plans),
   })
   void cleanup.then(() => scheduler.run())
 
+  const loginFile = autostartFile()
   const answer = createDispatch({
+    'settings:get': () => ({ background: runsInBackground(), startAtLogin: startsAtLogin(loginFile) }),
+    'settings:save': ({ background, startAtLogin: wanted }) => {
+      const startAtLogin = background && wanted
+      const dataFlag = app.commandLine.hasSwitch('user-data-dir') ? [`--user-data-dir=${dataDir}`] : []
+      if (startAtLogin !== startsAtLogin(loginFile)) setStartAtLogin(loginFile, startAtLogin ? [process.execPath, app.getAppPath(), ...dataFlag, BACKGROUND_FLAG] : null)
+      store.transaction(() => {
+        store.setSetting('background', background)
+        store.append(null, { type: 'config.changed', entity: 'settings', entityId: 'app', action: 'updated', detail: { background, startAtLogin } })
+      })
+      updateTray()
+      return { background, startAtLogin }
+    },
     'workspaces:list': () => store.listWorkspaces(),
     'workspaces:save': ({ id, folder, ...rest }) => {
       if (store.listWorkspaces().some((other) => other.id !== id && other.name === rest.name)) throw new Error(`There is already a workspace called ${rest.name}`)
@@ -432,7 +486,14 @@ async function main(): Promise<void> {
     return devUrl ? new URL(senderFrame.url).origin === new URL(devUrl).origin : senderFrame.url.split('#')[0] === pageUrl
   })
 
-  window = createWindow()
+  const startHidden = process.argv.includes(BACKGROUND_FLAG) && runsInBackground()
+  window = createWindow(!startHidden)
+  window.on('close', (event) => {
+    if (quitting || !runsInBackground()) return
+    event.preventDefault()
+    window?.hide()
+  })
+  updateTray()
   folders.run()
   window.webContents.on('did-navigate', () => views.closeAll())
   // The app is still useful without it, so a problem here only disables the command line and MCP server.
@@ -441,15 +502,13 @@ async function main(): Promise<void> {
     onRecord: (record) => send('run:update', { type: 'record', record }),
     onChanged: () => send('data:changed'),
   }).catch((error: unknown) => console.error('The mithril command will not work:', errorMessage(error)))
-  app.on('second-instance', () => {
-    if (window?.isMinimized()) window.restore()
-    window?.focus()
-  })
+  app.on('second-instance', showWindow)
   app.on('window-all-closed', () => app.quit())
 
   let readyToQuit = false
   app.on('before-quit', (event) => {
     if (readyToQuit) return
+    quitting = true
     event.preventDefault()
     scheduler.stop()
     control?.close()

@@ -1,14 +1,22 @@
 import { z } from 'zod'
 
+const common = {
+  task: z.string().max(100_000).default(''),
+  /** Run as soon as possible if the time passed while Mithril was closed or the bot was busy. Otherwise that run is skipped. */
+  catchUp: z.boolean().default(false),
+  /** Tries again this often if a run fails. */
+  retries: z.number().int().min(0).max(3).default(0),
+}
+
 export const Schedule = z.discriminatedUnion('type', [
-  z.strictObject({ type: z.literal('interval'), minutes: z.number().int().min(1).max(10_080), task: z.string().max(100_000).default('') }),
+  z.strictObject({ type: z.literal('interval'), minutes: z.number().int().min(1).max(10_080), ...common }),
   z.strictObject({
     type: z.literal('times'),
     /** Local time of day. */
     at: z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/, 'Use a time like 09:30'),
     /** 0 is Sunday. */
     days: z.array(z.number().int().min(0).max(6)).min(1, 'Choose at least one day').max(7),
-    task: z.string().max(100_000).default(''),
+    ...common,
   }),
 ])
 export type Schedule = z.infer<typeof Schedule>

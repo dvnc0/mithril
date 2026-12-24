@@ -30,6 +30,7 @@ const SCHEMA = `
   CREATE TABLE IF NOT EXISTS workspaces (
     id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE, folder TEXT, review TEXT NOT NULL, schedules_paused INTEGER NOT NULL
   ) STRICT;
+  CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT;
   CREATE TABLE IF NOT EXISTS bot_files (
     bot_id TEXT PRIMARY KEY, workspace_id TEXT NOT NULL, path TEXT NOT NULL, hash TEXT, synced TEXT, UNIQUE (workspace_id, path)
   ) STRICT;
@@ -197,6 +198,16 @@ export class Store {
       return [{ seq: Number(row['seq']), savedAt: String(row['ts']), from: event.from ?? null, config: config.data }]
     })
     return versions.filter(({ config }, index) => JSON.stringify(config) !== JSON.stringify(versions[index + 1]?.config)).slice(0, MAX_VERSIONS)
+  }
+
+  /** Small pieces of the app's own state, as JSON. */
+  getSetting(key: string): unknown {
+    const row = this.db.prepare('SELECT value FROM settings WHERE key = ?').get(key)
+    return row ? JSON.parse(String(row['value'])) : null
+  }
+
+  setSetting(key: string, value: unknown): void {
+    this.db.prepare('INSERT OR REPLACE INTO settings VALUES (?, ?)').run(key, JSON.stringify(value))
   }
 
   listWorkspaces(): Workspace[] {

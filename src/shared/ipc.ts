@@ -8,6 +8,7 @@ import type { Approval } from './policy.ts'
 import { ProviderInput, type Provider } from './provider.ts'
 import type { RunReport } from './report.ts'
 import { SecretInput, type Secret } from './secret.ts'
+import { AppSettings } from './settings.ts'
 import { FileName, WorkspaceInput, type BotVersion, type FolderStatus, type Workspace } from './workspace.ts'
 
 const Id = z.string().min(1).max(100)
@@ -18,6 +19,8 @@ export const MAX_UPLOAD_BYTES = 200 * 1024 * 1024
 
 export const IPC_INPUTS = {
   'bots:list': Nothing,
+  'settings:get': Nothing,
+  'settings:save': AppSettings,
   'workspaces:list': Nothing,
   'workspaces:save': WorkspaceInput,
   'workspaces:delete': Id,
@@ -94,6 +97,8 @@ export type CommandHelp = { cliPath: string; commands: { name: string; usage: st
 
 export type IpcOutputs = {
   'bots:list': Bot[]
+  'settings:get': AppSettings
+  'settings:save': AppSettings
   'workspaces:list': Workspace[]
   'workspaces:save': Workspace
   'workspaces:delete': null

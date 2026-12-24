@@ -1,7 +1,7 @@
 import { execFile, execFileSync, spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { once } from 'node:events'
-import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
@@ -19,8 +19,8 @@ type Session = { page: Page; restart: () => Promise<Page>; dataDir: string; requ
  * Starts the real app and attaches over DevTools. Playwright's own Electron launcher forces the
  * insecure password store, which Mithril rightly refuses to use.
  */
-async function openApp(dataDir: string) {
-  const child = spawn(String(electronPath), ['.', `--user-data-dir=${dataDir}`, '--remote-debugging-port=0'], {
+async function openApp(dataDir: string, flags: string[] = []) {
+  const child = spawn(String(electronPath), ['.', `--user-data-dir=${dataDir}`, '--remote-debugging-port=0', ...flags], {
     stdio: ['ignore', 'ignore', 'pipe'],
   })
   const endpoint = await new Promise<string>((resolve, reject) => {
@@ -41,7 +41,7 @@ async function openApp(dataDir: string) {
     child.kill('SIGTERM')
     await exited
   }
-  return { page, close }
+  return { page, close, pid: child.pid ?? 0 }
 }
 
 const test = base.extend<{ launch: (replies: Reply[]) => Promise<Session> }>({
@@ -646,5 +646,82 @@ test('link a folder, review a change to a file, go back a version, and keep proj
     expect(await cli('log', 'verify')).toContain('ok: true')
   } finally {
     rmSync(folder, { recursive: true, force: true })
+  }
+})
+
+test('choose to keep running in the background, and what happens when a scheduled run is missed or fails', async ({ launch }) => {
+  const { page, dataDir } = await launch([{ text: 'unused' }])
+  const cli = cliIn(dataDir)
+  await page.getByRole('button', { name: 'Preferences' }).click()
+  await expect(page.getByLabel('Start when I log in')).toBeDisabled()
+  await page.getByLabel('Keep running when the window is closed').check()
+  await expect(page.getByLabel('Start when I log in')).toBeEnabled()
+  await page.screenshot({ path: 'test-results/preferences.png' })
+  await expect.poll(() => cli('app', 'settings')).toContain('background: true')
+
+  await page.getByRole('button', { name: 'Tester' }).click()
+  await page.getByRole('button', { name: 'Settings', exact: true }).click()
+  await page.getByLabel('Run by itself').selectOption('interval')
+  await page.getByLabel('Task for scheduled runs').fill('go')
+  await page.getByLabel('If a run is missed').selectOption('late')
+  await page.getByLabel('If a run fails').selectOption('2')
+  await page.getByLabel('Run by itself').scrollIntoViewIfNeeded()
+  await page.screenshot({ path: 'test-results/schedule.png' })
+  await page.getByRole('button', { name: 'Save changes' }).click()
+  await expect(page.getByText('Saved', { exact: true })).toBeVisible()
+  expect(await cli('bot', 'get', 'Tester')).toMatch(/catchUp: true\n +retries: 2/)
+})
+
+/** Asks the window system, since a page cannot tell whether its window is hidden. */
+const windowsOf = (pid: number) =>
+  promisify(execFile)('xdotool', ['search', '--onlyvisible', '--all', '--pid', String(pid), '--name', '^Mithril$']).then(({ stdout }) => stdout.split('\n').filter(Boolean), () => [])
+
+/** What a click on the window's close button sends. */
+const CLOSE_WINDOW = `
+import sys
+from Xlib import X, display, protocol
+d = display.Display()
+w = d.create_resource_object('window', int(sys.argv[1]))
+e = protocol.event.ClientMessage(window=w, client_type=d.intern_atom('_NET_CLOSE_WINDOW'), data=(32, [X.CurrentTime, 2, 0, 0, 0]))
+d.screen().root.send_event(e, event_mask=X.SubstructureRedirectMask | X.SubstructureNotifyMask)
+d.sync()
+`
+const canCloseWindows = () => {
+  try {
+    execFileSync('python3', ['-c', 'import Xlib'], { stdio: 'ignore' })
+    return Boolean(process.env['DISPLAY']) && existsSync('/usr/bin/xdotool')
+  } catch {
+    return false
+  }
+}
+
+test('closing the window leaves Mithril running if the user wants, and starting it again shows it', async () => {
+  test.skip(!canCloseWindows(), 'Needs X11, xdotool and python3-xlib')
+  const dataDir = mkdtempSync(join(tmpdir(), 'mithril-e2e-'))
+  const cli = cliIn(dataDir)
+  const isUp = () => expect.poll(() => cli('app', 'settings').catch(() => '')).toContain('background')
+  let app = await openApp(dataDir)
+  try {
+    await isUp()
+    await cli('app', 'settings', '--background', 'on')
+    await expect.poll(() => windowsOf(app.pid)).toHaveLength(1)
+    const [id = ''] = await windowsOf(app.pid)
+    await promisify(execFile)('python3', ['-c', CLOSE_WINDOW, id])
+    await expect.poll(() => windowsOf(app.pid)).toEqual([])
+    expect(await cli('app', 'settings')).toContain('background: true')
+
+    const startAgain = async () => void (await once(spawn(String(electronPath), ['.', `--user-data-dir=${dataDir}`], { stdio: 'ignore' }), 'exit'))
+    await startAgain()
+    await expect.poll(() => windowsOf(app.pid)).toHaveLength(1)
+
+    await app.close()
+    app = await openApp(dataDir, ['--background'])
+    await isUp()
+    expect(await windowsOf(app.pid)).toEqual([])
+    await startAgain()
+    await expect.poll(() => windowsOf(app.pid)).toHaveLength(1)
+  } finally {
+    await app.close()
+    rmSync(dataDir, { recursive: true, force: true })
   }
 })

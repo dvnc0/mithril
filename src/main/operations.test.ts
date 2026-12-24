@@ -1,17 +1,19 @@
 import { createServer } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { DatabaseSync } from 'node:sqlite'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { expect, test } from 'vitest'
 import { BotConfig, defaultBot, modelProblems, modelsOf, type Bot } from '../shared/bot.ts'
+import type { Run } from '../shared/events.ts'
 import { fromYaml, toYaml } from '../shared/document.ts'
 import { costOf, type ModelInfo } from '../shared/model.ts'
 import { nextTime, type Schedule } from '../shared/schedule.ts'
 import { writeBriefing } from './briefing.ts'
 import { fetchModels } from './models.ts'
-import { Scheduler } from './scheduler.ts'
+import { autostartFile, setStartAtLogin, startsAtLogin } from './autostart.ts'
+import { Scheduler, type Planned } from './scheduler.ts'
 import { pick } from './steps.ts'
 import { Store } from './store.ts'
 
@@ -141,39 +143,123 @@ test('a value is picked out of JSON', () => {
 
 test('the next run follows the chosen days and time', () => {
   const at = (schedule: Schedule, ...time: [number, number, number, number, number]) => nextTime(schedule, new Date(...time))
-  const weekdays: Schedule = { type: 'times', at: '09:30', days: [1, 2, 3, 4, 5], task: '' }
+  const weekdays: Schedule = { type: 'times', at: '09:30', days: [1, 2, 3, 4, 5], task: '', catchUp: false, retries: 0 }
   // Friday 4 December 2026.
   expect(at(weekdays, 2026, 11, 4, 9, 0)).toEqual(new Date(2026, 11, 4, 9, 30))
   expect(at(weekdays, 2026, 11, 4, 9, 30)).toEqual(new Date(2026, 11, 7, 9, 30))
   expect(at({ ...weekdays, days: [5] }, 2026, 11, 4, 10, 0)).toEqual(new Date(2026, 11, 11, 9, 30))
-  expect(at({ type: 'interval', minutes: 5, task: '' }, 2026, 11, 4, 9, 0)).toEqual(new Date(2026, 11, 4, 9, 5))
+  expect(at({ type: 'interval', minutes: 5, task: '', catchUp: false, retries: 0 }, 2026, 11, 4, 9, 0)).toEqual(new Date(2026, 11, 4, 9, 5))
 })
 
-test('scheduled bots start when due, once, and a busy bot is skipped', () => {
-  const minutes = (count: number) => new Date(2026, 0, 1, 0, count)
-  let schedule: Schedule | null = { type: 'interval', minutes: 10, task: 'go' }
-  const started: string[] = []
-  const skipped: string[] = []
-  let busy = false
-  const scheduler = new Scheduler({
-    bots: () => [{ id: 'b', config: bot({ schedule }) } as Bot],
-    start: (_bot, task) => {
-      if (busy) throw new Error('busy')
-      started.push(task)
+const minutes = (count: number) => new Date(2026, 0, 1, 0, count)
+const INTERVAL: Schedule = { type: 'interval', minutes: 10, task: 'go', catchUp: false, retries: 0 }
+const DAILY: Schedule = { type: 'times', at: '00:10', days: [0, 1, 2, 3, 4, 5, 6], task: 'go', catchUp: false, retries: 0 }
+
+/** A scheduler whose saved state outlives it, like the app's. */
+function schedule(initial: Schedule | null) {
+  const world = {
+    schedule: initial, busy: false, started: [] as string[], skipped: [] as string[], failed: [] as string[], plans: [] as Planned[], status: 'completed' as Run['status'],
+    scheduler: null as unknown as Scheduler,
+    restart: () => {
+      world.scheduler = new Scheduler({
+        bots: () => [{ id: 'b', config: bot({ schedule: world.schedule }) } as Bot],
+        start: (_bot, task) => {
+          if (world.busy) throw new Error('busy')
+          return `run ${world.started.push(task)}`
+        },
+        runOf: (id) => ({ id, status: world.status, reason: 'broke' }) as Run,
+        skipped: (_bot, reason) => world.skipped.push(reason),
+        failed: (_bot, { id }) => world.failed.push(id),
+        load: () => structuredClone(world.plans),
+        save: (plans) => (world.plans = structuredClone(plans)),
+      })
     },
-    skipped: (_bot, reason) => skipped.push(reason),
-  })
-  for (const minute of [0, 5, 10, 11]) scheduler.tick(minutes(minute))
-  expect(started).toEqual(['go'])
-  busy = true
-  for (const minute of [20, 30, 40]) scheduler.tick(minutes(minute))
-  expect(skipped).toEqual(['busy'])
-  busy = false
+    tick: (...at: number[]) => at.forEach((minute) => world.scheduler.tick(minutes(minute))),
+  }
+  world.restart()
+  return world
+}
+
+test('scheduled bots start when due, once, and a busy bot is skipped', () => {
+  const world = schedule(INTERVAL)
+  world.tick(0, 5, 10, 11)
+  expect(world.started).toEqual(['go'])
+  world.busy = true
+  world.tick(20, 30, 40)
+  expect(world.skipped).toEqual(['busy'])
+  world.busy = false
   // The computer slept through several times: one run, not one for each.
-  scheduler.tick(minutes(100))
-  scheduler.tick(minutes(101))
-  expect(started).toHaveLength(2)
-  schedule = null
-  scheduler.tick(minutes(200))
-  expect(started).toHaveLength(2)
+  world.tick(100, 101)
+  expect(world.started).toHaveLength(2)
+  world.schedule = null
+  world.tick(200)
+  expect(world.started).toHaveLength(2)
+  expect(world.plans).toEqual([])
+})
+
+test('a run missed while the app was closed is skipped, or made up for once if the user wants', () => {
+  for (const [base, catchUp, started] of [[DAILY, false, 0], [DAILY, true, 1], [INTERVAL, false, 0], [INTERVAL, true, 1]] as const) {
+    const world = schedule({ ...base, catchUp })
+    world.tick(0)
+    world.restart()
+    world.tick(60, 61)
+    expect(world.started).toHaveLength(started)
+    expect(world.skipped).toHaveLength(1 - started)
+  }
+})
+
+test('a restart does not repeat a run or lose the next one', () => {
+  const world = schedule(INTERVAL)
+  world.tick(0, 10)
+  world.restart()
+  world.tick(12)
+  expect(world.started).toHaveLength(1)
+  world.tick(20)
+  expect(world.started).toHaveLength(2)
+})
+
+test('a busy bot runs late if missed runs are made up for', () => {
+  const world = schedule({ ...DAILY, catchUp: true })
+  world.busy = true
+  world.tick(0, 10, 30)
+  world.busy = false
+  world.tick(45, 46)
+  expect(world.started).toHaveLength(1)
+  expect(world.skipped).toEqual(['busy'])
+})
+
+test('a failed run is tried again, further apart each time, even after a restart, and then reported', () => {
+  const world = schedule({ ...DAILY, retries: 2 })
+  world.status = 'failed'
+  world.tick(0, 10, 11)
+  expect(world.started).toHaveLength(1)
+  world.restart()
+  world.tick(12)
+  expect(world.started).toHaveLength(2)
+  world.tick(13, 17)
+  expect(world.started).toHaveLength(2)
+  world.tick(18, 19, 60)
+  expect(world.started).toHaveLength(3)
+  expect(world.failed).toEqual(['run 3'])
+})
+
+test('a run that was stopped or finished is not tried again', () => {
+  for (const status of ['completed', 'stopped', 'limit', 'waiting'] as const) {
+    const world = schedule({ ...DAILY, retries: 3 })
+    world.status = status
+    world.tick(0, 10, 11, 60)
+    expect(world.started).toHaveLength(1)
+    expect(world.failed).toEqual([])
+  }
+})
+
+test('the login entry quotes its command, and can be removed', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'mithril-login-'))
+  const file = autostartFile(dir)
+  setStartAtLogin(file, ['/opt/my apps/electron', '/home/a"b$c/100%', '--background'])
+  expect(readFileSync(file, 'utf8')).toContain('Exec="/opt/my apps/electron" "/home/a\\\\"b\\\\$c/100%%" "--background"\n')
+  expect(startsAtLogin(file)).toBe(true)
+  setStartAtLogin(file, null)
+  expect(startsAtLogin(file)).toBe(false)
+  rmSync(dir, { recursive: true })
 })
