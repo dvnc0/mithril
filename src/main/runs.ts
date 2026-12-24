@@ -9,7 +9,8 @@ import { modelsOf } from '../shared/bot.ts'
 import { errorMessage } from '../shared/errors.ts'
 import { type AuditEvent, type Run, type RunStatus, type RunUpdate, type Source, type WorkerEvent } from '../shared/events.ts'
 import { normalizeHost } from '../shared/hosts.ts'
-import { buildInput, toolsOf } from '../shared/mcp.ts'
+import { buildInput, toolsOf, type McpServer } from '../shared/mcp.ts'
+import { visibleIn } from '../shared/workspace.ts'
 import { costOf, type ModelRef } from '../shared/model.ts'
 import { answerOf, withFiles } from '../shared/report.ts'
 import { TOOL_NAMES } from '../shared/policy.ts'
@@ -36,7 +37,7 @@ type Deps = {
   sandbox: SandboxRuntime
   spawnWorker: SpawnWorker
   apiKeyFor: (providerId: string) => Promise<string | null>
-  secretsFor: (names: string[]) => Promise<GrantedSecret[]>
+  secretsFor: (names: string[], workspaceId: string) => Promise<GrantedSecret[]>
   startEgress?: typeof EgressProxy.start
   /** Private directory for proxy sockets. */
   egressRoot: string
@@ -78,7 +79,7 @@ type ActiveRun = {
   wake: (() => void) | null
   /** The user opened the computer for themselves, so there is no agent or workflow. */
   isVisit: boolean
-  /** Open sessions with MCP servers, by name. */
+  /** Open sessions with MCP servers, by id. */
   sessions: Map<string, Promise<McpSession>>
   /** True when an earlier part of this run used a different container. */
   newComputer: boolean
@@ -574,7 +575,7 @@ export class RunManager {
   /** Starts another bot's run and waits for it. Only the task text and the listed files cross over. */
   private async handOff(active: ActiveRun, container: string, stepId: string, name: string, task: string, files: string[]): Promise<StepResult | 'later'> {
     const { store, sandbox, blobs } = this.deps
-    const bot = store.listBots().find(({ config }) => config.name === name)
+    const bot = store.botsIn(this.workspaceOf(active)).find(({ config }) => config.name === name)
     if (!bot) return failed(`there is no bot called ${name}`)
     if (this.isActive(bot.id)) return failed(`${name} is busy with another run`)
     const copied: string[] = []
@@ -656,7 +657,7 @@ export class RunManager {
     const { sandbox, startEgress = EgressProxy.start } = this.deps
     const { config, run } = active
     for (const { providerId } of modelsOf(config)) active.apiKeys.set(providerId, await this.deps.apiKeyFor(providerId))
-    active.secrets = await this.deps.secretsFor(config.secrets)
+    active.secrets = await this.deps.secretsFor(config.secrets, this.workspaceOf(active))
     active.hidden = [...active.secrets.map(({ value }) => value), ...[...active.apiKeys.values()].filter((key) => key !== null)]
     active.gatekeeper = this.gatekeeperFor(run, config, active.secrets.flatMap(({ hosts }) => hosts))
 
@@ -744,15 +745,28 @@ export class RunManager {
     return value ?? `There is no memory called ${request.key}`
   }
 
-  private connectedTools({ config }: ActiveRun) {
-    return config.policy['mcp.use'] === 'deny' ? [] : toolsOf(config.connections, this.deps.store.listMcpServers())
+  /** Names of bots, secrets and connections mean what they mean in the bot's workspace. */
+  private workspaceOf({ run }: ActiveRun): string {
+    const bot = this.deps.store.getBot(run.botId)
+    if (!bot) throw new Error('That bot no longer exists')
+    return bot.workspaceId
+  }
+
+  private serversOf(active: ActiveRun): McpServer[] {
+    return visibleIn(this.deps.store.listMcpServers(), this.workspaceOf(active))
+  }
+
+  private connectedTools(active: ActiveRun) {
+    const { policy, connections } = active.config
+    return policy['mcp.use'] === 'deny' ? [] : toolsOf(connections, this.serversOf(active))
   }
 
   private async callConnected(active: ActiveRun, id: string, input: Record<string, unknown>): Promise<string> {
     const { mcp } = this.deps
     const chosen = this.connectedTools(active).find((item) => item.id === id)
     if (!chosen || !mcp) throw new Error('This bot may not use that tool')
-    const { server, tool } = chosen
+    const { tool } = chosen
+    const server = this.serversOf(active).find(({ name }) => name === chosen.server)?.id ?? ''
     const session = active.sessions.get(server) ?? mcp.connect(server)
     active.sessions.set(server, session)
     try {

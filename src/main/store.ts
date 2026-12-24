@@ -7,6 +7,16 @@ import { McpAuth, McpTool, type McpServer } from '../shared/mcp.ts'
 import { ModelInfo, type ModelRef } from '../shared/model.ts'
 import type { Provider } from '../shared/provider.ts'
 import type { Secret } from '../shared/secret.ts'
+import { ReviewChoice, visibleIn, type BotVersion, type Workspace } from '../shared/workspace.ts'
+
+// A null workspace means shared. Names are unique within each, which an index sees to.
+const SECRETS = `CREATE TABLE IF NOT EXISTS secrets (
+    id TEXT PRIMARY KEY, name TEXT NOT NULL, hosts TEXT NOT NULL, value_enc BLOB NOT NULL, workspace_id TEXT
+  ) STRICT;`
+const MCP_SERVERS = `CREATE TABLE IF NOT EXISTS mcp_servers (
+    id TEXT PRIMARY KEY, name TEXT NOT NULL, url TEXT NOT NULL, auth TEXT NOT NULL, secret_enc BLOB, sign_in_enc BLOB,
+    signed_in INTEGER NOT NULL DEFAULT 0, tools TEXT NOT NULL DEFAULT '[]', workspace_id TEXT
+  ) STRICT;`
 
 const SCHEMA = `
   CREATE TABLE IF NOT EXISTS bots (id TEXT PRIMARY KEY, config TEXT NOT NULL, updated_at TEXT NOT NULL) STRICT;
@@ -17,18 +27,19 @@ const SCHEMA = `
     id TEXT PRIMARY KEY, bot_id TEXT NOT NULL, bot_name TEXT NOT NULL, task TEXT NOT NULL,
     status TEXT NOT NULL, reason TEXT, started_at TEXT NOT NULL, finished_at TEXT
   ) STRICT;
-  CREATE TABLE IF NOT EXISTS secrets (
-    id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE, hosts TEXT NOT NULL, value_enc BLOB NOT NULL
+  CREATE TABLE IF NOT EXISTS workspaces (
+    id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE, folder TEXT, review TEXT NOT NULL, schedules_paused INTEGER NOT NULL
   ) STRICT;
+  CREATE TABLE IF NOT EXISTS bot_files (
+    bot_id TEXT PRIMARY KEY, workspace_id TEXT NOT NULL, path TEXT NOT NULL, hash TEXT, synced TEXT, UNIQUE (workspace_id, path)
+  ) STRICT;
+  ${SECRETS}
   CREATE TABLE IF NOT EXISTS approvals (
     id TEXT PRIMARY KEY, run_id TEXT NOT NULL, subject TEXT NOT NULL, status TEXT NOT NULL, created_at TEXT NOT NULL
   ) STRICT;
   CREATE INDEX IF NOT EXISTS approvals_run ON approvals (run_id);
   CREATE TABLE IF NOT EXISTS paused_runs (run_id TEXT PRIMARY KEY, state TEXT NOT NULL, active_ms INTEGER NOT NULL) STRICT;
-  CREATE TABLE IF NOT EXISTS mcp_servers (
-    id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE, url TEXT NOT NULL, auth TEXT NOT NULL, secret_enc BLOB, sign_in_enc BLOB,
-    signed_in INTEGER NOT NULL DEFAULT 0, tools TEXT NOT NULL DEFAULT '[]'
-  ) STRICT;
+  ${MCP_SERVERS}
   CREATE TABLE IF NOT EXISTS memories (
     bot_id TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL, updated_at TEXT NOT NULL, PRIMARY KEY (bot_id, key)
   ) STRICT;
@@ -53,6 +64,11 @@ const SCHEMA = `
 `
 
 const MAX_MEMORIES = 500
+const MAX_VERSIONS = 100
+const FIRST_WORKSPACE = 'personal'
+
+/** Which file belongs to a bot, and what both were when they last agreed. `synced` is YAML, since a file names providers. */
+export type BotFile = { botId: string; workspaceId: string; path: string; hash: string | null; synced: string | null }
 
 type Row = Record<string, unknown>
 type StoredProvider = Omit<Provider, 'id' | 'hasKey'> & { keyEnc: Uint8Array | null }
@@ -66,12 +82,36 @@ export class Store {
     this.db.exec(SCHEMA)
     this.addColumn('runs', 'parent_run_id')
     this.addColumn('approvals', 'answer')
+    this.transaction(() => this.addWorkspaces())
+  }
+
+  /** Bots from before workspaces go to a first one. Their secrets and connections stay shared, so they work as before. */
+  private addWorkspaces(): void {
+    if (!this.db.prepare('SELECT 1 FROM workspaces LIMIT 1').get()) {
+      this.db.prepare("INSERT INTO workspaces VALUES (?, 'Personal', NULL, 'risky', 0)").run(FIRST_WORKSPACE)
+    }
+    this.addColumn('bots', 'workspace_id')
+    this.db.prepare('UPDATE bots SET workspace_id = ? WHERE workspace_id IS NULL').run(FIRST_WORKSPACE)
+    // SQLite cannot drop the old rule that names are unique everywhere, so the tables are made again.
+    for (const [table, create, columns] of [
+      ['secrets', SECRETS, 'id, name, hosts, value_enc'],
+      ['mcp_servers', MCP_SERVERS, 'id, name, url, auth, secret_enc, sign_in_enc, signed_in, tools'],
+    ] as const) {
+      if (!this.hasColumn(table, 'workspace_id')) {
+        this.db.exec(`ALTER TABLE ${table} RENAME TO ${table}_old; ${create}
+          INSERT INTO ${table} (${columns}) SELECT ${columns} FROM ${table}_old; DROP TABLE ${table}_old;`)
+      }
+      this.db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS ${table}_name ON ${table} (coalesce(workspace_id, ''), name)`)
+    }
+  }
+
+  private hasColumn(table: string, column: string): boolean {
+    return this.db.prepare('SELECT 1 FROM pragma_table_info(?) WHERE name = ?').get(table, column) !== undefined
   }
 
   /** For databases made before the column existed. */
-  private addColumn(table: 'runs' | 'approvals', column: string): void {
-    const columns = this.db.prepare('SELECT name FROM pragma_table_info(?)').all(table)
-    if (!columns.some(({ name }) => name === column)) this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} TEXT`)
+  private addColumn(table: 'runs' | 'approvals' | 'bots', column: string): void {
+    if (!this.hasColumn(table, column)) this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} TEXT`)
   }
 
   close(): void {
@@ -100,26 +140,34 @@ export class Store {
     return row ? toBot(row) : null
   }
 
-  saveBot(id: string | undefined, config: BotConfig): Bot {
+  /** The bots that `workspaceId` holds, which are the only ones that can refer to each other. */
+  botsIn(workspaceId: string): Bot[] {
+    return this.listBots().filter((bot) => bot.workspaceId === workspaceId)
+  }
+
+  /** A new bot goes to `workspaceId`, or else to the first workspace. An existing one stays where it is. */
+  saveBot(id: string | undefined, config: BotConfig, { workspaceId, from }: { workspaceId?: string; from?: 'folder' | 'restore' } = {}): Bot {
     const before = id === undefined ? null : this.getBot(id)
     if (id !== undefined && !before) throw new Error('That bot no longer exists')
-    const bot: Bot = { id: id ?? shortId(), config, updatedAt: new Date().toISOString() }
+    const home = before?.workspaceId ?? workspaceId ?? this.listWorkspaces()[0]?.id ?? FIRST_WORKSPACE
+    if (!this.getWorkspace(home)) throw new Error('That workspace no longer exists')
+    const bot: Bot = { id: id ?? shortId(), workspaceId: home, config, updatedAt: new Date().toISOString() }
     this.transaction(() => {
       this.db
         .prepare(
-          `INSERT INTO bots VALUES (?, ?, ?)
+          `INSERT INTO bots (id, config, updated_at, workspace_id) VALUES (?, ?, ?, ?)
            ON CONFLICT (id) DO UPDATE SET config = excluded.config, updated_at = excluded.updated_at`,
         )
-        .run(bot.id, JSON.stringify(config), bot.updatedAt)
-      this.append(null, change('bot', bot.id, id ? 'updated' : 'created', config))
-      if (before && before.config.name !== config.name) this.renameHandoffs(before.config.name, config.name)
+        .run(bot.id, JSON.stringify(config), bot.updatedAt, home)
+      this.append(null, { ...change('bot', bot.id, id ? 'updated' : 'created', config), workspaceId: home, ...(from && { from }) })
+      if (before && before.config.name !== config.name) this.renameHandoffs(home, before.config.name, config.name)
     })
     return bot
   }
 
   /** Handoffs refer to bots by name, so they follow a renamed bot. */
-  private renameHandoffs(from: string, to: string): void {
-    for (const { id, config } of this.listBots()) {
+  private renameHandoffs(workspaceId: string, from: string, to: string): void {
+    for (const { id, config } of this.botsIn(workspaceId)) {
       const { workflow } = config
       if (!workflow?.steps.some((step) => step.type === 'handoff' && step.bot === from)) continue
       const steps = workflow.steps.map((step) => (step.type === 'handoff' && step.bot === from ? { ...step, bot: to } : step))
@@ -127,8 +175,80 @@ export class Store {
     }
   }
 
+  moveBots(ids: string[], workspaceId: string): void {
+    this.transaction(() => {
+      for (const id of ids) {
+        this.db.prepare('UPDATE bots SET workspace_id = ? WHERE id = ?').run(workspaceId, id)
+        this.db.prepare('DELETE FROM bot_files WHERE bot_id = ?').run(id)
+        this.append(null, { ...change('bot', id, 'moved', null), workspaceId })
+      }
+    })
+  }
+
+  /** What a bot looked like after each save, newest first. Saves that changed nothing are left out. */
+  botVersions(id: string): BotVersion[] {
+    const rows = this.db
+      .prepare("SELECT seq, ts, event FROM audit WHERE run_id IS NULL AND event ->> 'entity' = 'bot' AND event ->> 'entityId' = ? AND event ->> 'action' IN ('created', 'updated') ORDER BY seq DESC LIMIT ?")
+      .all(id, MAX_VERSIONS * 2)
+    const versions = rows.flatMap((row): BotVersion[] => {
+      const event = AuditEvent.parse(JSON.parse(String(row['event'])))
+      const config = event.type === 'config.changed' ? BotConfig.safeParse(event.detail) : null
+      if (event.type !== 'config.changed' || !config?.success) return []
+      return [{ seq: Number(row['seq']), savedAt: String(row['ts']), from: event.from ?? null, config: config.data }]
+    })
+    return versions.filter(({ config }, index) => JSON.stringify(config) !== JSON.stringify(versions[index + 1]?.config)).slice(0, MAX_VERSIONS)
+  }
+
+  listWorkspaces(): Workspace[] {
+    return this.db.prepare('SELECT * FROM workspaces ORDER BY rowid').all().map(toWorkspace)
+  }
+
+  getWorkspace(id: string): Workspace | null {
+    return this.listWorkspaces().find((workspace) => workspace.id === id) ?? null
+  }
+
+  saveWorkspace(id: string | undefined, { name, folder, review, schedulesPaused }: Omit<Workspace, 'id'>): Workspace {
+    const before = id === undefined ? null : this.getWorkspace(id)
+    if (id !== undefined && !before) throw new Error('That workspace no longer exists')
+    const workspace: Workspace = { id: id ?? shortId(), name, folder, review, schedulesPaused }
+    this.transaction(() => {
+      this.db
+        .prepare(
+          `INSERT INTO workspaces VALUES (?, ?, ?, ?, ?) ON CONFLICT (id) DO UPDATE SET
+             name = excluded.name, folder = excluded.folder, review = excluded.review, schedules_paused = excluded.schedules_paused`,
+        )
+        .run(workspace.id, name, folder, review, schedulesPaused ? 1 : 0)
+      // What was in step with one folder says nothing about another.
+      if (before && before.folder !== folder) this.db.prepare('DELETE FROM bot_files WHERE workspace_id = ?').run(workspace.id)
+      this.append(null, change('workspace', workspace.id, before ? 'updated' : 'created', { name, folder, review, schedulesPaused }))
+    })
+    return workspace
+  }
+
+  deleteWorkspace(id: string): void {
+    this.transaction(() => {
+      this.db.prepare('DELETE FROM workspaces WHERE id = ?').run(id)
+      this.append(null, change('workspace', id, 'deleted', null))
+    })
+  }
+
+  botFiles(workspaceId: string): BotFile[] {
+    return this.db.prepare('SELECT * FROM bot_files WHERE workspace_id = ?').all(workspaceId).map((row) => ({
+      botId: String(row['bot_id']),
+      workspaceId,
+      path: String(row['path']),
+      hash: row['hash'] === null ? null : String(row['hash']),
+      synced: row['synced'] === null ? null : String(row['synced']),
+    }))
+  }
+
+  setBotFile({ botId, workspaceId, path, hash, synced }: BotFile): void {
+    this.db.prepare('INSERT OR REPLACE INTO bot_files (bot_id, workspace_id, path, hash, synced) VALUES (?, ?, ?, ?, ?)').run(botId, workspaceId, path, hash, synced)
+  }
+
   deleteBot(id: string): void {
     this.transaction(() => {
+      this.db.prepare('DELETE FROM bot_files WHERE bot_id = ?').run(id)
       this.db.prepare('DELETE FROM bots WHERE id = ?').run(id)
       this.db.prepare('DELETE FROM memories WHERE bot_id = ?').run(id)
       this.append(null, change('bot', id, 'deleted', null))
@@ -175,28 +295,31 @@ export class Store {
     return this.db.prepare('SELECT * FROM secrets ORDER BY name').all().map(toSecret)
   }
 
-  getSecret(by: { id: string } | { name: string }): (Secret & { valueEnc: Uint8Array }) | null {
-    const row =
-      'id' in by
-        ? this.db.prepare('SELECT * FROM secrets WHERE id = ?').get(by.id)
-        : this.db.prepare('SELECT * FROM secrets WHERE name = ?').get(by.name)
+  /** The secret that a name means to the bots of a workspace. */
+  findSecret(workspaceId: string, name: string): (Secret & { valueEnc: Uint8Array }) | null {
+    const found = visibleIn(this.listSecrets(), workspaceId).find((secret) => secret.name === name)
+    return found ? this.getSecret(found.id) : null
+  }
+
+  getSecret(id: string): (Secret & { valueEnc: Uint8Array }) | null {
+    const row = this.db.prepare('SELECT * FROM secrets WHERE id = ?').get(id)
     if (!row || !(row['value_enc'] instanceof Uint8Array)) return null
     return { ...toSecret(row), valueEnc: row['value_enc'] }
   }
 
-  saveSecret(id: string | undefined, secret: { name: string; hosts: string[]; valueEnc: Uint8Array }): Secret {
-    const { name, hosts, valueEnc } = secret
+  saveSecret(id: string | undefined, secret: { name: string; workspaceId?: string | null; hosts: string[]; valueEnc: Uint8Array }): Secret {
+    const { name, workspaceId = null, hosts, valueEnc } = secret
     const secretId = id ?? shortId()
     this.transaction(() => {
       this.db
         .prepare(
-          `INSERT INTO secrets VALUES (?, ?, ?, ?)
-           ON CONFLICT (id) DO UPDATE SET hosts = excluded.hosts, value_enc = excluded.value_enc`,
+          `INSERT INTO secrets (id, name, hosts, value_enc, workspace_id) VALUES (?, ?, ?, ?, ?)
+           ON CONFLICT (id) DO UPDATE SET workspace_id = excluded.workspace_id, hosts = excluded.hosts, value_enc = excluded.value_enc`,
         )
-        .run(secretId, name, JSON.stringify(hosts), valueEnc)
-      this.append(null, change('secret', secretId, id ? 'updated' : 'created', { name, hosts }))
+        .run(secretId, name, JSON.stringify(hosts), valueEnc, workspaceId)
+      this.append(null, change('secret', secretId, id ? 'updated' : 'created', { name, workspaceId, hosts }))
     })
-    return { id: secretId, name, hosts }
+    return { id: secretId, name, workspaceId, hosts }
   }
 
   deleteSecret(id: string): void {
@@ -231,6 +354,7 @@ export class Store {
     return this.db.prepare('SELECT * FROM mcp_servers ORDER BY name').all().map((row) => ({
       id: String(row['id']),
       name: String(row['name']),
+      workspaceId: row['workspace_id'] === null ? null : String(row['workspace_id']),
       url: String(row['url']),
       auth: McpAuth.parse(JSON.parse(String(row['auth']))),
       hasSecret: row['secret_enc'] !== null,
@@ -245,17 +369,18 @@ export class Store {
   }
 
   /** Credentials belong to an address, so changing where a connection leads forgets them. */
-  saveMcpServer(id: string | undefined, input: { name: string; url: string; auth: McpAuth; secretEnc?: Uint8Array }): McpServer {
+  saveMcpServer(id: string | undefined, input: { name: string; workspaceId?: string | null; url: string; auth: McpAuth; secretEnc?: Uint8Array }): McpServer {
     const serverId = id ?? randomUUID()
     const before = this.listMcpServers().find((server) => server.id === serverId)
+    const workspaceId = input.workspaceId ?? null
     const sameTarget = before?.url === input.url && JSON.stringify(before.auth) === JSON.stringify(input.auth)
     this.transaction(() => {
       this.db
-        .prepare('INSERT INTO mcp_servers (id, name, url, auth) VALUES (?, ?, ?, ?) ON CONFLICT (id) DO UPDATE SET url = excluded.url, auth = excluded.auth')
-        .run(serverId, input.name, input.url, JSON.stringify(input.auth))
+        .prepare('INSERT INTO mcp_servers (id, name, url, auth, workspace_id) VALUES (?, ?, ?, ?, ?) ON CONFLICT (id) DO UPDATE SET workspace_id = excluded.workspace_id, url = excluded.url, auth = excluded.auth')
+        .run(serverId, input.name, input.url, JSON.stringify(input.auth), workspaceId)
       if (before && !sameTarget) this.db.prepare("UPDATE mcp_servers SET secret_enc = NULL, sign_in_enc = NULL, signed_in = 0, tools = '[]' WHERE id = ?").run(serverId)
       if (input.secretEnc) this.db.prepare('UPDATE mcp_servers SET secret_enc = ? WHERE id = ?').run(input.secretEnc, serverId)
-      const detail = { name: input.name, url: input.url, auth: input.auth, secretChanged: input.secretEnc !== undefined }
+      const detail = { name: input.name, workspaceId, url: input.url, auth: input.auth, secretChanged: input.secretEnc !== undefined }
       this.append(null, change('connection', serverId, before ? 'updated' : 'created', detail))
     })
     const saved = this.listMcpServers().find((server) => server.id === serverId)
@@ -484,8 +609,17 @@ const shortId = () => randomUUID().replaceAll('-', '').slice(0, 16)
 
 const toBot = (row: Row): Bot => ({
   id: String(row['id']),
+  workspaceId: String(row['workspace_id']),
   config: BotConfig.parse(JSON.parse(String(row['config']))),
   updatedAt: String(row['updated_at']),
+})
+
+const toWorkspace = (row: Row): Workspace => ({
+  id: String(row['id']),
+  name: String(row['name']),
+  folder: row['folder'] === null ? null : String(row['folder']),
+  review: ReviewChoice.parse(row['review']),
+  schedulesPaused: row['schedules_paused'] === 1,
 })
 
 const toProvider = (row: Row): Provider => ({
@@ -499,6 +633,7 @@ const toProvider = (row: Row): Provider => ({
 const toSecret = (row: Row): Secret => ({
   id: String(row['id']),
   name: String(row['name']),
+  workspaceId: row['workspace_id'] === null ? null : String(row['workspace_id']),
   hosts: JSON.parse(String(row['hosts'])) as string[],
 })
 

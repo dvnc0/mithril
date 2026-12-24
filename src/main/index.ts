@@ -11,9 +11,12 @@ import { DockerRuntime } from '../sandbox/docker.ts'
 import { errorMessage } from '../shared/errors.ts'
 import { BlobStore } from './blobs.ts'
 import { DesktopViews } from './desktop.ts'
-import { botProblems, handoffTargets, modelProblems, modelsOf, type BotConfig } from '../shared/bot.ts'
+import { handoffTargets, modelsOf, type BotConfig } from '../shared/bot.ts'
+import { botsToMove, checkBot, checkFolder, placeFor, userOf } from './checks.ts'
+import { isRead } from '../shared/control.ts'
 import { startControl } from './control.ts'
-import { createDispatch } from './dispatch.ts'
+import { createDispatch, type Dispatch } from './dispatch.ts'
+import { FolderSync } from './folders.ts'
 import { registerIpc } from './ipc.ts'
 import { RunReports } from './reports.ts'
 import { fetchModels } from './models.ts'
@@ -113,15 +116,16 @@ async function main(): Promise<void> {
     notification.show()
   }
   const mcp = new McpHub({ store, vault: { encrypt: encryptSecret, decrypt: decryptSecret }, openBrowser: (url) => shell.openExternal(url) })
-  const secretsFor = (names: string[]) =>
+  const secretsFor = (names: string[], workspaceId: string) =>
     Promise.all(
       names.map(async (name) => {
-        const secret = store.getSecret({ name })
+        const secret = store.findSecret(workspaceId, name)
         if (!secret) throw new Error(`The secret ${name} no longer exists. Remove it in Settings.`)
         return { name, hosts: secret.hosts, value: await decryptSecret(secret.valueEnc) }
       }),
     )
   const reports = new RunReports(store)
+  const check = (id: string | undefined, workspaceId: string, config: BotConfig) => checkBot(store, learnModels, id, workspaceId, config)
   const send = (channel: 'run:update' | 'data:changed', ...args: unknown[]) => {
     if (window && !window.isDestroyed()) window.webContents.send(channel, ...args)
   }
@@ -144,6 +148,7 @@ async function main(): Promise<void> {
     },
   })
   runs.recover()
+  const folders = new FolderSync({ store, check, changed: () => send('data:changed') })
   const artifactOf = (runId: string, hash: string) => {
     const artifact = store.runEvents(runId).map(({ event }) => event).find((event) => event.type === 'artifact.saved' && event.hash === hash)
     if (artifact?.type !== 'artifact.saved') throw new Error('That file no longer exists')
@@ -157,7 +162,10 @@ async function main(): Promise<void> {
     .catch((error: unknown) => console.error('Could not clean up old containers:', errorMessage(error)))
     .then(() => runs.resumeWaiting())
   const scheduler = new Scheduler({
-    bots: () => store.listBots(),
+    bots: () => {
+      const paused = new Set(store.listWorkspaces().filter(({ schedulesPaused }) => schedulesPaused).map(({ id }) => id))
+      return store.listBots().filter(({ workspaceId }) => !paused.has(workspaceId))
+    },
     start: (bot, task) => void runs.start(bot, task, { trigger: 'schedule' }),
     skipped: (bot, reason) => {
       store.append(null, { type: 'schedule.skipped', botId: bot.id, reason })
@@ -166,28 +174,65 @@ async function main(): Promise<void> {
   })
   void cleanup.then(() => scheduler.run())
 
-  const dispatch = createDispatch({
+  const answer = createDispatch({
+    'workspaces:list': () => store.listWorkspaces(),
+    'workspaces:save': ({ id, folder, ...rest }) => {
+      if (store.listWorkspaces().some((other) => other.id !== id && other.name === rest.name)) throw new Error(`There is already a workspace called ${rest.name}`)
+      return store.saveWorkspace(id, { ...rest, folder: checkFolder(store, id, folder) })
+    },
+    'workspaces:delete': (id) => {
+      if (store.listWorkspaces().length === 1) throw new Error('There has to be at least one workspace')
+      if (store.botsIn(id).length > 0) throw new Error('Move or delete the bots in this workspace first')
+      if ([...store.listSecrets(), ...store.listMcpServers()].some(({ workspaceId }) => workspaceId === id)) throw new Error('Delete or share the secrets and connections of this workspace first')
+      store.deleteWorkspace(id)
+      return null
+    },
+    'workspaces:chooseFolder': async () => {
+      if (!window) throw new Error('There is no window')
+      const { canceled, filePaths } = await dialog.showOpenDialog(window, { title: 'Choose a folder for the bots', properties: ['openDirectory', 'createDirectory'] })
+      return canceled ? null : (filePaths[0] ?? null)
+    },
+    'folders:status': () => folders.status(),
+    'folders:resolve': async (decision) => {
+      await folders.resolve(decision)
+      return null
+    },
     'bots:list': () => store.listBots(),
-    'bots:save': async ({ id, config }) => {
-      if (modelsOf(config).some(({ providerId }) => !store.getProvider(providerId))) throw new Error('Choose a provider for every model')
-      const unknown = config.connections.find(({ server }) => !store.listMcpServers().some(({ name }) => name === server))
-      if (unknown) throw new Error(`There is no connection called ${unknown.server}`)
-      await learnModels(config)
-      const [modelProblem] = modelProblems(config, (model) => store.modelInfo(model))
-      if (modelProblem) throw new Error(modelProblem)
-      const missing = config.secrets.find((name) => !store.getSecret({ name }))
-      if (missing) throw new Error(`There is no secret named ${missing}`)
-      const [problem] = botProblems(id, config, store.listBots())
-      if (problem) throw new Error(problem)
-      return store.saveBot(id, config)
+    'bots:save': async ({ id, workspaceId: wanted, config }) => {
+      const workspaceId = id === undefined ? wanted : store.getBot(id)?.workspaceId
+      if (workspaceId === undefined) throw new Error(id === undefined ? 'Choose a workspace for the bot' : 'That bot no longer exists')
+      await check(id, workspaceId, config)
+      return store.saveBot(id, config, { workspaceId })
+    },
+    'bots:move': async ({ id, workspaceId }) => {
+      const ids = botsToMove(store, id, workspaceId).map((bot) => bot.id)
+      const move = (left: string[]): Promise<void> => {
+        const [next, ...rest] = left
+        if (next !== undefined) return runs.whileIdle(next, () => move(rest))
+        return folders.release(ids, () => {
+          // Checked again, since this may have waited for its turn.
+          botsToMove(store, id, workspaceId)
+          store.moveBots(ids, workspaceId)
+        })
+      }
+      await move(ids)
+      return store.listBots().filter((bot) => ids.includes(bot.id))
+    },
+    'bots:versions': (id) => store.botVersions(id),
+    'bots:restore': async ({ id, seq }) => {
+      const bot = store.getBot(id)
+      const version = store.botVersions(id).find((other) => other.seq === seq)
+      if (!bot || !version) throw new Error('That version no longer exists')
+      await check(id, bot.workspaceId, version.config)
+      return store.saveBot(id, version.config, { from: 'restore' })
     },
     'bots:delete': (id) =>
       runs.whileIdle(id, async () => {
-        const name = store.getBot(id)?.config.name
-        const user = store.listBots().find((bot) => name !== undefined && handoffTargets(bot.config).includes(name))
+        const deleted = store.getBot(id)
+        const user = deleted && store.botsIn(deleted.workspaceId).find((bot) => handoffTargets(bot.config).includes(deleted.config.name))
         if (user) throw new Error(`${user.config.name} hands off to this bot. Remove that step first.`)
         await sandbox.resetWorkspace(id)
-        store.deleteBot(id)
+        await folders.release([id], () => store.deleteBot(id))
         return null
       }),
     'bots:resetComputer': (id) =>
@@ -223,16 +268,15 @@ async function main(): Promise<void> {
       return null
     },
     'mcp:list': () => store.listMcpServers(),
-    'mcp:save': async ({ id, name, url, auth, secret }) => {
+    'mcp:save': async ({ id, name, workspaceId: wanted, url, auth, secret }) => {
       const servers = store.listMcpServers()
       const existing = servers.find((server) => server.id === id)
       if (id && existing?.name !== name) throw new Error('A connection cannot be renamed. Create a new one instead.')
-      if (!id && servers.some((server) => server.name === name)) throw new Error(`${name} already exists`)
-      return store.saveMcpServer(id, { name, url, auth, ...(secret !== undefined && { secretEnc: await encryptSecret(secret) }) })
+      const workspaceId = placeFor(store, 'connections', id, name, wanted)
+      return store.saveMcpServer(id, { name, workspaceId, url, auth, ...(secret !== undefined && { secretEnc: await encryptSecret(secret) }) })
     },
     'mcp:delete': (id) => {
-      const name = store.listMcpServers().find((server) => server.id === id)?.name
-      const user = store.listBots().find((bot) => bot.config.connections.some(({ server }) => server === name))
+      const user = userOf(store, 'connections', id)
       if (user) throw new Error(`"${user.config.name}" still uses this connection`)
       store.deleteMcpServer(id)
       return null
@@ -241,17 +285,16 @@ async function main(): Promise<void> {
     'mcp:signIn': (id) => mcp.signIn(id),
     'mcp:signOut': (id) => mcp.signOut(id),
     'secrets:list': () => store.listSecrets(),
-    'secrets:save': async ({ id, name, hosts, value }) => {
-      const existing = id ? store.getSecret({ id }) : null
+    'secrets:save': async ({ id, name, workspaceId: wanted, hosts, value }) => {
+      const existing = id ? store.getSecret(id) : null
       if (id && existing?.name !== name) throw new Error('A secret cannot be renamed. Create a new one instead.')
-      if (!id && store.getSecret({ name })) throw new Error(`${name} already exists`)
+      const workspaceId = placeFor(store, 'secrets', id, name, wanted)
       const valueEnc = value === undefined ? existing?.valueEnc : await encryptSecret(value)
       if (!valueEnc) throw new Error('Enter the secret’s value')
-      return store.saveSecret(id, { name, hosts, valueEnc })
+      return store.saveSecret(id, { name, workspaceId, hosts, valueEnc })
     },
     'secrets:delete': (id) => {
-      const name = store.getSecret({ id })?.name
-      const user = store.listBots().find((bot) => name && bot.config.secrets.includes(name))
+      const user = userOf(store, 'secrets', id)
       if (user) throw new Error(`"${user.config.name}" still uses this secret`)
       store.deleteSecret(id)
       return null
@@ -378,12 +421,19 @@ async function main(): Promise<void> {
       return null
     },
   })
+  /** Files follow what was changed here, and a change that waited for a secret or connection may now go ahead. */
+  const dispatch: Dispatch = async (channel, raw, source) => {
+    const result = await answer(channel, raw, source)
+    if (result.ok && !isRead(channel) && /^(workspaces|bots|providers|secrets|mcp):/.test(channel)) await folders.sync()
+    return result
+  }
   registerIpc(dispatch, ({ senderFrame }) => {
     if (!window || senderFrame !== window.webContents.mainFrame) return false
     return devUrl ? new URL(senderFrame.url).origin === new URL(devUrl).origin : senderFrame.url.split('#')[0] === pageUrl
   })
 
   window = createWindow()
+  folders.run()
   window.webContents.on('did-navigate', () => views.closeAll())
   // The app is still useful without it, so a problem here only disables the command line and MCP server.
   const control = await startControl({
@@ -403,7 +453,7 @@ async function main(): Promise<void> {
     event.preventDefault()
     scheduler.stop()
     control?.close()
-    void runs.stopAll().finally(() => {
+    void Promise.allSettled([runs.stopAll(), folders.stop()]).finally(() => {
       readyToQuit = true
       store.close()
       rmSync(egressRoot, { recursive: true, force: true })

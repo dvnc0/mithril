@@ -1,0 +1,77 @@
+import { realpathSync, statSync } from 'node:fs'
+import { isAbsolute } from 'node:path'
+import { botProblems, handoffGroup, modelProblems, modelsOf, type Bot, type BotConfig } from '../shared/bot.ts'
+import { visibleIn } from '../shared/workspace.ts'
+import type { Store } from './store.ts'
+
+/** Throws a message for the user if a bot cannot work in a workspace. Every way of saving a bot goes through this. */
+export async function checkBot(store: Store, learnModels: (config: BotConfig) => Promise<unknown>, id: string | undefined, workspaceId: string, config: BotConfig): Promise<void> {
+  if (!store.getWorkspace(workspaceId)) throw new Error('That workspace no longer exists')
+  if (modelsOf(config).some(({ providerId }) => !store.getProvider(providerId))) throw new Error('Choose a provider for every model')
+  await learnModels(config)
+  const servers = visibleIn(store.listMcpServers(), workspaceId)
+  const unknown = config.connections.find(({ server }) => !servers.some(({ name }) => name === server))
+  if (unknown) throw new Error(`There is no connection called ${unknown.server}`)
+  const [modelProblem] = modelProblems(config, (model) => store.modelInfo(model))
+  if (modelProblem) throw new Error(modelProblem)
+  const missing = config.secrets.find((name) => !store.findSecret(workspaceId, name))
+  if (missing) throw new Error(`There is no secret named ${missing}`)
+  const [problem] = botProblems(id, config, store.botsIn(workspaceId))
+  if (problem) throw new Error(problem)
+}
+
+type Kind = 'secrets' | 'connections'
+const listOf = (store: Store, kind: Kind): { id: string; name: string; workspaceId: string | null }[] => (kind === 'secrets' ? store.listSecrets() : store.listMcpServers())
+const namesUsed = (config: BotConfig, kind: Kind) => (kind === 'secrets' ? config.secrets : config.connections.map(({ server }) => server))
+
+/** A bot that uses this very secret or connection, not another with the same name. */
+export function userOf(store: Store, kind: Kind, id: string): Bot | undefined {
+  const items = listOf(store, kind)
+  return store.listBots().find((bot) => visibleIn(items, bot.workspaceId).some((item) => item.id === id && namesUsed(bot.config, kind).includes(item.name)))
+}
+
+/** Decides where a secret or connection lives, and throws if that would clash or take it from a bot. */
+export function placeFor(store: Store, kind: Kind, id: string | undefined, name: string, wanted: string | null | undefined): string | null {
+  const items = listOf(store, kind)
+  const existing = items.find((item) => item.id === id)
+  const workspaceId = wanted === undefined ? (existing?.workspaceId ?? null) : wanted
+  if (workspaceId !== null && !store.getWorkspace(workspaceId)) throw new Error('That workspace no longer exists')
+  if (items.some((item) => item.id !== id && item.name === name && item.workspaceId === workspaceId)) throw new Error(`${name} already exists`)
+  if (existing && existing.workspaceId !== workspaceId) {
+    const after = items.map((item) => (item.id === id ? { ...item, workspaceId } : item))
+    const loser = store.listBots().find((bot) => namesUsed(bot.config, kind).includes(name) && !visibleIn(after, bot.workspaceId).some((item) => item.name === name))
+    if (loser) throw new Error(`"${loser.config.name}" in another workspace still uses ${name}`)
+  }
+  return workspaceId
+}
+
+/** The bots to move together. Throws if one of them could not work in the other workspace. */
+export function botsToMove(store: Store, id: string, workspaceId: string): Bot[] {
+  const bot = store.getBot(id)
+  if (!bot) throw new Error('That bot no longer exists')
+  const target = store.getWorkspace(workspaceId)
+  if (!target) throw new Error('That workspace no longer exists')
+  if (bot.workspaceId === workspaceId) return []
+  const group = handoffGroup(bot, store.listBots())
+  const taken = store.botsIn(workspaceId).map(({ config }) => config.name)
+  for (const { config } of group) {
+    if (taken.includes(config.name)) throw new Error(`${target.name} already has a bot called ${config.name}`)
+    for (const kind of ['secrets', 'connections'] as const) {
+      const there = visibleIn(listOf(store, kind), workspaceId).map(({ name }) => name)
+      const missing = namesUsed(config, kind).find((name) => !there.includes(name))
+      if (missing) throw new Error(`${config.name} uses ${missing}, which ${target.name} does not have`)
+    }
+  }
+  return group
+}
+
+/** The real path of a folder the user wants to link, so that one folder cannot be linked twice under two names. */
+export function checkFolder(store: Store, id: string | undefined, folder: string | null): string | null {
+  if (folder === null || (id !== undefined && store.getWorkspace(id)?.folder === folder)) return folder
+  if (!isAbsolute(folder)) throw new Error('Give the full path of the folder')
+  if (!statSync(folder, { throwIfNoEntry: false })?.isDirectory()) throw new Error(`There is no folder ${folder}`)
+  const path = realpathSync(folder)
+  const other = store.listWorkspaces().find((workspace) => workspace.id !== id && workspace.folder === path)
+  if (other) throw new Error(`${other.name} already uses that folder`)
+  return path
+}

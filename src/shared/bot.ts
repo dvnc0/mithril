@@ -59,7 +59,7 @@ export const BotConfig = z
   })
 export type BotConfig = z.infer<typeof BotConfig>
 
-export type Bot = { id: string; config: BotConfig; updatedAt: string }
+export type Bot = { id: string; workspaceId: string; config: BotConfig; updatedAt: string }
 
 /** Every model a bot could call. */
 export function modelsOf(config: BotConfig): ModelRef[] {
@@ -93,7 +93,20 @@ export function modelProblems(config: BotConfig, infoOf: (model: ModelRef) => Mo
 export const handoffTargets = (config: BotConfig): string[] =>
   config.kind === 'workflow' ? (config.workflow?.steps ?? []).flatMap((step) => (step.type === 'handoff' ? [step.bot] : [])) : []
 
-/** Problems that depend on the user's other bots. Handoffs refer to bots by name, so names must be unique. */
+/** A bot and all others it is linked to by handoffs, in either direction. They have to stay in one workspace. */
+export function handoffGroup(bot: Bot, bots: Bot[]): Bot[] {
+  const near = bots.filter(({ workspaceId }) => workspaceId === bot.workspaceId)
+  const group = new Set([bot])
+  for (const member of group) {
+    for (const other of near) {
+      if (other.id === bot.id) continue
+      if (handoffTargets(member.config).includes(other.config.name) || handoffTargets(other.config).includes(member.config.name)) group.add(other)
+    }
+  }
+  return [...group]
+}
+
+/** Problems that depend on the other bots of the workspace. Handoffs refer to bots by name, so names must be unique in it. */
 export function botProblems(id: string | undefined, config: BotConfig, others: Bot[]): string[] {
   const rest = others.filter((bot) => bot.id !== id)
   if (rest.some((bot) => bot.config.name === config.name)) return [`Another bot is already called ${config.name}`]

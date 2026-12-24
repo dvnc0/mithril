@@ -8,6 +8,7 @@ import type { Approval } from './policy.ts'
 import { ProviderInput, type Provider } from './provider.ts'
 import type { RunReport } from './report.ts'
 import { SecretInput, type Secret } from './secret.ts'
+import { FileName, WorkspaceInput, type BotVersion, type FolderStatus, type Workspace } from './workspace.ts'
 
 const Id = z.string().min(1).max(100)
 const Nothing = z.undefined()
@@ -17,7 +18,18 @@ export const MAX_UPLOAD_BYTES = 200 * 1024 * 1024
 
 export const IPC_INPUTS = {
   'bots:list': Nothing,
-  'bots:save': z.strictObject({ id: Id.optional(), config: BotConfig }),
+  'workspaces:list': Nothing,
+  'workspaces:save': WorkspaceInput,
+  'workspaces:delete': Id,
+  'workspaces:chooseFolder': Nothing,
+  'folders:status': Nothing,
+  /** Settles a difference between a bot and its file. `hash` is what the user looked at. */
+  'folders:resolve': z.strictObject({ workspaceId: Id, path: FileName, hash: Hash.nullable(), use: z.enum(['file', 'app']) }),
+  /** A new bot needs a workspace. An existing one stays in its own. */
+  'bots:save': z.strictObject({ id: Id.optional(), workspaceId: Id.optional(), config: BotConfig }),
+  'bots:move': z.strictObject({ id: Id, workspaceId: Id }),
+  'bots:versions': Id,
+  'bots:restore': z.strictObject({ id: Id, seq: z.number().int().positive() }),
   'bots:delete': Id,
   'bots:resetComputer': Id,
   'providers:list': Nothing,
@@ -82,7 +94,18 @@ export type CommandHelp = { cliPath: string; commands: { name: string; usage: st
 
 export type IpcOutputs = {
   'bots:list': Bot[]
+  'workspaces:list': Workspace[]
+  'workspaces:save': Workspace
+  'workspaces:delete': null
+  /** Null when the user cancelled. */
+  'workspaces:chooseFolder': string | null
+  'folders:status': FolderStatus[]
+  'folders:resolve': null
   'bots:save': Bot
+  /** Every bot that moved: those linked by handoffs move together. */
+  'bots:move': Bot[]
+  'bots:versions': BotVersion[]
+  'bots:restore': Bot
   'bots:delete': null
   'bots:resetComputer': null
   'providers:list': Provider[]

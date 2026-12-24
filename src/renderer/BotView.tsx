@@ -1,5 +1,5 @@
 import { useEffect, useState, type Dispatch, type SetStateAction } from 'react'
-import { defaultBot, type Bot, type BotConfig } from '../shared/bot.ts'
+import { defaultBot, handoffGroup, type Bot, type BotConfig } from '../shared/bot.ts'
 import type { Run } from '../shared/events.ts'
 import { MAX_UPLOAD_BYTES } from '../shared/ipc.ts'
 import type { McpServer } from '../shared/mcp.ts'
@@ -7,8 +7,10 @@ import type { Approval } from '../shared/policy.ts'
 import type { Provider } from '../shared/provider.ts'
 import type { Secret } from '../shared/secret.ts'
 import { withFiles } from '../shared/report.ts'
+import type { Workspace } from '../shared/workspace.ts'
 import { call } from './api.ts'
 import { BotForm } from './BotForm.tsx'
+import { HistoryTab } from './HistoryTab.tsx'
 import { MemoryView } from './MemoryView.tsx'
 import { Canvas } from './Canvas.tsx'
 import { Icon } from './Icon.tsx'
@@ -20,6 +22,8 @@ export type ImportedBot = { config: BotConfig; missingProvider: string | null }
 
 type Props = {
   bot: Bot | null
+  workspace: Workspace
+  workspaces: Workspace[]
   bots: Bot[]
   imported: ImportedBot | null
   providers: Provider[]
@@ -34,8 +38,8 @@ type Props = {
   onDirty: (dirty: boolean) => void
 }
 
-type EditorProps = Pick<Props, 'bot' | 'bots' | 'providers' | 'secrets' | 'servers' | 'imported' | 'onSaved' | 'onDeleted'> & {
-  tab: Exclude<Tab, 'run' | 'memory'>
+type EditorProps = Pick<Props, 'bot' | 'workspace' | 'workspaces' | 'bots' | 'providers' | 'secrets' | 'servers' | 'imported' | 'onSaved' | 'onDeleted'> & {
+  tab: Exclude<Tab, 'run' | 'memory' | 'history'>
   draft: BotConfig
   onDraft: Dispatch<SetStateAction<BotConfig>>
   onValid: (valid: boolean) => void
@@ -43,10 +47,10 @@ type EditorProps = Pick<Props, 'bot' | 'bots' | 'providers' | 'secrets' | 'serve
   onDiscard: () => void
 }
 
-const TAB_LABELS: Record<Tab, string> = { run: 'Run', settings: 'Settings', steps: 'Steps', yaml: 'YAML', memory: 'Memory' }
+const TAB_LABELS: Record<Tab, string> = { run: 'Run', settings: 'Settings', steps: 'Steps', yaml: 'YAML', memory: 'Memory', history: 'History' }
 
 /** The form, the canvas, and the YAML all edit one draft, so switching between them loses nothing. */
-export function BotView({ bot, bots, imported, providers, secrets, servers, approvals, runs, ready, onSaved, onDeleted, onDirty }: Props) {
+export function BotView({ bot, workspace, workspaces, bots, imported, providers, secrets, servers, approvals, runs, ready, onSaved, onDeleted, onDirty }: Props) {
   const [tab, setTab] = useState<Tab>(bot ? 'run' : 'settings')
   const [original, setOriginal] = useState(() => bot?.config ?? imported?.config ?? defaultBot(providers[0]?.id))
   const [draft, setDraft] = useState(original)
@@ -66,7 +70,7 @@ export function BotView({ bot, bots, imported, providers, secrets, servers, appr
     setDraft(bot.config)
     setVersion((count) => count + 1)
   }, [bot])
-  const tabs: Tab[] = [...(bot ? (['run'] as const) : []), 'settings', ...(draft.kind === 'workflow' ? (['steps'] as const) : []), 'yaml', ...(bot ? (['memory'] as const) : [])]
+  const tabs: Tab[] = [...(bot ? (['run'] as const) : []), 'settings', ...(draft.kind === 'workflow' ? (['steps'] as const) : []), 'yaml', ...(bot ? (['memory', 'history'] as const) : [])]
   return (
     <>
       <header className="page-head">
@@ -83,10 +87,11 @@ export function BotView({ bot, bots, imported, providers, secrets, servers, appr
       {isStale && dirty && <p className="warn">This bot was changed somewhere else. Saving replaces that change; discarding shows it.</p>}
       {bot && tab === 'run' && <RunTab bot={bot} runs={runs} approvals={approvals} ready={ready} />}
       {bot && tab === 'memory' && <MemoryView botId={bot.id} />}
-      {tab !== 'run' && tab !== 'memory' && (
+      {bot && tab === 'history' && <HistoryTab bot={bot} providers={providers} dirty={dirty} />}
+      {tab !== 'run' && tab !== 'memory' && tab !== 'history' && (
         <EditorTabs
           key={version}
-          {...{ tab, draft, bot, bots, providers, secrets, servers, imported, dirty }}
+          {...{ tab, draft, bot, workspace, workspaces, bots, providers, secrets, servers, imported, dirty }}
           onDeleted={() => {
             onDirty(false)
             onDeleted()
@@ -219,9 +224,9 @@ function RunTab({ bot, runs, approvals, ready }: { bot: Bot; runs: Run[]; approv
   )
 }
 
-type Tab = 'run' | 'settings' | 'steps' | 'yaml' | 'memory'
+type Tab = 'run' | 'settings' | 'steps' | 'yaml' | 'memory' | 'history'
 
-function EditorTabs({ tab, draft, onDraft, dirty, onDiscard, bot, bots, providers, secrets, servers, imported, onSaved, onDeleted, onValid }: EditorProps) {
+function EditorTabs({ tab, draft, onDraft, dirty, onDiscard, bot, workspace, workspaces, bots, providers, secrets, servers, imported, onSaved, onDeleted, onValid }: EditorProps) {
   const [saved, setSaved] = useState(false)
   const [valid, setValid] = useState(true)
   const { busy, error, run: act } = useAction()
@@ -236,7 +241,7 @@ function EditorTabs({ tab, draft, onDraft, dirty, onDiscard, bot, bots, provider
       onSubmit={(event) => {
         event.preventDefault()
         void act(async () => {
-          onSaved(await call('bots:save', { ...(bot && { id: bot.id }), config: draft }))
+          onSaved(await call('bots:save', { ...(bot ? { id: bot.id } : { workspaceId: workspace.id }), config: draft }))
           setSaved(true)
         })
       }}
@@ -284,6 +289,30 @@ function EditorTabs({ tab, draft, onDraft, dirty, onDiscard, bot, bots, provider
         {bot && tab === 'settings' && (
           <>
             <span className="spacer" />
+            {workspaces.length > 1 && (
+              <select
+                className="move"
+                aria-label="Move to another workspace"
+                value=""
+                disabled={busy || dirty}
+                onChange={(event) => {
+                  const target = workspaces.find(({ id }) => id === event.target.value)
+                  const names = handoffGroup(bot, bots).map(({ config }) => config.name)
+                  if (!target || !confirm(`Move ${names.join(', ')} to ${target.name}?${names.length > 1 ? ' Bots that hand work to each other move together.' : ''}`)) return
+                  void act(async () => {
+                    await call('bots:move', { id: bot.id, workspaceId: target.id })
+                    onDeleted()
+                  })
+                }}
+              >
+                <option value="">Move to…</option>
+                {workspaces.filter(({ id }) => id !== workspace.id).map(({ id, name }) => (
+                  <option key={id} value={id}>
+                    {name}
+                  </option>
+                ))}
+              </select>
+            )}
             <button
               type="button"
               className="quiet"
@@ -301,7 +330,7 @@ function EditorTabs({ tab, draft, onDraft, dirty, onDiscard, bot, bots, provider
               className="danger quiet"
               disabled={busy}
               onClick={() => {
-                if (confirm(`Delete ${bot.config.name} and all files on its computer? Its run history is kept.`)) {
+                if (confirm(`Delete ${bot.config.name} and all files on its computer${workspace.folder ? ', and its file in the workspace’s folder' : ''}? Its run history is kept.`)) {
                   void act(async () => {
                     await call('bots:delete', bot.id)
                     onDeleted()
