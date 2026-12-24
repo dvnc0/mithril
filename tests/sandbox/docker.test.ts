@@ -1,6 +1,6 @@
 import { execFileSync } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
-import { mkdtempSync } from 'node:fs'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterAll, beforeAll, describe, expect, test } from 'vitest'
@@ -140,3 +140,29 @@ print(r.urlopen(r.Request('https://api.bound.dev/', headers={'Authorization': 'B
     expect((await sh(box, 'cat note')).exitCode).not.toBe(0)
   })
 })
+
+test('files are measured, archived and put back without leaving the container’s limits', async () => {
+  const ids = ['m', 'n']
+  const dir = mkdtempSync(join(tmpdir(), 'mithril-archive-'))
+  try {
+    await Promise.all(ids.map((id) => runtime.upload(id, 'a file.txt', Buffer.from(id.repeat(3_000_000)))))
+    expect(await runtime.computers()).toEqual(expect.arrayContaining(ids))
+    const sizes = await runtime.diskUse(ids)
+    for (const id of ids) expect(sizes.get(id)).toBeGreaterThan(2_900_000)
+    const archive = join(dir, 'm.tar.gz')
+    expect(await runtime.exportFiles('m', archive)).toBe(true)
+    await runtime.resetWorkspace('m')
+    expect(await runtime.computers()).not.toContain('m')
+    await runtime.importFiles('m', archive)
+    const box = await runtime.start(spec('m'))
+    expect((await sh(box, 'head -c 3 "uploads/a file.txt"; stat -c %u uploads; mkdir locked; touch locked/x; chmod 000 locked')).output).toBe('mmm1000\n')
+    await runtime.stop(box)
+    // What cannot be read is reported, and the rest is still copied.
+    expect(await runtime.exportFiles('m', join(dir, 'again.tar.gz'))).toBe(false)
+    writeFileSync(join(dir, 'bad'), 'not an archive')
+    await expect(runtime.importFiles('n', join(dir, 'bad'))).rejects.toThrow('Could not put back')
+  } finally {
+    await Promise.all(ids.map((id) => runtime.resetWorkspace(id)))
+    rmSync(dir, { recursive: true })
+  }
+}, 40_000)

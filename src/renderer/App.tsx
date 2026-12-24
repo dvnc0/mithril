@@ -19,12 +19,13 @@ import { Icon } from './Icon.tsx'
 import { PreferencesView } from './PreferencesView.tsx'
 import { ProvidersView } from './ProvidersView.tsx'
 import { RunView } from './RunView.tsx'
+import { SpendingView } from './SpendingView.tsx'
 import { SecretsView } from './SecretsView.tsx'
 import { WorkspaceView } from './WorkspaceView.tsx'
 import { ErrorNote, OpenRun, useAction } from './ui.tsx'
 
 type View =
-  | { page: 'bot'; id: string | null; imported?: ImportedBot } | { page: 'runs'; runId: string | null } | { page: 'providers' } | { page: 'secrets' } | { page: 'connections' } | { page: 'help' } | { page: 'preferences' } | { page: 'workspace'; id: string | null }
+  | { page: 'bot'; id: string | null; imported?: ImportedBot } | { page: 'runs'; runId: string | null } | { page: 'providers' } | { page: 'secrets' } | { page: 'connections' } | { page: 'help' } | { page: 'preferences' } | { page: 'spending' } | { page: 'workspace'; id: string | null }
 
 export function App() {
   const [allBots, setBots] = useState<Bot[]>([])
@@ -184,6 +185,9 @@ export function App() {
           <button aria-current={view?.page === 'runs' ? 'page' : undefined} onClick={() => setView({ page: 'runs', runId: null })}>
             <Icon name="history" /> Run history
           </button>
+          <button aria-current={view?.page === 'spending' ? 'page' : undefined} onClick={() => setView({ page: 'spending' })}>
+            <Icon name="spending" /> Spending
+          </button>
           <button aria-current={view?.page === 'connections' ? 'page' : undefined} onClick={() => setView({ page: 'connections' })}>
             <Icon name="mcp" /> Connections
           </button>
@@ -206,6 +210,7 @@ export function App() {
         {status && <SetupNotice status={status} onRefresh={refreshStatus} />}
         {view?.page === 'providers' && <ProvidersView providers={providers} onChanged={refreshProviders} />}
         {view?.page === 'help' && <HelpView />}
+        {view?.page === 'spending' && <SpendingView />}
         {view?.page === 'preferences' && <PreferencesView />}
         {view?.page === 'secrets' && workspace && <SecretsView key={workspace.id} secrets={secrets} workspace={workspace} onChanged={refreshSecrets} />}
         {view?.page === 'connections' && workspace && <ConnectionsView key={workspace.id} servers={servers} workspace={workspace} onChanged={refreshServers} />}

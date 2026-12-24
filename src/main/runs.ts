@@ -45,6 +45,10 @@ type Deps = {
   publish: (update: RunUpdate) => void
   mcp?: Pick<McpHub, 'connect' | 'secretsOf'>
   notify?: (title: string, body: string, runId: string) => void
+  /** Why no bot may start, or null. */
+  blocked?: () => string | null
+  /** Why no model may be called, or null. */
+  overspent?: () => string | null
 }
 
 type StartOptions = { parentRunId?: string | null; trigger?: Source; /** The name of one of the bot's tests, whose task this is. */ test?: string | null }
@@ -144,6 +148,8 @@ export class RunManager {
     if (trigger !== 'computer' && modelsOf(bot.config).some(({ providerId }) => !this.deps.store.getProvider(providerId))) {
       throw new Error('A provider this bot uses no longer exists. Choose another in Settings.')
     }
+    const refusal = this.deps.blocked?.() ?? (trigger !== 'computer' && bot.config.kind === 'agent' ? this.deps.overspent?.() : null)
+    if (refusal) throw new Error(refusal)
     const run = this.deps.store.createRun(bot, task, parentRunId, test)
     this.deps.publish({ type: 'run', run })
     const active = this.activate(run, bot.config, 0, false)
@@ -819,6 +825,8 @@ export class RunManager {
         case 'gate': {
           const step = () => {
             if (message.request.kind === 'model' && this.overBudget(active)) return void this.finish(active, 'limit', 'Reached the cost limit')
+            const overspent = message.request.kind === 'model' ? this.deps.overspent?.() : null
+            if (overspent) return void this.finish(active, 'limit', overspent)
             const verdict = active.gatekeeper.gate(redactDeep(message.request, active.hidden))
             worker.send({ type: 'verdict', id: message.id, verdict })
           }
@@ -885,6 +893,17 @@ export class RunManager {
     } finally {
       // Tokens can be renewed during a call, so what has to stay hidden is looked up again each time.
       active.hidden = [...new Set([...active.hidden, ...(await mcp.secretsOf(server))])]
+    }
+  }
+
+  /** Stops runs whose computer holds more than it may. Call now and then. */
+  async checkDisks(): Promise<void> {
+    const running = [...this.active.values()].filter(({ phase, isVisit, finished, container }) => container && phase === 'running' && !isVisit && !finished)
+    const sizes = await this.deps.sandbox.diskUse(running.map(({ run }) => this.homeOf(run)))
+    for (const active of running) {
+      const gigabytes = (sizes.get(this.homeOf(active.run)) ?? 0) / 1e9
+      const { diskGb } = active.config.sandbox
+      if (gigabytes > diskGb) void this.finish(active, 'limit', `Its computer holds ${gigabytes.toFixed(1)} GB of files, and the limit is ${diskGb} GB. Delete some with Open computer, or raise the limit in Settings`)
     }
   }
 

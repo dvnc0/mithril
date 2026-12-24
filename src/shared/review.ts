@@ -26,7 +26,7 @@ const CHECKS: Record<keyof BotConfig, Check> = {
   kind: (before, after) => (before.kind === after.kind ? [] : [`Becomes ${after.kind === 'agent' ? 'an agent that picks its own steps' : 'a workflow'}`]),
   model: newModels,
   routing: () => [],
-  sandbox: (before, after) => (after.sandbox.memoryMb > before.sandbox.memoryMb || after.sandbox.cpus > before.sandbox.cpus ? ['Gets a bigger computer'] : []),
+  sandbox: (before, after) => (after.sandbox.memoryMb > before.sandbox.memoryMb || after.sandbox.cpus > before.sandbox.cpus || after.sandbox.diskGb > before.sandbox.diskGb ? ['Gets a bigger computer'] : []),
   limits: ({ limits: before }, { limits: after }) => {
     const costLimit = (value: number | null) => value ?? Infinity
     const raised = after.maxTurns > before.maxTurns || after.maxTokens > before.maxTokens || after.maxMinutes > before.maxMinutes

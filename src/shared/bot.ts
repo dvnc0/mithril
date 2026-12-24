@@ -22,6 +22,8 @@ export const BotConfig = z
   sandbox: z.strictObject({
     memoryMb: z.number().int().min(256).max(65_536),
     cpus: z.number().min(0.25).max(64),
+    /** For the files in /workspace. Measured while the bot runs, since Docker cannot enforce it. */
+    diskGb: z.number().min(0.1).max(10_000).default(20),
   }),
   limits: z.strictObject({
     maxTurns: z.number().int().min(1).max(1000),
@@ -146,7 +148,7 @@ export const defaultBot = (providerId = ''): BotConfig => ({
   instructions: '',
   model: { providerId, modelId: '' },
   routing: NO_ROUTING,
-  sandbox: { memoryMb: 2048, cpus: 2 },
+  sandbox: { memoryMb: 2048, cpus: 2, diskGb: 20 },
   limits: { maxTurns: 40, maxTokens: 500_000, maxMinutes: 30, maxCostUsd: null },
   network: { allow: [] },
   secrets: [],

@@ -15,6 +15,10 @@ export async function encryptSecret(value: string): Promise<Uint8Array> {
 }
 
 export async function decryptSecret(encrypted: Uint8Array): Promise<string> {
-  const { result } = await safeStorage.decryptStringAsync(Buffer.from(encrypted))
-  return result
+  try {
+    const { result } = await safeStorage.decryptStringAsync(Buffer.from(encrypted))
+    return result
+  } catch {
+    throw new Error('A saved key or secret cannot be read with this computer’s keyring. If it comes from another computer, enter it again.')
+  }
 }

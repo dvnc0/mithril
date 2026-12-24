@@ -150,10 +150,11 @@ may run Python can still open a file whose name you banned, so keep files a bot 
 covers a terminal that the bot opens with the mouse and keyboard, and allowing a program allows all it can do: `git`, for
 example, can run other programs through its settings.
 
-**Computer.** Memory (2048 MB at first) and CPUs (2).
+**Computer.** Memory (2048 MB at first), CPUs (2) and disk (20 GB). Disk use is measured once a minute, and a run stops when it is over.
 
 **Limits per run.** A run stops at 40 agent turns, 500,000 tokens or 30 minutes unless you change them. You can add a cost
-limit, which needs a known price for every model the bot uses. Time spent waiting for you does not count.
+limit, which needs a known price for every model the bot uses. Time spent waiting for you does not count. For a limit on all bots
+together, see [Spending](#spending).
 
 **Schedule.** Run every so many minutes, or at a time on chosen days. Mithril has to be running, so turn on **Keep running
 when the window is closed** in Preferences, and **Start when I log in** if you like. A run that was missed, because Mithril was
@@ -256,6 +257,34 @@ the bot changed, and can restore an earlier version.
 
 Run history has every run, with its commands, model calls, costs, network requests and your decisions. **Export log**
 saves one run, and **Verify log** checks that no entry has been changed.
+
+## Spending
+
+The Spending page shows what your bots cost each month, by bot and by model. **Limit per month** covers all bots together. Mithril
+tells you at 80% and at 100%. At the limit, running bots stop before their next model call and new agent runs do not start,
+until the next month or until you raise it.
+
+The costs come from the prices that providers list, or that you enter, so your bill can differ a little. **Calls to a model without a
+known price do not count.** The page says how many there were. Calls that are already under way at the limit are finished, so
+the total can end slightly above it.
+
+## Space and backups
+
+Both are in Preferences.
+
+**Space** shows what screenshots, saved files, the log and the bots' computers take. You can have screenshots and saved files deleted
+after a while. The log keeps its entries and only loses the pictures and files. By default everything is kept.
+
+**Backup** copies everything into a new folder: bots, memory, run history, settings, stored files, and the files on the bots' computers.
+For regular backups, let a timer such as cron run `mithril backup create ~/backups`; Mithril has to be running. It never deletes
+old backups.
+
+- Keep backups private. They are not encrypted, and hold what your bots did and any website sign-ins on their computers.
+- Secrets and API keys inside stay encrypted with this computer's keyring. On another computer, enter them again.
+
+**Restore a backup** replaces everything. Schedules and triggers are then paused in every workspace, so that nothing runs by surprise. The
+database and stored files that were replaced stay in `~/.config/mithril/before-restore` until the next restore, but the files on the
+bots' computers do not.
 
 ## Messages away from your computer
 

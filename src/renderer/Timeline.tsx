@@ -232,6 +232,9 @@ function Entry({ record, records, live }: { record: AuditRecord; records: AuditR
       return event.action === 'runs:stop' || event.action === 'runs:control' ? <Note record={record}>The next step was taken by {SOURCE_NAMES[event.source]}</Note> : null
     case 'schedule.skipped':
     case 'trigger.failed':
+    case 'files.deleted':
+    case 'backup.created':
+    case 'backup.restored':
     case 'step.started':
     case 'model.call':
     case 'tool.result':

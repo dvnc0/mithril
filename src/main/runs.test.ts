@@ -26,6 +26,8 @@ let killed: number
 let sandbox: { [K in keyof SandboxRuntime]: SandboxRuntime[K] }
 let published: string[]
 let runs: RunManager
+let blocked: string | null
+let overspent: string | null
 let policy: EgressPolicy
 let manager: () => RunManager
 
@@ -37,6 +39,8 @@ beforeEach(() => {
   sent = []
   killed = 0
   published = []
+  blocked = null
+  overspent = null
   sandbox = {
     image: 'img',
     problem: async () => null,
@@ -52,6 +56,10 @@ beforeEach(() => {
     },
     resetWorkspace: async () => {},
     removeOrphans: async () => {},
+    computers: async () => [],
+    diskUse: async (ids) => new Map(ids.map((id) => [id, 5e9])),
+    exportFiles: async () => true,
+    importFiles: async () => {},
   }
   const spawnWorker: SpawnWorker = ({ onMessage, onExit }) => {
     emit = onMessage
@@ -71,6 +79,8 @@ beforeEach(() => {
         return { close: async () => {} } as EgressProxy
       },
       egressRoot: '/nowhere',
+      blocked: () => blocked,
+      overspent: () => overspent,
       publish: (update) => published.push(JSON.stringify(update)),
     })
   runs = manager()
@@ -426,4 +436,33 @@ test('a program can use a computer only while it is under control, and what it d
   const events = store.runEvents(run.id).map(({ event }) => event)
   expect(events.slice(-2)).toMatchObject([{ type: 'tool.call', name: 'shell' }, { type: 'tool.result', status: 'success' }])
   expect(JSON.stringify([events, await use()])).not.toContain('canary')
+})
+
+test('at the monthly limit no agent starts, and a running one stops before its next model call', async () => {
+  const run = await started()
+  emit({ type: 'gate', id: 1, request: { kind: 'model' } })
+  expect(sent.at(-1)).toMatchObject({ type: 'verdict', verdict: { verdict: 'proceed' } })
+  overspent = 'Limit for this month'
+  emit({ type: 'gate', id: 2, request: { kind: 'tool', toolUseId: 't', name: 'memory', input: {} } })
+  expect(sent.at(-1)).toMatchObject({ id: 2, verdict: { verdict: 'proceed' } })
+  emit({ type: 'gate', id: 3, request: { kind: 'model' } })
+  await vi.waitFor(() => expect(statusOf(run)).toBe('limit'))
+  expect(sent.at(-1)).not.toMatchObject({ id: 3 })
+  expect(() => runs.start(bot, 'again')).toThrow('Limit for this month')
+  // The user can still use the computer.
+  const visit = runs.openComputer(bot)
+  await vi.waitFor(() => expect(sandbox.start).toHaveBeenCalledTimes(2))
+  await runs.stop(visit.id)
+  blocked = 'Not restored yet'
+  expect(() => runs.openComputer(bot)).toThrow('Not restored yet')
+})
+
+test('a run stops when its computer holds too much', async () => {
+  const run = await started()
+  await runs.checkDisks()
+  expect(statusOf(run)).toBe('running')
+  sandbox.diskUse = async (ids) => new Map(ids.map((id) => [id, 21e9]))
+  await runs.checkDisks()
+  await vi.waitFor(() => expect(statusOf(run)).toBe('limit'))
+  expect(store.getRun(run.id)?.reason).toContain('21.0 GB')
 })

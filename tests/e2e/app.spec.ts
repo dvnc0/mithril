@@ -39,6 +39,8 @@ async function openApp(dataDir: string, flags: string[] = []) {
   if (!context) throw new Error('No window')
   const page = context.pages()[0] ?? (await context.waitForEvent('page'))
   const close = async () => {
+    // It may have closed itself.
+    if (child.exitCode !== null) return
     const exited = once(child, 'exit')
     child.kill('SIGTERM')
     await exited
@@ -935,4 +937,47 @@ test('make a test of a run, change the bot, and see which version passed', async
   await page.screenshot({ path: 'test-results/test-history.png' })
   const instance = createHash('sha256').update(dataDir).digest('hex').slice(0, 8)
   await expect.poll(() => execFileSync('docker', ['volume', 'ls', '-q', '--filter', `name=mithril-${instance}-ws-test-`]).toString()).toBe('')
+})
+
+test('see what bots cost, limit it, and go back to a backup', async ({ launch }) => {
+  const { page, restart, dataDir } = await launch([{ command: 'echo then > /workspace/state.txt' }, { text: 'Done.' }, { command: 'cat /workspace/state.txt' }, { text: 'Read.' }])
+  const cli = cliIn(dataDir)
+  const folder = mkdtempSync(join(tmpdir(), 'mithril-backups-'))
+  try {
+    await cli('provider', 'set-price', 'Mock', 'mock-model', '100000', '100000')
+    await cli('run', 'start', 'Tester', 'Write it', '--wait-sec', '30')
+    await page.getByRole('button', { name: 'Spending' }).click()
+    await expect(page.getByLabel('Total')).toHaveText('$3.00')
+    await page.getByLabel('Limit per month ($)').fill('3')
+    await page.getByRole('button', { name: 'Save limit' }).click()
+    await expect(page.getByText('$3.00 of $3.00 used this month')).toBeVisible()
+    await page.screenshot({ path: 'test-results/spending.png' })
+    await expect(cli('run', 'start', 'Tester', 'More')).rejects.toThrow('reached the limit')
+    await cli('app', 'settings', '--monthly-cap-usd', '0')
+
+    await page.getByRole('button', { name: 'Preferences' }).click()
+    await expect(page.getByText('Computer of Tester')).toBeVisible({ timeout: 20_000 })
+    await page.getByLabel('Screenshots').selectOption('30')
+    await page.getByRole('button', { name: 'Delete old ones now' }).click()
+    await expect(page.getByText('Nothing is old enough')).toBeVisible()
+    await page.screenshot({ path: 'test-results/storage.png' })
+
+    await cli('backup', 'create', folder)
+    const backup = join(folder, readdirSync(folder)[0] ?? '')
+    await cli('bot', 'delete', 'Tester', '--yes')
+    expect(await cli('bot', 'list')).not.toContain('Tester')
+    expect(await cli('backup', 'restore', backup, '--yes')).toContain('closing')
+    await expect.poll(() => existsSync(join(dataDir, 'control.sock'))).toBe(false)
+
+    const again = await restart()
+    await expect(again.getByRole('button', { name: 'Tester' })).toBeVisible()
+    expect(await cli('workspace', 'list')).toContain('schedulesPaused: true')
+    await cli('run', 'start', 'Tester', 'Read it', '--wait-sec', '30')
+    await again.getByRole('button', { name: 'Tester' }).click()
+    await expect(again.locator('.tool pre')).toContainText('then')
+    expect(await cli('log', 'verify')).toContain('ok: true')
+    expect(existsSync(join(dataDir, 'restore'))).toBe(false)
+  } finally {
+    rmSync(folder, { recursive: true, force: true })
+  }
 })
