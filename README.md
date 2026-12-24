@@ -156,6 +156,11 @@ example, can run other programs through its settings.
 limit, which needs a known price for every model the bot uses. Time spent waiting for you does not count. For a limit on all bots
 together, see [Spending](#spending).
 
+**Longest answer** limits each single answer of a model. OpenRouter refuses a call when your balance could not pay for the longest
+possible answer, so Mithril asks it for at most 16,000 tokens unless you choose otherwise. If you still see "maximum cost exceeds
+your available credits", set a lower number or add credits. If answers get cut off, set a higher one; the run says so. Other providers
+get no such limit unless you set one.
+
 **Schedule.** Run every so many minutes, or at a time on chosen days. Mithril has to be running, so turn on **Keep running
 when the window is closed** in Preferences, and **Start when I log in** if you like. A run that was missed, because Mithril was
 closed or the bot was busy, is skipped unless you choose to run it late. A failed run can be tried again up to three times,

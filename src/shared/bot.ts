@@ -31,6 +31,8 @@ export const BotConfig = z
     maxMinutes: z.number().min(1).max(1440),
     /** Needs a known price for every model the bot uses. */
     maxCostUsd: z.number().positive().max(100_000).nullable().default(null),
+    /** For each model call. Null leaves it to `answerLimit`. */
+    maxAnswerTokens: z.number().int().min(100).max(1_000_000).nullable().default(null),
   }),
   // Defaults let bots saved before these existed still load.
   network: z.strictObject({ allow: z.array(HostPattern).max(500) }).default({ allow: [] }),
@@ -149,7 +151,7 @@ export const defaultBot = (providerId = ''): BotConfig => ({
   model: { providerId, modelId: '' },
   routing: NO_ROUTING,
   sandbox: { memoryMb: 2048, cpus: 2, diskGb: 20 },
-  limits: { maxTurns: 40, maxTokens: 500_000, maxMinutes: 30, maxCostUsd: null },
+  limits: { maxTurns: 40, maxTokens: 500_000, maxMinutes: 30, maxCostUsd: null, maxAnswerTokens: null },
   network: { allow: [] },
   secrets: [],
   connections: [],

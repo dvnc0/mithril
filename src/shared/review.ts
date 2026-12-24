@@ -1,3 +1,4 @@
+import { DEFAULT_ANSWER_TOKENS } from './model.ts'
 import { handoffTargets, modelsOf, type BotConfig } from './bot.ts'
 import { describeTrigger } from './trigger.ts'
 import type { PolicyChoice } from './policy.ts'
@@ -29,7 +30,8 @@ const CHECKS: Record<keyof BotConfig, Check> = {
   sandbox: (before, after) => (after.sandbox.memoryMb > before.sandbox.memoryMb || after.sandbox.cpus > before.sandbox.cpus || after.sandbox.diskGb > before.sandbox.diskGb ? ['Gets a bigger computer'] : []),
   limits: ({ limits: before }, { limits: after }) => {
     const costLimit = (value: number | null) => value ?? Infinity
-    const raised = after.maxTurns > before.maxTurns || after.maxTokens > before.maxTokens || after.maxMinutes > before.maxMinutes
+    const answer = (value: number | null) => value ?? DEFAULT_ANSWER_TOKENS
+    const raised = answer(after.maxAnswerTokens) > answer(before.maxAnswerTokens) || after.maxTurns > before.maxTurns || after.maxTokens > before.maxTokens || after.maxMinutes > before.maxMinutes
     return raised || costLimit(after.maxCostUsd) > costLimit(before.maxCostUsd) ? ['Raises a limit'] : []
   },
   network: (before, after) => list('May reach new sites', added(before.network.allow, after.network.allow)),

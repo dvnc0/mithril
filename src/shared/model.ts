@@ -43,12 +43,27 @@ export const ModelInfo = z.object({
   outputPrice: z.number().nonnegative().nullable(),
   vision: z.boolean().nullable(),
   tools: z.boolean().nullable(),
+  /** Tokens in one answer. */
+  maxOutput: z.number().positive().nullable().default(null),
 })
 export type ModelInfo = z.infer<typeof ModelInfo>
 
 export function costOf(usage: { inputTokens: number; outputTokens: number }, info: ModelInfo | null): number | null {
   if (!info || info.inputPrice === null || info.outputPrice === null) return null
   return (usage.inputTokens * info.inputPrice + usage.outputTokens * info.outputPrice) / 1_000_000
+}
+
+export const DEFAULT_ANSWER_TOKENS = 16_000
+
+/**
+ * The most tokens to ask for in one answer. Null sends no limit.
+ * OpenRouter refuses a call if the balance could not pay for the longest possible answer, so it always gets one.
+ * Others only get one if the user chose it, since some refuse the setting or have small models.
+ */
+export function answerLimit(chosen: number | null, baseUrl: string, info: ModelInfo | null): number | null {
+  if (chosen !== null) return chosen
+  if (!URL.canParse(baseUrl) || new URL(baseUrl).hostname !== 'openrouter.ai') return null
+  return Math.min(DEFAULT_ANSWER_TOKENS, info?.maxOutput ?? Infinity)
 }
 
 export const formatCost = (usd: number) => (usd === 0 ? '$0' : usd < 0.01 ? `$${usd.toFixed(4)}` : `$${usd.toFixed(2)}`)

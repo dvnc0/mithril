@@ -7,7 +7,7 @@ import type { ToolName } from './policy.ts'
 export const PausedState = z.object({ snapshot: z.record(z.string(), z.unknown()), interruptIds: z.array(z.string()).min(1) })
 export type PausedState = z.infer<typeof PausedState>
 
-export type WorkerModel = { baseUrl: string; api: 'chat' | 'responses'; apiKey: string | null; modelId: string; use: string }
+export type WorkerModel = { baseUrl: string; api: 'chat' | 'responses'; apiKey: string | null; modelId: string; use: string; /** Tokens. */ maxAnswer: number | null }
 
 /** Things an agent asks the main process to do, answered with text for the model. */
 export const HostRequest = z.discriminatedUnion('kind', [

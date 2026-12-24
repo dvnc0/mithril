@@ -146,6 +146,13 @@ export function BotForm({ config, providers, secrets, servers, saved, onChange }
               onChange={(event) => setLimit({ maxCostUsd: Number.isNaN(event.target.valueAsNumber) ? null : event.target.valueAsNumber })}
             />
           </Field>
+          <Field label="Longest answer (tokens)" hint="Blank: up to 16,000 on OpenRouter, no limit elsewhere">
+            <input
+              type="number"
+              value={config.limits.maxAnswerTokens ?? ''}
+              onChange={(event) => setLimit({ maxAnswerTokens: Number.isNaN(event.target.valueAsNumber) ? null : event.target.valueAsNumber })}
+            />
+          </Field>
         </div>
       </fieldset>
       <fieldset className="card">

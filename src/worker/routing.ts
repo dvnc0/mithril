@@ -21,6 +21,7 @@ class LoggedModel extends OpenAIModel {
     super({
       api: settings.api,
       modelId: settings.modelId,
+      ...(settings.maxAnswer !== null && { maxTokens: settings.maxAnswer }),
       // Providers without a key still need a non-empty value, or the client looks for one in the environment.
       apiKey: settings.apiKey ?? 'none',
       clientConfig: { baseURL: settings.baseUrl },

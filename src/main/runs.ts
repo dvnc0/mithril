@@ -11,7 +11,7 @@ import { type AuditEvent, type Run, type RunStatus, type RunUpdate, type Source,
 import { normalizeHost } from '../shared/hosts.ts'
 import { buildInput, toolsOf, type McpServer } from '../shared/mcp.ts'
 import { visibleIn } from '../shared/workspace.ts'
-import { costOf, type ModelRef } from '../shared/model.ts'
+import { answerLimit, costOf, type ModelRef } from '../shared/model.ts'
 import { answerOf, withFiles } from '../shared/report.ts'
 import { JUDGE_INSTRUCTIONS, judgeTask, problemsWith, readJudge } from '../shared/test.ts'
 import { TOOL_NAMES } from '../shared/policy.ts'
@@ -664,7 +664,7 @@ export class RunManager {
     const connect = ({ providerId, modelId }: ModelRef, use = ''): WorkerModel => {
       const provider = this.deps.store.getProvider(providerId)
       if (!provider) throw new Error('A provider this bot uses no longer exists')
-      return { baseUrl: provider.baseUrl, api: provider.api, apiKey: apiKeys.get(providerId) ?? null, modelId, use }
+      return { baseUrl: provider.baseUrl, api: provider.api, apiKey: apiKeys.get(providerId) ?? null, modelId, use, maxAnswer: answerLimit(config.limits.maxAnswerTokens, provider.baseUrl, this.deps.store.modelInfo({ providerId, modelId })) }
     }
     if (only) return { strategy: 'single', candidates: [connect(only)], classifier: null }
     const { strategy, others, use, classifier } = config.routing

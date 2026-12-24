@@ -319,6 +319,8 @@ Known limits:
 
 ### Milestone 5 notes
 
+- **Answer length.** OpenRouter reserves the price of the longest possible answer, so calls to it always carry a limit. Other servers only get one
+  if the user sets it: some refuse the parameter, and small local models refuse numbers beyond their context.
 - **Routing.** `fallback` and `classifier` use Strands' `ModelRouter`. `images` does not, because the router only
   chooses at the start and after failures, and a screenshot can appear at any time. A resumed run routes afresh.
 - **Every model call is logged by the model itself**, before it is made, so the picking model's calls and retries
