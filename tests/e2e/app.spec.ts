@@ -835,3 +835,64 @@ test('answer a bot from elsewhere with the code in its message', async ({ launch
     site.close()
   }
 })
+
+test('a new file in a folder starts the bot with a copy of it', async ({ launch }) => {
+  const { page, dataDir } = await launch([{ command: 'cat /workspace/uploads/new.txt' }, { text: 'Read it.' }])
+  const folder = mkdtempSync(join(tmpdir(), 'mithril-inbox-'))
+  const cli = cliIn(dataDir)
+  try {
+    writeFileSync(join(folder, 'old.txt'), 'old')
+    const file = join(dataDir, 'tester.yaml')
+    writeFileSync(file, (await cli('bot', 'get', 'Tester')).replace('trigger: null', `trigger: { type: folder, folder: ${folder}, match: "*.txt", task: Read it }`))
+    await cli('bot', 'save', file, '--bot', 'Tester')
+    expect(await cli('bot', 'check-trigger', 'Tester')).toContain('old.txt')
+
+    await page.getByRole('button', { name: 'Tester' }).click()
+    await page.getByRole('button', { name: 'Settings', exact: true }).click()
+    await page.getByRole('button', { name: 'Check now' }).click()
+    await expect(page.getByLabel('Found')).toContainText('1 matching files')
+    await page.getByLabel('Start when there is news').scrollIntoViewIfNeeded()
+    await page.screenshot({ path: 'test-results/trigger.png' })
+    await page.getByRole('button', { name: 'Run', exact: true }).click()
+
+    // The first look, which takes note of what is there, may still be ahead.
+    await page.waitForTimeout(5500)
+    writeFileSync(join(folder, 'new.txt'), 'fresh news')
+    writeFileSync(join(folder, 'skipped.pdf'), 'no')
+    await expect(page.locator('.tool pre')).toContainText('fresh news', { timeout: 25_000 })
+    await expect(page.locator('.finish')).toContainText('Completed')
+    await expect(page.getByText('Started by its trigger')).toBeVisible()
+    expect((await cli('run', 'list')).match(/Read it/g)).toHaveLength(1)
+  } finally {
+    rmSync(folder, { recursive: true, force: true })
+  }
+})
+
+test('a trigger can watch a connection the bot may use', async ({ launch }) => {
+  const mcp = await startMockMcp()
+  try {
+    const { page, dataDir } = await launch([{ text: 'unused' }])
+    await cliIn(dataDir)('connection', 'save', 'tracker', mcp.url, '--auth', 'none')
+    await page.getByRole('button', { name: 'Settings', exact: true }).click()
+    await page.getByRole('group', { name: 'Connections' }).getByRole('checkbox', { name: /tracker/ }).check()
+    await page.getByLabel('Start when there is news').selectOption('tool')
+    const trigger = page.getByRole('group', { name: 'Trigger' })
+    await trigger.getByRole('combobox', { name: 'Connection' }).selectOption('tracker')
+    await trigger.getByRole('combobox', { name: 'Tool' }).selectOption('create_issue')
+    await trigger.getByRole('textbox', { name: /^title/ }).fill('ping')
+    await trigger.getByLabel('Task for triggered runs').fill('Look at {{new}}')
+    await trigger.getByLabel('Start a run').selectOption('each')
+    await page.getByRole('button', { name: 'Save changes' }).click()
+    await expect(page.getByText('Saved', { exact: true })).toBeVisible()
+    await trigger.getByRole('button', { name: 'Check now' }).click()
+    await expect(trigger.getByRole('alert')).toContainText('not JSON')
+    await trigger.getByLabel('Start a run').selectOption('change')
+    await page.getByRole('button', { name: 'Save changes' }).click()
+    await trigger.getByRole('button', { name: 'Check now' }).click()
+    await expect(trigger.getByLabel('Found')).toContainText('Created **ping**')
+    await page.screenshot({ path: 'test-results/trigger-tool.png' })
+    expect(mcp.calls[0]).toEqual({ name: 'create_issue', arguments: { title: 'ping' } })
+  } finally {
+    mcp.close()
+  }
+})

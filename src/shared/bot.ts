@@ -6,6 +6,7 @@ import { BotConnection } from './mcp.ts'
 import { DEFAULT_POLICY, Policy } from './policy.ts'
 import { Schedule } from './schedule.ts'
 import { SecretName } from './secret.ts'
+import { Trigger, triggerProblem } from './trigger.ts'
 import { Workflow, workflowProblems, type StepType } from './workflow.ts'
 
 export const BotConfig = z
@@ -38,6 +39,8 @@ export const BotConfig = z
   commands: CommandRules.default(NO_COMMAND_RULES),
   /** Runs by itself while Mithril is open. */
   schedule: Schedule.nullable().default(null),
+  /** Starts by itself when something is new. */
+  trigger: Trigger.nullable().default(null),
   // Kept while the bot is an agent, so switching back and forth loses nothing.
   workflow: Workflow.optional(),
 })
@@ -47,6 +50,10 @@ export const BotConfig = z
     if (strategy === 'classifier' && !classifier) context.addIssue({ code: 'custom', path: ['routing'], message: 'Choose the model that picks' })
     if (config.schedule && config.kind === 'agent' && !config.schedule.task.trim()) {
       context.addIssue({ code: 'custom', path: ['schedule'], message: 'Say what the bot should do on its schedule' })
+    }
+    if (config.trigger) {
+      const problem = config.kind === 'agent' && !config.trigger.task.trim() ? 'Say what the bot should do when its trigger starts it' : triggerProblem(config.trigger, config)
+      if (problem) context.addIssue({ code: 'custom', path: ['trigger'], message: problem })
     }
     if (config.kind !== 'workflow') return
     const problems = workflowProblems(config.workflow ?? { steps: [], edges: [] }, config.secrets, config.connections)
@@ -139,4 +146,5 @@ export const defaultBot = (providerId = ''): BotConfig => ({
   policy: DEFAULT_POLICY,
   commands: NO_COMMAND_RULES,
   schedule: null,
+  trigger: null,
 })

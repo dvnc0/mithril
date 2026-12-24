@@ -23,13 +23,13 @@ export type Notice = Record<NoticeField, string>
 const LOCAL = ['localhost', '127.0.0.1', '[::1]']
 const Template = z.string().max(20_000)
 
-const ViaTool = z.strictObject({
+export const ViaTool = z.strictObject({
   type: z.literal('tool'),
   connection: ServerName,
   tool: z.string().min(1, 'Choose a tool').max(200),
   input: z.record(z.string().max(200), Template),
 })
-const ViaWeb = z.strictObject({
+export const ViaWeb = z.strictObject({
   type: z.literal('web'),
   method: z.enum(['GET', 'POST', 'PUT']),
   url: z.string().trim().max(4000),
@@ -63,7 +63,7 @@ function answersProblem(on: NoticeKind[], via: NoticeVia, answers: NoticeVia): s
 const templatesOf = (via: NoticeVia) => (via.type === 'tool' ? Object.values(via.input) : [via.url, ...Object.values(via.headers), via.body])
 export const secretsIn = (via: NoticeVia) => [...new Set(templatesOf(via).flatMap(templateReferences).flatMap((name) => (name.startsWith('secrets.') ? [name.slice(8)] : [])))]
 
-function viaProblem(via: NoticeVia): string | null {
+export function viaProblem(via: NoticeVia): string | null {
   const unknown = templatesOf(via).flatMap(templateReferences).find((name) => !NOTICE_FIELDS.some((field) => field === name) && !(via.type === 'web' && name.startsWith('secrets.')))
   if (unknown?.startsWith('secrets.')) return 'A connection signs in by itself, so secrets cannot be used here'
   if (unknown) return `There is no {{${unknown}}}. You can use ${NOTICE_FIELDS.map((name) => `{{${name}}}`).join(', ')}`

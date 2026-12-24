@@ -55,7 +55,7 @@ A workspace holds the bots of one project. Switch between them at the top of the
 
 - Bots hand work only to bots in the same workspace, and names only have to be unique inside it.
 - A secret or connection belongs to one workspace or to all. If both exist under one name, a workspace's bots use its own.
-- A workspace can keep its bots in a folder, can pause all its schedules, and can send you [messages](#messages-away-from-your-computer).
+- A workspace can keep its bots in a folder, can pause all its schedules and triggers, and can send you [messages](#messages-away-from-your-computer).
 
 Providers are shared by all workspaces. To move a bot, use **Move to…** in its settings. Bots that hand work to each other
 move together.
@@ -159,6 +159,19 @@ limit, which needs a known price for every model the bot uses. Time spent waitin
 when the window is closed** in Preferences, and **Start when I log in** if you like. A run that was missed, because Mithril was
 closed or the bot was busy, is skipped unless you choose to run it late. A failed run can be tried again up to three times,
 after 1, 5 and 15 minutes. You get a notification when a scheduled run fails for good.
+
+**Trigger.** Start the bot when there is something new, with one run for each new thing:
+
+- **A file arrives in a folder.** Files that are added or changed count, but not those in subfolders. The bot gets a copy and
+  cannot change the folder.
+- **A connection or web address has something new.** Mithril checks it every few minutes, 5 at first. Start a run whenever the
+  answer changes, or for each new entry of a list, such as each new GitHub issue. For the list, say where it is in the answer,
+  like `data.items`, and which field tells entries apart, like `id`.
+
+`{{new}}` in the task stands for the file's path or the new entry. **Check now** shows what a saved trigger finds. If the bot is
+busy, up to 20 new things wait. What arrives while Mithril is closed is handled when it starts again; what arrives while the
+workspace is paused is not. Failed runs are not tried again. If a bot changes what it watches, it can start itself over and
+over, so set a cost limit.
 
 **Reset computer** deletes everything on the bot's computer. Otherwise its files and website sign-ins stay between runs.
 
@@ -327,7 +340,7 @@ Link a workspace to a folder, such as `my-repo/bots`, with the button next to th
 - Mithril never runs git. Commit, pull and push with your usual tools.
 
 A change waits for you if it would give a bot more access: new sites, secrets, connections, models or handoffs, looser
-rules or limits, another schedule, or different approval steps. Other changes, such as new instructions or a new command in
+rules or limits, another schedule or trigger, or different approval steps. Other changes, such as new instructions or a new command in
 a step, apply right away. **If you do not trust everyone who can change the files, set the workspace to always wait for
 you.** New bots always wait.
 
