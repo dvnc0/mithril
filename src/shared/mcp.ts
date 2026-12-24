@@ -15,6 +15,8 @@ export type McpAuth = z.infer<typeof McpAuth>
 export const McpServerInput = z.strictObject({
   id: z.string().optional(),
   name: ServerName,
+  /** Null shares it with every workspace. Omitted: keep it where it is. */
+  workspaceId: z.string().nullable().optional(),
   url: BaseUrl,
   auth: McpAuth,
   /** The API key, or the OAuth client secret. Omitted: keep the stored one. */
@@ -26,7 +28,7 @@ export type McpTool = z.infer<typeof McpTool>
 
 /** `tools` is what the user last loaded. Bots get only these, so a server cannot add tools unnoticed. */
 export type McpServer = {
-  id: string; name: string; url: string; auth: McpAuth; hasSecret: boolean; signedIn: boolean; tools: McpTool[]
+  id: string; name: string; workspaceId: string | null; url: string; auth: McpAuth; hasSecret: boolean; signedIn: boolean; tools: McpTool[]
 }
 
 /** The connections a bot may use. `tools: null` means all of them. */

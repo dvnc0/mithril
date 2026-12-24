@@ -1,10 +1,11 @@
 import { readFileSync, writeFileSync } from 'node:fs'
-import { basename, join } from 'node:path'
-import { parse, stringify } from 'yaml'
+import { basename, join, resolve } from 'node:path'
 import { z } from 'zod'
-import { defaultBot, BotConfig, type Bot } from '../shared/bot.ts'
+import { BotConfig, type Bot } from '../shared/bot.ts'
 import { BrowserInput, ComputerInput } from '../shared/computer.ts'
-import { toYaml, fromYaml } from '../shared/document.ts'
+import { fromShortYaml, toYaml } from '../shared/document.ts'
+import { diffLines } from '../shared/diff.ts'
+import { needsUser, type Workspace } from '../shared/workspace.ts'
 import type { Provider } from '../shared/provider.ts'
 import { isOver, withFiles, type RunReport } from '../shared/report.ts'
 import { ROOT, startApp, type Client } from './client.ts'
@@ -40,6 +41,9 @@ const operation = <Shape extends z.ZodRawShape>(
 ): Operation => ({ name, about, kind, input: z.strictObject(shape), positional, run: run as Operation['run'] })
 
 const BotRef = z.string().describe('The bot, by name or id')
+const WorkspaceRef = z.string().optional()
+const OF_BOT = WorkspaceRef.describe('The bot’s workspace, by name or id. Only needed if several have a bot with that name')
+const OF_THING = WorkspaceRef.describe('The workspace it belongs to, by name or id. Left out: the one shared by all workspaces')
 const RunRef = z.string().describe('The id of the run')
 const ProviderRef = z.string().describe('The provider, by name or id')
 const Wait = z.number().min(0).max(600)
@@ -53,18 +57,83 @@ export const OPERATIONS: Operation[] = [
     return 'Built'
   }),
 
+  operation('workspace list', 'Lists the workspaces. Each holds the bots of one project, with secrets and connections of its own.', 'read', {}, [], async (client) => {
+    const [workspaces, bots] = await Promise.all([client.call('workspaces:list'), client.call('bots:list')])
+    return workspaces.map((workspace) => ({ ...workspace, bots: bots.filter(({ workspaceId }) => workspaceId === workspace.id).map(({ config }) => config.name) }))
+  }),
+  operation(
+    'workspace save',
+    'Adds a workspace, or changes the one with that name. A linked folder holds its bots as YAML files, which can be kept in git: changes go both ways.',
+    'write',
+    {
+      name: z.string(),
+      rename: z.string().optional().describe('A new name for it'),
+      folder: z.string().optional().describe('Path of the folder to keep its bots in. Bots that are not there yet are written to it right away'),
+      unlink: z.boolean().default(false).describe('Stop using the folder. Its files stay'),
+      review: z.enum(['risky', 'all']).optional().describe('Which changes to files wait for the user: those that give a bot more access (the default), or all'),
+      schedules: z.enum(['on', 'paused']).optional().describe('Whether its bots run on their schedules'),
+    },
+    ['name'],
+    async (client, { name, rename, folder, unlink, review, schedules }) => {
+      if (unlink && folder !== undefined) throw new Error('Give a folder or unlink, not both')
+      const existing = (await client.call('workspaces:list')).find((workspace) => workspace.name === name)
+      return client.call('workspaces:save', {
+        ...(existing && { id: existing.id }), name: rename ?? name,
+        folder: unlink ? null : folder === undefined ? (existing?.folder ?? null) : resolve(folder),
+        review: review ?? existing?.review ?? 'risky', schedulesPaused: schedules === undefined ? (existing?.schedulesPaused ?? false) : schedules === 'paused',
+      })
+    },
+  ),
+  operation('workspace delete', 'Deletes an empty workspace. Files in its folder stay.', 'destroy', { name: z.string() }, ['name'], async (client, { name }) => {
+    await client.call('workspaces:delete', findNamed(await client.call('workspaces:list'), name, 'workspace').id)
+    return `Deleted ${name}`
+  }),
+  operation('folder status', 'Compares the bots of linked workspaces with their files, and says which changes wait for a decision and why.', 'read', {
+    workspace: WorkspaceRef.describe('Only this workspace, by name or id'), all: z.boolean().default(false).describe('Include files that are up to date'),
+  }, [], async (client, { workspace, all }) => {
+    const [statuses, workspaces] = await Promise.all([client.call('folders:status'), client.call('workspaces:list')])
+    const only = workspace === undefined ? null : findNamed(workspaces, workspace, 'workspace').id
+    return statuses.filter(({ workspaceId }) => only === null || workspaceId === only).map(({ workspaceId, folder, problem, files }) => ({
+      workspace: workspaces.find(({ id }) => id === workspaceId)?.name, folder, ...(problem !== null && { problem }), upToDate: files.filter((file) => !needsUser(file)).length,
+      files: files.filter((file) => all || needsUser(file)).map((file) => ({
+        file: file.path, bot: file.name, state: file.state, version: file.hash, ...(file.problem !== null && { problem: file.problem }), ...(file.reasons.length > 0 && { reasons: file.reasons }),
+        ...(file.state !== 'synced' && file.after !== null && { changes: diffLines(file.before ?? '', file.after).map(({ kind, text }) => `${{ same: ' ', added: '+', removed: '-', gap: ' ' }[kind]} ${text}`).join('\n') }),
+      })),
+    }))
+  }),
+  operation(
+    'folder resolve',
+    'Settles a difference between a bot and its file. Changes wait here because they give a bot more access or clash, so unless the user told you how to decide, check with them.',
+    'destroy',
+    {
+      workspace: z.string().describe('By name or id'),
+      file: z.string().describe('The file, as `folder status` names it'),
+      use: z.enum(['file', 'app']).describe('Which one wins: the file, or the bot as it is in Mithril. The other is overwritten'),
+      version: z.string().optional().describe('The `version` you looked at in `folder status`. Nothing happens if the file has changed since'),
+    },
+    ['workspace', 'file', 'use'],
+    async (client, { workspace, file: path, use, version }) => {
+      const { id } = findNamed(await client.call('workspaces:list'), workspace, 'workspace')
+      const file = (await client.call('folders:status')).find(({ workspaceId }) => workspaceId === id)?.files.find((other) => other.path === path)
+      if (!file || !needsUser(file)) throw new Error(`${path} does not need a decision. See \`folder status\``)
+      await client.call('folders:resolve', { workspaceId: id, path, hash: version ?? file.hash, use })
+      return use === 'file' ? `${file.name} now follows ${path}` : `${path} now follows ${file.name}`
+    },
+  ),
+
   operation('bot guide', 'Explains how to write a bot as YAML: kinds of bots, workflow steps, settings, and the full schema. Read this before saving a bot.', 'read', {}, [], async () => guide()),
-  operation('bot list', 'Lists the bots and whether they are busy.', 'read', {}, [], async (client) => {
-    const [bots, runs, providers] = await Promise.all([client.call('bots:list'), client.call('runs:list'), client.call('providers:list')])
-    return bots.map(({ id, config }) => ({
-      name: config.name, id, kind: config.kind,
+  operation('bot list', 'Lists the bots and whether they are busy.', 'read', { workspace: WorkspaceRef.describe('Only this workspace, by name or id') }, [], async (client, { workspace }) => {
+    const [bots, runs, providers, workspaces] = await Promise.all([client.call('bots:list'), client.call('runs:list'), client.call('providers:list'), client.call('workspaces:list')])
+    const only = workspace === undefined ? null : findNamed(workspaces, workspace, 'workspace').id
+    return bots.filter(({ workspaceId }) => only === null || workspaceId === only).map(({ id, workspaceId, config }) => ({
+      name: config.name, id, workspace: workspaces.find((other) => other.id === workspaceId)?.name, kind: config.kind,
       model: `${nameOf(providers, config.model.providerId)}: ${config.model.modelId}`,
       schedule: config.schedule,
       openRun: runs.find((run) => run.botId === id && !isOver(run))?.id ?? null,
     }))
   }),
-  operation('bot get', 'Shows a bot as YAML, ready to change and save again.', 'read', { bot: BotRef }, ['bot'], async (client, { bot }) =>
-    toYaml((await findBot(client, bot)).config, await client.call('providers:list')),
+  operation('bot get', 'Shows a bot as YAML, ready to change and save again.', 'read', { bot: BotRef, workspace: OF_BOT }, ['bot'], async (client, { bot, workspace }) =>
+    toYaml((await findBot(client, bot, workspace)).config, await client.call('providers:list')),
   ),
   operation(
     'bot save',
@@ -74,23 +143,49 @@ export const OPERATIONS: Operation[] = [
       file: z.string().optional().describe('Path of the YAML file'),
       yaml: z.string().optional().describe('The YAML itself, instead of a file'),
       bot: BotRef.optional().describe('The existing bot to replace, by name or id. Leave out to create a new one'),
+      workspace: WorkspaceRef.describe('The bot’s workspace, by name or id. Needed for a new bot if there are several'),
     },
     ['file'],
-    async (client, { file, yaml, bot }) => {
+    async (client, { file, yaml, bot, workspace }) => {
       if ((file === undefined) === (yaml === undefined)) throw new Error('Give either a file or the YAML itself')
-      const [providers, existing] = await Promise.all([client.call('providers:list'), bot === undefined ? null : findBot(client, bot)])
+      const [providers, existing] = await Promise.all([client.call('providers:list'), bot === undefined ? null : findBot(client, bot, workspace)])
       const config = readBot(yaml ?? readFileSync(file ?? '', 'utf8'), providers)
-      const saved = await client.call('bots:save', { ...(existing && { id: existing.id }), config })
+      const saved = await client.call('bots:save', { ...(existing ? { id: existing.id } : { workspaceId: await homeFor(client, workspace) }), config })
       return { id: saved.id, name: saved.config.name, result: existing ? 'Saved' : 'Created' }
     },
   ),
-  operation('bot delete', 'Deletes a bot and all files on its computer. Its run history is kept.', 'destroy', { bot: BotRef }, ['bot'], async (client, { bot }) => {
-    const { id, config } = await findBot(client, bot)
+  operation('bot delete', 'Deletes a bot and all files on its computer. Its run history is kept.', 'destroy', { bot: BotRef, workspace: OF_BOT }, ['bot'], async (client, { bot, workspace }) => {
+    const { id, config } = await findBot(client, bot, workspace)
     await client.call('bots:delete', id)
     return `Deleted ${config.name}`
   }),
-  operation('bot reset-computer', 'Deletes every file on a bot’s computer.', 'destroy', { bot: BotRef }, ['bot'], async (client, { bot }) => {
-    const { id, config } = await findBot(client, bot)
+  operation('bot move', 'Moves a bot to another workspace, along with any bots it is linked to by handoffs.', 'write', {
+    bot: BotRef, to: z.string().describe('The workspace to move it to, by name or id'), workspace: OF_BOT,
+  }, ['bot', 'to'], async (client, { bot, to, workspace }) => {
+    const { id } = await findBot(client, bot, workspace)
+    const target = findNamed(await client.call('workspaces:list'), to, 'workspace')
+    const moved = await client.call('bots:move', { id, workspaceId: target.id })
+    return moved.length > 0 ? `Moved ${moved.map(({ config }) => config.name).join(', ')} to ${target.name}` : `It is already in ${target.name}`
+  }),
+  operation('bot history', 'Lists earlier versions of a bot, newest first, with what each save changed.', 'read', {
+    bot: BotRef, workspace: OF_BOT, limit: z.number().int().min(1).max(100).default(10),
+  }, ['bot'], async (client, { bot, workspace, limit }) => {
+    const [{ id }, providers] = await Promise.all([findBot(client, bot, workspace), client.call('providers:list')])
+    const versions = await client.call('bots:versions', id)
+    return versions.slice(0, limit).map(({ seq, savedAt, from, config }, index) => {
+      const earlier = versions[index + 1]
+      const changes = earlier && diffLines(toYaml(earlier.config, providers), toYaml(config, providers), 0).filter(({ kind }) => kind === 'added' || kind === 'removed')
+      return { version: seq, savedAt, ...(from && { from }), changes: changes ? changes.map(({ kind, text }) => `${kind === 'added' ? '+' : '-'} ${text}`).join('\n') : 'First version' }
+    })
+  }),
+  operation('bot restore', 'Brings back an earlier version of a bot. The current one stays in its history.', 'write', {
+    bot: BotRef, version: z.number().int().positive().describe('The `version` from `bot history`'), workspace: OF_BOT,
+  }, ['bot', 'version'], async (client, { bot, version, workspace }) => {
+    const { config } = await client.call('bots:restore', { id: (await findBot(client, bot, workspace)).id, seq: version })
+    return `Restored ${config.name}`
+  }),
+  operation('bot reset-computer', 'Deletes every file on a bot’s computer.', 'destroy', { bot: BotRef, workspace: OF_BOT }, ['bot'], async (client, { bot, workspace }) => {
+    const { id, config } = await findBot(client, bot, workspace)
     await client.call('bots:resetComputer', id)
     return `Reset the computer of ${config.name}`
   }),
@@ -101,13 +196,14 @@ export const OPERATIONS: Operation[] = [
     'write',
     {
       bot: BotRef,
+      workspace: OF_BOT,
       task: z.string().default('').describe('What the bot should do. For a workflow, its input ({{task}})'),
       files: z.array(z.string()).default([]).describe('Paths of files on this computer to give to the bot'),
       waitSec: Wait.default(0).describe('Seconds to wait for the run to end or need a decision'),
     },
     ['bot', 'task'],
-    async (client, { bot, task, files, waitSec }) => {
-      const { id } = await findBot(client, bot)
+    async (client, { bot, workspace, task, files, waitSec }) => {
+      const { id } = await findBot(client, bot, workspace)
       const uploaded: string[] = []
       for (const path of files) uploaded.push(await client.call('files:upload', { botId: id, name: basename(path), data: new Uint8Array(readFileSync(path)) }))
       const run = await client.call('runs:start', { botId: id, task: withFiles(task, uploaded) })
@@ -125,8 +221,8 @@ export const OPERATIONS: Operation[] = [
   operation('run show', 'Says how a run stands: status, answer, saved files, cost, and decisions it needs.', 'read', { run: RunRef }, ['run'], async (client, { run }) =>
     summary(await client.call('runs:report', { runId: run })),
   ),
-  operation('run list', 'Lists runs, newest first.', 'read', { bot: BotRef.optional(), limit: z.number().int().min(1).max(200).default(20) }, [], async (client, { bot, limit }) => {
-    const id = bot === undefined ? null : (await findBot(client, bot)).id
+  operation('run list', 'Lists runs, newest first.', 'read', { bot: BotRef.optional(), workspace: OF_BOT, limit: z.number().int().min(1).max(200).default(20) }, [], async (client, { bot, workspace, limit }) => {
+    const id = bot === undefined ? null : (await findBot(client, bot, workspace)).id
     const runs = await client.call('runs:list')
     return runs
       .filter(({ botId }) => id === null || botId === id)
@@ -205,9 +301,9 @@ export const OPERATIONS: Operation[] = [
   operation(
     'computer open',
     'Opens a bot’s computer without a run, to set it up or look around. Returns a run id for the other computer commands. Close it with `run stop`, since the bot cannot run meanwhile.',
-    'write', { bot: BotRef }, ['bot'],
-    async (client, { bot }) => {
-      const { id } = await client.call('computer:open', (await findBot(client, bot)).id)
+    'write', { bot: BotRef, workspace: OF_BOT }, ['bot'],
+    async (client, { bot, workspace }) => {
+      const { id } = await client.call('computer:open', (await findBot(client, bot, workspace)).id)
       // The computer takes a few seconds to start.
       for (const until = Date.now() + 60_000; Date.now() < until; ) {
         const events = await client.call('runs:events', id)
@@ -257,9 +353,9 @@ export const OPERATIONS: Operation[] = [
     },
   ),
 
-  operation('memory list', 'Lists what a bot remembers between runs.', 'read', { bot: BotRef }, ['bot'], async (client, { bot }) => client.call('memory:list', (await findBot(client, bot)).id)),
-  operation('memory delete', 'Makes a bot forget one memory.', 'destroy', { bot: BotRef, key: z.string() }, ['bot', 'key'], async (client, { bot, key }) => {
-    const { id } = await findBot(client, bot)
+  operation('memory list', 'Lists what a bot remembers between runs.', 'read', { bot: BotRef, workspace: OF_BOT }, ['bot'], async (client, { bot, workspace }) => client.call('memory:list', (await findBot(client, bot, workspace)).id)),
+  operation('memory delete', 'Makes a bot forget one memory.', 'destroy', { bot: BotRef, workspace: OF_BOT, key: z.string() }, ['bot', 'key'], async (client, { bot, workspace, key }) => {
+    const { id } = await findBot(client, bot, workspace)
     if (!(await client.call('memory:list', id)).some((memory) => memory.key === key)) throw new Error(`There is no memory called ${key}`)
     await client.call('memory:delete', { botId: id, key })
     return `Forgot ${key}`
@@ -301,43 +397,50 @@ export const OPERATIONS: Operation[] = [
     return `Set the price of ${model}`
   }),
 
-  operation('secret list', 'Lists the names of secrets and the sites that may receive them, never their values.', 'read', {}, [], (client) => client.call('secrets:list')),
+  operation('secret list', 'Lists the names of secrets and the sites that may receive them, never their values.', 'read', {}, [], async (client) => {
+    const workspaces = await client.call('workspaces:list')
+    return (await client.call('secrets:list')).map(({ workspaceId, ...secret }) => ({ ...secret, workspace: scopeName(workspaces, workspaceId) }))
+  }),
   operation(
     'secret save',
     'Adds a secret that bots can use without seeing it, or changes the one with that name. Do not ask the user to paste a value into a chat: have them put it in a file, or run `mithril secret save` themselves.',
     'write',
     {
       name: z.string().describe('Like GITHUB_TOKEN'),
+      workspace: OF_THING,
       hosts: z.array(z.string()).optional().describe('Sites that may receive it, like api.github.com. Can be left out when changing only the value'),
       valueFile: z.string().optional().describe(`${SECRET_FILE}. Can be left out when changing only the sites`),
     },
     ['name'],
-    async (client, { name, hosts, valueFile }) => {
-      const existing = (await client.call('secrets:list')).find((secret) => secret.name === name)
+    async (client, { name, workspace, hosts, valueFile }) => {
+      const workspaceId = await scopeOf(client, workspace)
+      const existing = (await client.call('secrets:list')).find((secret) => secret.name === name && secret.workspaceId === workspaceId)
       return client.call('secrets:save', {
-        ...(existing && { id: existing.id }), name, hosts: hosts ?? existing?.hosts ?? [], ...(valueFile !== undefined && { value: client.readSecret(valueFile) }),
+        ...(existing && { id: existing.id }), name, workspaceId, hosts: hosts ?? existing?.hosts ?? [], ...(valueFile !== undefined && { value: client.readSecret(valueFile) }),
       })
     },
   ),
-  operation('secret delete', 'Deletes a secret.', 'destroy', { name: z.string() }, ['name'], async (client, { name }) => {
-    const secret = findNamed(await client.call('secrets:list'), name, 'secret')
+  operation('secret delete', 'Deletes a secret.', 'destroy', { name: z.string(), workspace: OF_THING }, ['name'], async (client, { name, workspace }) => {
+    const secret = findScoped(await client.call('secrets:list'), name, 'secret', await scopeOf(client, workspace))
     await client.call('secrets:delete', secret.id)
     return `Deleted ${name}`
   }),
 
   operation('connection list', 'Lists the connections (MCP servers that bots can use) and their tools.', 'read', {
     schemas: z.boolean().default(false).describe('Include what each tool takes'),
-  }, [], async (client, { schemas }) =>
-    (await client.call('mcp:list')).map(({ tools, ...server }) => ({
-      ...server, tools: tools.map(({ name, description, inputSchema }) => ({ name, description, ...(schemas && { inputSchema }) })),
-    })),
-  ),
+  }, [], async (client, { schemas }) => {
+    const workspaces = await client.call('workspaces:list')
+    return (await client.call('mcp:list')).map(({ tools, workspaceId, ...server }) => ({
+      ...server, workspace: scopeName(workspaces, workspaceId), tools: tools.map(({ name, description, inputSchema }) => ({ name, description, ...(schemas && { inputSchema }) })),
+    }))
+  }),
   operation(
     'connection save',
     'Adds a connection to an MCP server for bots to use, or changes the one with that name, and loads its tools. Changing the address or the way to sign in forgets its key.',
     'write',
     {
       name: z.string().describe('Lowercase letters, numbers and -'),
+      workspace: OF_THING,
       url: z.string().optional(),
       auth: z.enum(['none', 'key', 'oauth']).optional().describe('No sign-in (the default), an API key, or signing in through the browser'),
       header: z.string().optional().describe('For key: the header that carries it. Authorization if left out'),
@@ -346,13 +449,14 @@ export const OPERATIONS: Operation[] = [
       secretFile: z.string().optional().describe(`The API key, exactly as the header should carry it, or the OAuth client secret. ${SECRET_FILE}`),
     },
     ['name', 'url'],
-    async (client, { name, url, auth, header, clientId, scope, secretFile }) => {
-      const existing = (await client.call('mcp:list')).find((server) => server.name === name)
+    async (client, { name, workspace, url, auth, header, clientId, scope, secretFile }) => {
+      const workspaceId = await scopeOf(client, workspace)
+      const existing = (await client.call('mcp:list')).find((server) => server.name === name && server.workspaceId === workspaceId)
       const type = auth ?? existing?.auth.type ?? 'none'
       const before = existing?.auth.type === type ? existing.auth : { type }
       const given = type === 'key' ? { header } : type === 'oauth' ? { clientId, scope } : {}
       const saved = await client.call('mcp:save', {
-        ...(existing && { id: existing.id }), name, url: url ?? existing?.url ?? '',
+        ...(existing && { id: existing.id }), name, workspaceId, url: url ?? existing?.url ?? '',
         auth: { ...before, ...Object.fromEntries(Object.entries(given).filter(([, value]) => value !== undefined)) },
         ...(secretFile !== undefined && { secret: client.readSecret(secretFile) }),
       })
@@ -361,21 +465,21 @@ export const OPERATIONS: Operation[] = [
       return { name, result: 'Saved', tools: tools.map((tool) => tool.name) }
     },
   ),
-  operation('connection load-tools', 'Loads a connection’s tools again. Bots only get tools that were loaded.', 'write', { name: z.string() }, ['name'], async (client, { name }) => {
-    const { id } = findNamed(await client.call('mcp:list'), name, 'connection')
+  operation('connection load-tools', 'Loads a connection’s tools again. Bots only get tools that were loaded.', 'write', { name: z.string(), workspace: OF_THING }, ['name'], async (client, { name, workspace }) => {
+    const { id } = findScoped(await client.call('mcp:list'), name, 'connection', await scopeOf(client, workspace))
     return (await client.call('mcp:loadTools', id)).tools.map((tool) => tool.name)
   }),
-  operation('connection sign-in', 'Opens the user’s browser so that they can sign in to a connection, and waits until they have.', 'write', { name: z.string() }, ['name'], async (client, { name }) => {
-    const { id } = findNamed(await client.call('mcp:list'), name, 'connection')
+  operation('connection sign-in', 'Opens the user’s browser so that they can sign in to a connection, and waits until they have.', 'write', { name: z.string(), workspace: OF_THING }, ['name'], async (client, { name, workspace }) => {
+    const { id } = findScoped(await client.call('mcp:list'), name, 'connection', await scopeOf(client, workspace))
     const { signedIn, tools } = await client.call('mcp:signIn', id)
     return { signedIn, tools: tools.map((tool) => tool.name) }
   }),
-  operation('connection sign-out', 'Forgets the sign-in of a connection.', 'write', { name: z.string() }, ['name'], async (client, { name }) => {
-    await client.call('mcp:signOut', findNamed(await client.call('mcp:list'), name, 'connection').id)
+  operation('connection sign-out', 'Forgets the sign-in of a connection.', 'write', { name: z.string(), workspace: OF_THING }, ['name'], async (client, { name, workspace }) => {
+    await client.call('mcp:signOut', findScoped(await client.call('mcp:list'), name, 'connection', await scopeOf(client, workspace)).id)
     return `Signed out of ${name}`
   }),
-  operation('connection delete', 'Deletes a connection and its key or sign-in.', 'destroy', { name: z.string() }, ['name'], async (client, { name }) => {
-    await client.call('mcp:delete', findNamed(await client.call('mcp:list'), name, 'connection').id)
+  operation('connection delete', 'Deletes a connection and its key or sign-in.', 'destroy', { name: z.string(), workspace: OF_THING }, ['name'], async (client, { name, workspace }) => {
+    await client.call('mcp:delete', findScoped(await client.call('mcp:list'), name, 'connection', await scopeOf(client, workspace)).id)
     return `Deleted ${name}`
   }),
 
@@ -391,21 +495,38 @@ function findNamed<T extends { id: string; name: string }>(items: T[], ref: stri
 }
 
 const findProvider = async (client: Client, ref: string) => findNamed(await client.call('providers:list'), ref, 'provider')
-const findBot = async (client: Client, ref: string): Promise<Bot> =>
-  findNamed((await client.call('bots:list')).map((bot) => ({ ...bot, name: bot.config.name })), ref, 'bot')
+async function findBot(client: Client, ref: string, workspace?: string): Promise<Bot> {
+  const only = workspace === undefined ? null : await scopeOf(client, workspace)
+  const bots = (await client.call('bots:list')).filter(({ workspaceId }) => only === null || workspaceId === only).map((bot) => ({ ...bot, name: bot.config.name }))
+  const found = findNamed(bots, ref, 'bot')
+  if (found.id !== ref && bots.filter(({ name }) => name === found.name).length > 1) throw new Error(`Several workspaces have a bot called ${found.name}. Say which workspace, or use the bot’s id`)
+  return found
+}
 
-/** Fills in the settings a document leaves out, so that a new bot needs only a name, a model and instructions. */
+/** The id of a workspace, or null for what all workspaces share. */
+const scopeOf = async (client: Client, workspace: string | undefined): Promise<string | null> =>
+  workspace === undefined ? null : findNamed(await client.call('workspaces:list'), workspace, 'workspace').id
+const scopeName = (workspaces: Workspace[], id: string | null) => (id === null ? '(shared)' : (workspaces.find((workspace) => workspace.id === id)?.name ?? id))
+
+/** Only looks where it was told to, so that a command cannot hit another project's secret by accident. */
+function findScoped<T extends { id: string; name: string; workspaceId: string | null }>(items: T[], ref: string, kind: string, workspaceId: string | null): T {
+  const found = items.find(({ id }) => id === ref) ?? items.find((item) => item.workspaceId === workspaceId && item.name === ref)
+  if (found) return found
+  if (items.some(({ name }) => name === ref)) throw new Error(`${workspaceId === null ? `There is no shared ${kind} called ${ref}, but a workspace has one. Say which workspace` : `That workspace has no ${kind} of its own called ${ref}`}`)
+  return findNamed(items.filter((item) => item.workspaceId === workspaceId), ref, kind)
+}
+
+/** Where a new bot goes. */
+async function homeFor(client: Client, workspace: string | undefined): Promise<string> {
+  const workspaces = await client.call('workspaces:list')
+  if (workspace !== undefined) return findNamed(workspaces, workspace, 'workspace').id
+  const [only, ...others] = workspaces
+  if (!only || others.length > 0) throw new Error(`Say which workspace the bot belongs to. There are: ${workspaces.map(({ name }) => name).join(', ')}`)
+  return only.id
+}
+
 function readBot(text: string, providers: Provider[]): BotConfig {
-  const given = z.record(z.string(), z.unknown()).safeParse(parse(text))
-  if (!given.success) throw new Error('This is not a bot. See `bot guide`')
-  const filled = Object.fromEntries(
-    Object.entries(defaultBot()).filter(([key]) => key !== 'model' && key !== 'routing').map(([key, value]) => {
-      const mine = given.data[key]
-      const isGroup = (item: unknown): item is object => typeof item === 'object' && item !== null && !Array.isArray(item)
-      return [key, mine === undefined ? value : isGroup(value) && isGroup(mine) ? { ...value, ...mine } : mine]
-    }),
-  )
-  const { config, missingProvider } = fromYaml(stringify({ ...given.data, ...filled }), providers)
+  const { config, missingProvider } = fromShortYaml(text, providers)
   if (missingProvider !== null) throw new Error(`There is no provider called “${missingProvider}”. There are: ${providers.map(({ name }) => name).join(', ') || 'none yet'}`)
   return config
 }

@@ -1,11 +1,14 @@
 import { useState } from 'react'
 import type { McpAuth, McpServer } from '../shared/mcp.ts'
 import { call } from './api.ts'
-import { ErrorNote, Field, useAction } from './ui.tsx'
+import { visibleIn, type Workspace } from '../shared/workspace.ts'
+import { ErrorNote, Field, ScopeField, ScopeTag, useAction } from './ui.tsx'
 
-type Props = { servers: McpServer[]; onChanged: () => Promise<void> }
+type Props = { servers: McpServer[]; workspace: Workspace; onChanged: () => Promise<void> }
 
-export function ConnectionsView({ servers, onChanged }: Props) {
+export function ConnectionsView({ servers: all, workspace, onChanged }: Props) {
+  const servers = all.filter(({ workspaceId }) => workspaceId === null || workspaceId === workspace.id)
+  const used = visibleIn(all, workspace.id)
   const [editing, setEditing] = useState<string | null>(null)
   const server = servers.find(({ id }) => id === editing) ?? null
   return (
@@ -15,7 +18,7 @@ export function ConnectionsView({ servers, onChanged }: Props) {
         {editing === null && <button onClick={() => setEditing('new')}>Add connection</button>}
       </header>
       {editing !== null ? (
-        <ConnectionForm key={editing} server={server} onSaved={setEditing} onClose={() => setEditing(null)} onChanged={onChanged} />
+        <ConnectionForm key={editing} server={server} workspace={workspace} onSaved={setEditing} onClose={() => setEditing(null)} onChanged={onChanged} />
       ) : servers.length === 0 ? (
         <p className="empty">Connect MCP servers to give bots tools such as issue trackers, documents, or calendars. Keys and sign-ins stay in Mithril and never reach a bot.</p>
       ) : (
@@ -25,6 +28,7 @@ export function ConnectionsView({ servers, onChanged }: Props) {
               <button onClick={() => setEditing(item.id)}>
                 <strong>{item.name}</strong>
                 <span className="clip hint">{item.url}</span>
+                <ScopeTag item={item} isUsed={used.includes(item)} workspace={workspace} />
                 <span className={item.tools.length > 0 ? 'hint' : 'warn'}>{stateOf(item)}</span>
               </button>
             </li>
@@ -43,20 +47,21 @@ const BLANK: Record<McpAuth['type'], McpAuth> = {
   none: { type: 'none' }, key: { type: 'key', header: 'Authorization' }, oauth: { type: 'oauth', clientId: '', scope: '' },
 }
 
-function ConnectionForm({ server, onSaved, onClose, onChanged }: { server: McpServer | null; onSaved: (id: string) => void; onClose: () => void; onChanged: () => Promise<void> }) {
+function ConnectionForm({ server, workspace, onSaved, onClose, onChanged }: { server: McpServer | null; workspace: Workspace; onSaved: (id: string) => void; onClose: () => void; onChanged: () => Promise<void> }) {
   const [name, setName] = useState(server?.name ?? '')
   const [url, setUrl] = useState(server?.url ?? '')
   const [auth, setAuth] = useState<McpAuth>(server?.auth ?? BLANK.none)
   const [secret, setSecret] = useState('')
+  const [workspaceId, setWorkspaceId] = useState(server ? server.workspaceId : workspace.id)
   const { busy, error, run: act } = useAction()
   const [signingIn, setSigningIn] = useState(false)
-  const changed = !server || url !== server.url || JSON.stringify(auth) !== JSON.stringify(server.auth) || secret !== ''
+  const changed = !server || workspaceId !== server.workspaceId || url !== server.url || JSON.stringify(auth) !== JSON.stringify(server.auth) || secret !== ''
 
   const connect = () =>
     act(async () => {
       let current = server
       if (changed) {
-        current = await call('mcp:save', { ...(server && { id: server.id }), name, url, auth, ...(secret && { secret }) })
+        current = await call('mcp:save', { ...(server && { id: server.id }), name, workspaceId, url, auth, ...(secret && { secret }) })
         setSecret('')
         await onChanged()
       }
@@ -84,6 +89,7 @@ function ConnectionForm({ server, onSaved, onClose, onChanged }: { server: McpSe
       <Field label="Name" hint="Short, since it becomes part of each tool’s name">
         <input placeholder="github" value={name} disabled={server !== null} onChange={(event) => setName(event.target.value)} />
       </Field>
+      <ScopeField value={workspaceId} workspace={workspace} onChange={setWorkspaceId} />
       <Field label="Address">
         <input placeholder="https://example.com/mcp" value={url} onChange={(event) => setUrl(event.target.value)} />
       </Field>

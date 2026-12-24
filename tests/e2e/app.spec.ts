@@ -1,7 +1,7 @@
 import { execFile, execFileSync, spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { once } from 'node:events'
-import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs'
+import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
@@ -584,4 +584,61 @@ test('the help page explains the command line and MCP, with commands that work',
   await expect(examples.getByRole('button', { name: 'Copied' })).toBeVisible()
   await page.getByRole('heading', { name: 'Use the command line' }).scrollIntoViewIfNeeded()
   await page.screenshot({ path: 'test-results/help-more.png' })
+})
+
+test('link a folder, review a change to a file, go back a version, and keep projects apart', async ({ launch }) => {
+  const { page, dataDir } = await launch([{ text: 'unused' }])
+  page.on('dialog', (dialog) => void dialog.accept())
+  const cli = cliIn(dataDir)
+  const folder = mkdtempSync(join(tmpdir(), 'mithril-bots-'))
+  const file = join(folder, 'tester.yaml')
+  try {
+    await cli('workspace', 'save', 'Personal', '--folder', folder)
+    expect(readFileSync(file, 'utf8')).toContain('name: Tester')
+
+    // Harmless changes arrive by themselves.
+    writeFileSync(file, `# Kept\n${readFileSync(file, 'utf8').replace(/^instructions: .*$/m, 'instructions: Written in the file')}`)
+    await page.getByRole('button', { name: 'Settings', exact: true }).click()
+    await expect(page.getByLabel('Instructions')).toHaveValue('Written in the file')
+
+    // More access waits.
+    writeFileSync(file, readFileSync(file, 'utf8').replace('allow: []', 'allow: [new.dev]'))
+    await page.getByRole('button', { name: '1 file needs you' }).click()
+    const card = page.getByRole('region', { name: 'tester.yaml' })
+    await expect(card).toContainText('May reach new sites: new.dev')
+    await page.screenshot({ path: 'test-results/folder-review.png' })
+    expect(await cli('folder', 'status')).toContain('May reach new sites: new.dev')
+    await card.getByRole('button', { name: 'Use the file' }).click()
+    await expect(page.getByText('1 bot matches its file.')).toBeVisible()
+
+    // Going back updates the file, and leaves the comment.
+    await page.getByRole('button', { name: 'Tester' }).click()
+    await page.getByRole('button', { name: 'History', exact: true }).click()
+    await expect(page.getByText('Current, from its file')).toBeVisible()
+    await page.locator('.list button').nth(1).click()
+    await expect(page.getByLabel('Changes')).toContainText('+ instructions: Written in the file')
+    await page.screenshot({ path: 'test-results/history.png' })
+    await page.getByRole('button', { name: 'Restore this version' }).click()
+    await expect(page.getByText('Current, restored')).toBeVisible()
+    await expect.poll(() => readFileSync(file, 'utf8')).not.toContain('new.dev')
+    expect(readFileSync(file, 'utf8')).toMatch(/^# Kept/)
+
+    // Another project starts empty, and a bot can move there.
+    await page.getByLabel('Workspace', { exact: true }).selectOption('New workspace…')
+    await page.getByLabel('Name').fill('Work')
+    await page.getByRole('button', { name: 'Create workspace' }).click()
+    await expect(page.getByRole('heading', { name: 'Work' })).toBeVisible()
+    await expect(page.getByRole('button', { name: 'Tester' })).toHaveCount(0)
+    await page.screenshot({ path: 'test-results/workspace.png' })
+    await page.getByLabel('Workspace', { exact: true }).selectOption('Personal')
+    await page.getByRole('button', { name: 'Settings', exact: true }).click()
+    await page.getByLabel('Move to another workspace').selectOption('Work')
+    await expect(page.getByRole('button', { name: 'Tester' })).toHaveCount(0)
+    await page.getByLabel('Workspace', { exact: true }).selectOption('Work')
+    await expect(page.getByRole('button', { name: 'Tester' })).toBeVisible()
+    expect(readdirSync(folder)).toEqual([])
+    expect(await cli('log', 'verify')).toContain('ok: true')
+  } finally {
+    rmSync(folder, { recursive: true, force: true })
+  }
 })

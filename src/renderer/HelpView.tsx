@@ -4,7 +4,7 @@ import { call } from './api.ts'
 import { ErrorNote, useAction } from './ui.tsx'
 
 /** Tools that decide things the user may want to keep to themselves. */
-const ASK_FIRST = JSON.stringify({ permissions: { ask: ['mcp__mithril__approval_decide', 'mcp__mithril__run_allow_site', 'mcp__mithril__bot_save'] } }, null, 2)
+const ASK_FIRST = JSON.stringify({ permissions: { ask: ['mcp__mithril__approval_decide', 'mcp__mithril__run_allow_site', 'mcp__mithril__bot_save', 'mcp__mithril__folder_resolve', 'mcp__mithril__workspace_save'] } }, null, 2)
 
 /** Quoted only when needed, so that the usual path stays easy to read. */
 const shellWord = (text: string) => (/^[\w/.@+-]+$/.test(text) ? text : `'${text.replaceAll("'", `'\\''`)}'`)

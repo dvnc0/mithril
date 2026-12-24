@@ -109,7 +109,7 @@ describe('bot files', () => {
 })
 
 test('handoffs need an existing bot, a unique name, and no way back', () => {
-  const bots = [workflowBot('A', 'B'), workflowBot('B', 'C'), workflowBot('C')].map((config, index): Bot => ({ id: String(index), config, updatedAt: '' }))
+  const bots = [workflowBot('A', 'B'), workflowBot('B', 'C'), workflowBot('C')].map((config, index): Bot => ({ workspaceId: 'w', id: String(index), config, updatedAt: '' }))
   expect(botProblems('2', workflowBot('C'), bots)).toEqual([])
   expect(botProblems('2', workflowBot('C', 'A'), bots).join()).toContain('back to this bot')
   expect(botProblems('2', workflowBot('C', 'C'), bots).join()).toContain('back to this bot')

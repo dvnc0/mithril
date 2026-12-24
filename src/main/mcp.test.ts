@@ -36,7 +36,7 @@ test('a server without sign-in lists its tools and answers calls', async () => {
   mock = await startMockMcp()
   const server = await hub.loadTools(await add({ type: 'none' }))
   expect(server.tools.map(({ name }) => name)).toEqual(['create_issue', 'fail'])
-  const session = await hub.connect('tracker')
+  const session = await hub.connect(server.id)
   expect(await session.call('create_issue', { title: 'Bug' })).toContain('Created **Bug**')
   await expect(session.call('fail', {})).rejects.toThrow('It broke')
   await session.close()
@@ -88,9 +88,9 @@ test('signing in uses the browser, survives an expired token, and is stored encr
   expect(mock.grants).toEqual(['authorization_code', 'refresh_token'])
   expect(opened).toHaveLength(1)
   expect(Buffer.from(store.getMcpSecrets(id).signIn ?? []).toString()).not.toContain('refresh-')
-  expect((await hub.secretsOf('tracker')).some((value) => value.startsWith('access-'))).toBe(true)
+  expect((await hub.secretsOf(id)).some((value) => value.startsWith('access-'))).toBe(true)
   expect(await hub.signOut(id)).toMatchObject({ signedIn: false })
-  await expect(hub.connect('tracker')).rejects.toThrow('Sign in to tracker')
+  await expect(hub.connect(id)).rejects.toThrow('Sign in to tracker')
 })
 
 test('an answer that does not belong to this sign-in is ignored', async () => {

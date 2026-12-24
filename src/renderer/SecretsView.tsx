@@ -1,9 +1,12 @@
 import { useState } from 'react'
 import type { Secret } from '../shared/secret.ts'
 import { call } from './api.ts'
-import { ErrorNote, Field, useAction } from './ui.tsx'
+import { visibleIn, type Workspace } from '../shared/workspace.ts'
+import { ErrorNote, Field, ScopeField, ScopeTag, useAction } from './ui.tsx'
 
-export function SecretsView({ secrets, onChanged }: { secrets: Secret[]; onChanged: () => Promise<void> }) {
+export function SecretsView({ secrets: all, workspace, onChanged }: { secrets: Secret[]; workspace: Workspace; onChanged: () => Promise<void> }) {
+  const secrets = all.filter(({ workspaceId }) => workspaceId === null || workspaceId === workspace.id)
+  const used = visibleIn(all, workspace.id)
   const [editing, setEditing] = useState<Secret | 'new' | null>(null)
   return (
     <>
@@ -12,7 +15,7 @@ export function SecretsView({ secrets, onChanged }: { secrets: Secret[]; onChang
         {editing === null && <button onClick={() => setEditing('new')}>Add secret</button>}
       </header>
       {editing !== null ? (
-        <SecretForm secret={editing === 'new' ? null : editing} onClose={() => setEditing(null)} onChanged={onChanged} />
+        <SecretForm secret={editing === 'new' ? null : editing} workspace={workspace} onClose={() => setEditing(null)} onChanged={onChanged} />
       ) : secrets.length === 0 ? (
         <p className="empty">Bots can use a secret without ever seeing it. The real value is added to requests on their way out, only for the sites you choose.</p>
       ) : (
@@ -22,6 +25,7 @@ export function SecretsView({ secrets, onChanged }: { secrets: Secret[]; onChang
               <button onClick={() => setEditing(secret)}>
                 <strong>{secret.name}</strong>
                 <span className="clip">{secret.hosts.join(', ')}</span>
+                <ScopeTag item={secret} isUsed={used.includes(secret)} workspace={workspace} />
               </button>
             </li>
           ))}
@@ -31,10 +35,11 @@ export function SecretsView({ secrets, onChanged }: { secrets: Secret[]; onChang
   )
 }
 
-function SecretForm({ secret, onClose, onChanged }: { secret: Secret | null; onClose: () => void; onChanged: () => Promise<void> }) {
+function SecretForm({ secret, workspace, onClose, onChanged }: { secret: Secret | null; workspace: Workspace; onClose: () => void; onChanged: () => Promise<void> }) {
   const [name, setName] = useState(secret?.name ?? '')
   const [hosts, setHosts] = useState(secret?.hosts.join('\n') ?? '')
   const [value, setValue] = useState('')
+  const [workspaceId, setWorkspaceId] = useState(secret ? secret.workspaceId : workspace.id)
   const { busy, error, run: act } = useAction()
   const finish = async (work: Promise<unknown>) => {
     await work
@@ -46,13 +51,14 @@ function SecretForm({ secret, onClose, onChanged }: { secret: Secret | null; onC
       className="form"
       onSubmit={(event) => {
         event.preventDefault()
-        const input = { ...(secret && { id: secret.id }), name, hosts: hosts.split(/[\s,]+/).filter(Boolean), ...(value && { value }) }
+        const input = { ...(secret && { id: secret.id }), name, workspaceId, hosts: hosts.split(/[\s,]+/).filter(Boolean), ...(value && { value }) }
         void act(() => finish(call('secrets:save', input)))
       }}
     >
       <Field label="Name" hint="Bots refer to it by this name, as an environment variable">
         <input placeholder="GITHUB_TOKEN" value={name} disabled={secret !== null} onChange={(event) => setName(event.target.value)} />
       </Field>
+      <ScopeField value={workspaceId} workspace={workspace} onChange={setWorkspaceId} />
       <Field label="Sites that may receive it" hint="One per line, like api.github.com. It is never sent anywhere else.">
         <textarea rows={3} value={hosts} onChange={(event) => setHosts(event.target.value)} />
       </Field>

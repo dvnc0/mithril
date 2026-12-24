@@ -9,6 +9,7 @@ import type { Provider } from '../shared/provider.ts'
 import { fromYaml } from '../shared/document.ts'
 import { describeSchedule } from '../shared/schedule.ts'
 import type { Secret } from '../shared/secret.ts'
+import { needsUser, visibleIn, type FolderStatus, type Workspace } from '../shared/workspace.ts'
 import { call, onDataChanged, onRunUpdate } from './api.ts'
 import { BotView, RunList, type ImportedBot } from './BotView.tsx'
 import { ConnectionsView } from './ConnectionsView.tsx'
@@ -17,13 +18,19 @@ import { Icon } from './Icon.tsx'
 import { ProvidersView } from './ProvidersView.tsx'
 import { RunView } from './RunView.tsx'
 import { SecretsView } from './SecretsView.tsx'
+import { WorkspaceView } from './WorkspaceView.tsx'
 import { ErrorNote, OpenRun, useAction } from './ui.tsx'
 
 type View =
-  | { page: 'bot'; id: string | null; imported?: ImportedBot } | { page: 'runs'; runId: string | null } | { page: 'providers' } | { page: 'secrets' } | { page: 'connections' } | { page: 'help' }
+  | { page: 'bot'; id: string | null; imported?: ImportedBot } | { page: 'runs'; runId: string | null } | { page: 'providers' } | { page: 'secrets' } | { page: 'connections' } | { page: 'help' } | { page: 'workspace'; id: string | null }
 
 export function App() {
-  const [bots, setBots] = useState<Bot[]>([])
+  const [allBots, setBots] = useState<Bot[]>([])
+  const [workspaces, setWorkspaces] = useState<Workspace[]>([])
+  const [folders, setFolders] = useState<FolderStatus[]>([])
+  const [chosen, setChosen] = useState(() => localStorage.getItem('workspace'))
+  const workspace = workspaces.find(({ id }) => id === chosen) ?? workspaces[0]
+  const bots = allBots.filter(({ workspaceId }) => workspaceId === workspace?.id)
   const [providers, setProviders] = useState<Provider[]>([])
   const [secrets, setSecrets] = useState<Secret[]>([])
   const [approvals, setApprovals] = useState<Approval[]>([])
@@ -33,9 +40,15 @@ export function App() {
   const [view, showView] = useState<View | null>(null)
   const dirty = useRef(false)
   const setView = (next: View) => {
-    if (dirty.current && !confirm('Leave without saving your changes?')) return
+    if (dirty.current && !confirm('Leave without saving your changes?')) return false
     dirty.current = false
     showView(next)
+    return true
+  }
+  const openWorkspace = (id: string, next?: View) => {
+    if (!setView(next ?? { page: 'bot', id: allBots.find((bot) => bot.workspaceId === id)?.id ?? null })) return
+    localStorage.setItem('workspace', id)
+    setChosen(id)
   }
   const { error, run: act } = useAction()
 
@@ -43,6 +56,11 @@ export function App() {
   const refreshProviders = useCallback(async () => setProviders(await call('providers:list')), [])
   const refreshSecrets = useCallback(async () => setSecrets(await call('secrets:list')), [])
   const refreshServers = useCallback(async () => setServers(await call('mcp:list')), [])
+  const refreshWorkspaces = useCallback(async () => {
+    const [list, statuses] = await Promise.all([call('workspaces:list'), call('folders:status')])
+    setWorkspaces(list)
+    setFolders(statuses)
+  }, [])
   const refreshStatus = useCallback(async () => setStatus(await call('system:status')), [])
 
   useEffect(() => {
@@ -59,26 +77,31 @@ export function App() {
       )
     })
     void act(async () => {
-      const [botList, providerList, runList, approvalList] = await Promise.all([
-        call('bots:list'), call('providers:list'), call('runs:list'), call('approvals:pending'), refreshSecrets(), refreshServers(),
+      const [botList, providerList, runList, approvalList, workspaceList] = await Promise.all([
+        call('bots:list'), call('providers:list'), call('runs:list'), call('approvals:pending'), call('workspaces:list'), refreshSecrets(), refreshServers(), refreshWorkspaces(),
       ])
       setApprovals(approvalList)
       setBots(botList)
       setProviders(providerList)
       setRuns(runList)
-      setView(providerList.length === 0 ? { page: 'providers' } : { page: 'bot', id: botList[0]?.id ?? null })
+      setView(providerList.length === 0 ? { page: 'providers' } : { page: 'bot', id: botList.find(({ workspaceId }) => workspaceId === (workspaceList.find(({ id }) => id === chosen) ?? workspaceList[0])?.id)?.id ?? null })
       await refreshStatus()
     })
     return unsubscribe
   }, [])
 
   useEffect(
-    () => onDataChanged(() => void act(async () => void (await Promise.all([refreshBots(), refreshProviders(), refreshSecrets(), refreshServers()])))),
+    () => onDataChanged(() => void act(async () => void (await Promise.all([refreshBots(), refreshProviders(), refreshSecrets(), refreshServers(), refreshWorkspaces()])))),
     [],
   )
 
   const activeBot = view?.page === 'bot' ? (bots.find((bot) => bot.id === view.id) ?? null) : null
   const ready = status !== null && status.docker.ok && status.imageReady
+
+  const isBusy = (id: string, state: Run['status']) => allBots.some((bot) => bot.workspaceId === id && runs.some((run) => run.botId === bot.id && run.status === state))
+  const waitingIn = (id: string) => folders.find(({ workspaceId }) => workspaceId === id)?.files.filter(needsUser).length ?? 0
+  const pending = workspace ? waitingIn(workspace.id) : 0
+  const folderProblem = folders.find(({ workspaceId }) => workspaceId === workspace?.id)?.problem
 
   return (
     <OpenRun value={(runId) => setView({ page: 'runs', runId })}>
@@ -88,6 +111,30 @@ export function App() {
           <img src={logo} alt="" />
           Mithril
         </div>
+        <div className="workspaces">
+          <select
+            aria-label="Workspace"
+            value={workspace?.id ?? ''}
+            onChange={(event) => (event.target.value === NEW_WORKSPACE ? void setView({ page: 'workspace', id: null }) : openWorkspace(event.target.value))}
+          >
+            {workspaces.map(({ id, name }) => (
+              <option key={id} value={id}>
+                {name}
+                {id !== workspace?.id && (isBusy(id, 'waiting') || waitingIn(id) > 0) ? ' (needs you)' : ''}
+              </option>
+            ))}
+            <option value={NEW_WORKSPACE}>New workspace…</option>
+          </select>
+          <button aria-label="Manage workspace" title="Manage workspace" aria-current={view?.page === 'workspace' ? 'page' : undefined} onClick={() => workspace && setView({ page: 'workspace', id: workspace.id })}>
+            <Icon name="settings" />
+          </button>
+          {workspaces.some(({ id }) => id !== workspace?.id && (isBusy(id, 'waiting') || waitingIn(id) > 0)) && <span className="dot dot-waiting" title="Another workspace needs you" />}
+        </div>
+        {workspace && (pending > 0 || folderProblem) && (
+          <button className="side-notice" onClick={() => setView({ page: 'workspace', id: workspace.id })}>
+            {folderProblem ? 'The folder has a problem' : `${pending} ${pending === 1 ? 'file needs' : 'files need'} you`}
+          </button>
+        )}
         <div className="side-head">
           <h2>Bots</h2>
           <span className="spacer" />
@@ -99,7 +146,7 @@ export function App() {
               onChange={(event) => {
                 const [file] = event.target.files ?? []
                 event.target.value = ''
-                if (file) void act(async () => setView({ page: 'bot', id: null, imported: fromYaml(await file.text(), providers) }))
+                if (file) void act(async () => void setView({ page: 'bot', id: null, imported: fromYaml(await file.text(), providers) }))
               }}
             />
           </label>
@@ -149,20 +196,39 @@ export function App() {
         {status && <SetupNotice status={status} onRefresh={refreshStatus} />}
         {view?.page === 'providers' && <ProvidersView providers={providers} onChanged={refreshProviders} />}
         {view?.page === 'help' && <HelpView />}
-        {view?.page === 'secrets' && <SecretsView secrets={secrets} onChanged={refreshSecrets} />}
-        {view?.page === 'connections' && <ConnectionsView servers={servers} onChanged={refreshServers} />}
+        {view?.page === 'secrets' && workspace && <SecretsView key={workspace.id} secrets={secrets} workspace={workspace} onChanged={refreshSecrets} />}
+        {view?.page === 'connections' && workspace && <ConnectionsView key={workspace.id} servers={servers} workspace={workspace} onChanged={refreshServers} />}
         {view?.page === 'runs' && (
           <HistoryView runs={runs} approvals={approvals} runId={view.runId} onOpen={(runId) => setView({ page: 'runs', runId })} />
         )}
-        {view?.page === 'bot' && (
+        {view?.page === 'workspace' && workspace && (
+          <WorkspaceView
+            key={view.id === null ? 'new' : JSON.stringify(workspaces.find(({ id }) => id === view.id))}
+            workspace={workspaces.find(({ id }) => id === view.id) ?? null}
+            status={folders.find(({ workspaceId }) => workspaceId === view.id) ?? null}
+            canDelete={workspaces.length > 1}
+            bots={bots}
+            secrets={visibleIn(secrets, workspace.id)}
+            servers={visibleIn(servers, workspace.id)}
+            onChanged={async () => void (await Promise.all([refreshWorkspaces(), refreshBots()]))}
+            onCreated={(id) => openWorkspace(id, { page: 'workspace', id })}
+            onDeleted={() => {
+              const next = workspaces.find(({ id }) => id !== view.id)
+              if (next) openWorkspace(next.id)
+            }}
+          />
+        )}
+        {view?.page === 'bot' && workspace && (
           <BotView
-            key={view.id ?? (view.imported ? `import ${importCount(view.imported)}` : 'new')}
+            key={view.id ?? `${workspace.id} ${view.imported ? `import ${importCount(view.imported)}` : 'new'}`}
+            workspace={workspace}
+            workspaces={workspaces}
             bot={activeBot}
             bots={bots}
             imported={view.imported ?? null}
             providers={providers}
-            secrets={secrets}
-            servers={servers}
+            secrets={visibleIn(secrets, workspace.id)}
+            servers={visibleIn(servers, workspace.id)}
             onDirty={(value) => (dirty.current = value)}
             approvals={approvals}
             runs={runs.filter((run) => run.botId === view.id)}
@@ -177,6 +243,7 @@ export function App() {
             onDeleted={() => {
               setView({ page: 'bot', id: null })
               void refreshBots()
+              void refreshWorkspaces()
             }}
           />
         )}
@@ -185,6 +252,8 @@ export function App() {
     </OpenRun>
   )
 }
+
+const NEW_WORKSPACE = '(new)'
 
 const imports = new WeakMap<ImportedBot, number>()
 let importsSeen = 0

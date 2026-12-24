@@ -434,3 +434,16 @@ test('code cannot be used to get round a list of allowed commands', () => {
   expect(BotConfig.safeParse(config).success).toBe(true)
   expect(BotConfig.safeParse({ ...config, commands: { only: ['git'], never: [] } }).error?.message).toContain('may only run certain commands')
 })
+
+test('a run finds bots and connections only in its own workspace', async () => {
+  const other = store.saveWorkspace(undefined, { name: 'Other', folder: null, review: 'risky', schedulesPaused: false }).id
+  store.saveBot(undefined, { ...defaultBot(providerId), name: 'Helper', model: { providerId, modelId: 'm' } }, { workspaceId: other })
+  const lost = runs.start(save('Caller', [{ id: 'go', type: 'handoff', bot: 'Helper', task: 'x' }], []), '')
+  await until(lost, 'failed')
+  expect(store.getRun(lost.id)?.reason).toContain('there is no bot called Helper')
+
+  store.setMcpTools(store.saveMcpServer(undefined, { name: 'tracker', workspaceId: other, url: 'https://t.dev', auth: { type: 'none' } }).id, [TOOL])
+  const refused = runs.start(save('T', [CALL], [], { connections: [{ server: 'tracker', tools: null }] }), '')
+  await until(refused, 'failed')
+  expect(toolCalls).toEqual([])
+})

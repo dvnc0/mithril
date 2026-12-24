@@ -20,9 +20,11 @@ export const SecretValue = z
 export const SecretInput = z.strictObject({
   id: z.string().optional(),
   name: SecretName,
+  /** Null shares it with every workspace. Omitted: keep it where it is. */
+  workspaceId: z.string().nullable().optional(),
   hosts: z.array(HostPattern).min(1, 'List at least one domain that may receive this secret').max(50),
   /** Omitted: keep the stored value. */
   value: SecretValue.optional(),
 })
 
-export type Secret = { id: string; name: string; hosts: string[] }
+export type Secret = { id: string; name: string; workspaceId: string | null; hosts: string[] }

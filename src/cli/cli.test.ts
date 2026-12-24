@@ -32,7 +32,8 @@ beforeEach(async () => {
   store.saveProvider(undefined, { name: 'Mock', baseUrl: 'https://x.test', api: 'chat', keyEnc: null })
   const handlers: Partial<Handlers> = {
     'bots:list': () => store.listBots(),
-    'bots:save': ({ id, config }) => store.saveBot(id, config),
+    'workspaces:list': () => store.listWorkspaces(),
+    'bots:save': ({ id, workspaceId, config }) => store.saveBot(id, config, { ...(workspaceId && { workspaceId }) }),
     'bots:delete': (id) => (store.deleteBot(id), null),
     'providers:list': () => store.listProviders(),
     'runs:list': () => store.listRuns(),

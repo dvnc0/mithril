@@ -380,6 +380,29 @@ Known limits:
 - The MCP server is written by hand, about 100 lines, to avoid another runtime dependency. A test drives it with the official client.
 - The CLI runs from source with Node's type stripping, so files it imports cannot use syntax such as parameter properties.
 
+### Workspaces, folders and history
+
+- **A workspace scopes names.** Handoffs, secrets and connections are looked up through the bot's workspace, both when it is saved
+  and when it runs, so a file pulled into one project cannot name another project's secret. Old databases get one workspace,
+  with secrets and connections shared.
+- **The database is what runs.** Files are compared with it and with what both were when they last agreed, so a change on one
+  side goes to the other, and a change on both is a conflict. Files go through the same checks as any save.
+- **Changes that add access wait.** `src/shared/review.ts` has one check per setting, and the compiler requires one for each new
+  setting. In a workflow with approvals, any change to approvals, conditions, loops or connections between steps waits.
+- **The review setting is not in the folder,** so a commit cannot turn it off. A decision names the content it was made about and
+  fails if the file has changed since.
+- **Links are refused** and writing replaces the name rather than following it, because a repository can contain links to anywhere.
+- **Mithril looks every 1.5 seconds** instead of using file events, which are lost when git replaces the folder. It waits until files
+  have been still for a moment, so it does not read one that is half written.
+- **Mithril never runs git,** so hooks and settings in a repository cannot run anything.
+- **History comes from the audit log,** which already had every saved version.
+
+Known limits:
+
+- A change that adds no access applies without review by default, and can still misuse the access the bot has.
+- Two people who link the same repository both run its schedules.
+- Dragging steps on the canvas changes their positions in the file.
+
 ## Risks
 
 | Risk | Mitigation |
@@ -390,6 +413,7 @@ Known limits:
 | A misled bot can store misleading memories that affect later runs | Memory grants no access; policies still apply; the user can delete entries |
 | A connected tool's description or answer can mislead a bot | Calls ask first by default; tools are chosen per bot; other policies still apply |
 | A bot can leak data to a domain it is allowed to use | Narrow allowlists and audit; cannot be fully prevented |
+| Someone who can change a linked folder can change its bots | Added access waits for review; a workspace can review everything |
 | Clients that pin certificates or need UDP will fail | Documented; such hosts work only without secret injection, and UDP is unsupported |
 | Strands API changes | Exact pin, and all use confined to `src/worker` |
 

@@ -35,10 +35,8 @@ export class McpHub {
 
   constructor(private readonly deps: Deps) {}
 
-  async connect(name: string): Promise<McpSession> {
-    const server = this.deps.store.listMcpServers().find((other) => other.name === name)
-    if (!server) throw new Error(`There is no connection called ${name}`)
-    const client = await this.open(server, null)
+  async connect(id: string): Promise<McpSession> {
+    const client = await this.open(this.server(id), null)
     return {
       call: async (tool, input) => {
         const result = await client.callTool({ name: tool, arguments: input }, { timeout: CALL_MS })
@@ -51,8 +49,8 @@ export class McpHub {
   }
 
   /** Everything that must stay out of logs and away from bots. */
-  async secretsOf(name: string): Promise<string[]> {
-    const server = this.deps.store.listMcpServers().find((other) => other.name === name)
+  async secretsOf(id: string): Promise<string[]> {
+    const server = this.deps.store.listMcpServers().find((other) => other.id === id)
     if (!server) return []
     const { tokens, client } = await this.signInOf(server.id)
     const secret = await this.secretOf(server.id)

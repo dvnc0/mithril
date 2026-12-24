@@ -11,6 +11,7 @@ further, and everything it does is logged.
 ![Building a workflow](docs/builder.png)
 
 - [Getting started](#getting-started)
+- [Workspaces](#workspaces)
 - [Agents and workflows](#agents-and-workflows)
 - [Workflow steps](#workflow-steps)
 - [Bot settings](#bot-settings)
@@ -20,6 +21,7 @@ further, and everything it does is logged.
 - [Running a bot](#running-a-bot)
 - [Command line and AI assistants](#command-line-and-ai-assistants)
 - [Bots as YAML](#bots-as-yaml)
+- [Bots in a git repository](#bots-in-a-git-repository)
 - [Safety](#safety)
 - [Development](#development)
 - [License](#license)
@@ -46,6 +48,17 @@ Then, in the app:
 1. **Add a provider** on the Providers page, with its API key.
 2. **Create a bot** with **New**. Give it a name, choose a model, and write its instructions.
 3. **Give it a task** on the Run tab and press **Start run**, or Ctrl+Enter.
+
+## Workspaces
+
+A workspace holds the bots of one project. Switch between them at the top of the sidebar.
+
+- Bots hand work only to bots in the same workspace, and names only have to be unique inside it.
+- A secret or connection belongs to one workspace or to all. If both exist under one name, a workspace's bots use its own.
+- A workspace can keep its bots in a folder, and can pause all its schedules.
+
+Providers are shared by all workspaces. To move a bot, use **Move to…** in its settings. Bots that hand work to each other
+move together.
 
 ## Agents and workflows
 
@@ -203,7 +216,8 @@ Servers that run as a local command are not supported yet. A bot's allowed sites
 - **Open computer** uses the bot's computer between runs, to sign in to a site or look around. While you have control you
   can open its browser, its files or a terminal.
 
-The Memory tab shows what the bot remembers between runs, and lets you delete it.
+The Memory tab shows what the bot remembers between runs, and lets you delete it. The History tab shows what each save of
+the bot changed, and can restore an earlier version.
 
 Run history has every run, with its commands, model calls, costs, network requests and your decisions. **Export log**
 saves one run, and **Verify log** checks that no entry has been changed.
@@ -236,7 +250,7 @@ Then ask it for what you want, such as "build a Mithril bot that sums up my open
 - Values of secrets and API keys are read from a file, or piped in with `-`, so they stay out of chats and command history:
   `mithril secret save GITHUB_TOKEN --hosts api.github.com --value-file -`
 - An assistant can also approve what a bot asks for, and change what a bot may do. To keep those decisions to yourself, have
-  your assistant ask before it uses `approval_decide`, `run_allow_site` and `bot_save`. In Claude Code, add
+  your assistant ask before it uses `approval_decide`, `run_allow_site`, `bot_save`, `folder_resolve` and `workspace_save`. In Claude Code, add
   `mcp__mithril__approval_decide` and the others to `permissions.ask` in its settings.
 - Only your own user account can reach the app this way. Bots cannot.
 
@@ -274,6 +288,31 @@ workflow:
 ```
 
 `provider` is the name of a provider in your copy of Mithril.
+
+## Bots in a git repository
+
+Link a workspace to a folder, such as `my-repo/bots`, with the button next to the workspace switcher or with
+`mithril workspace save Personal --folder my-repo/bots`. Each bot is then a YAML file in it, and changes go both ways:
+
+- Saving a bot updates its file. Your comments stay, and so do settings you left out.
+- Editing a file, pulling, or switching branches updates the bot within a few seconds.
+- Mithril never runs git. Commit, pull and push with your usual tools.
+
+A change waits for you if it would give a bot more access: new sites, secrets, connections, models or handoffs, looser
+rules or limits, another schedule, or different approval steps. Other changes, such as new instructions or a new command in
+a step, apply right away. **If you do not trust everyone who can change the files, set the workspace to always wait for
+you.** New bots always wait.
+
+| What happened | What Mithril does |
+|---|---|
+| The file is broken or has merge conflicts | The bot keeps its last good settings, and you see the error |
+| Both the bot and the file changed | You see the differences and choose one |
+| The file is gone, for example on another branch | The bot stays, with its memory and computer |
+| A provider, secret or connection is missing here | The change waits and says what to add |
+| You delete a bot in Mithril | Its file is deleted too, unless the file has changes Mithril has not used |
+
+Only `.yaml` and `.yml` files directly in the folder count, and links are refused. A file needs just `name` and `model`.
+`mithril folder status` shows what is waiting, and `mithril folder resolve` settles it.
 
 ## Safety
 
