@@ -5,8 +5,8 @@ import { ApprovalSubject, type Approval } from './policy.ts'
 export const RunStatus = z.enum(['running', 'waiting', 'completed', 'stopped', 'limit', 'failed', 'interrupted'])
 export type RunStatus = z.infer<typeof RunStatus>
 
-/** Who asked for something: the user in the window, a schedule, another bot, or a program using the CLI or MCP server. */
-export const Source = z.enum(['user', 'schedule', 'handoff', 'computer', 'cli', 'mcp'])
+/** Who asked for something: the user in the window or by a message from elsewhere, a schedule, another bot, or a program using the CLI or MCP server. */
+export const Source = z.enum(['user', 'schedule', 'handoff', 'computer', 'cli', 'mcp', 'remote'])
 export type Source = z.infer<typeof Source>
 
 const Usage = z.object({ inputTokens: z.number(), outputTokens: z.number(), totalTokens: z.number() })

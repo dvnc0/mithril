@@ -17,6 +17,7 @@ export function NoticeFields({ workspaceId, servers }: { workspaceId: string; se
   const [settings, setSettings] = useState<NoticeSettings | null>(null)
   const [loaded, setLoaded] = useState(false)
   const [note, setNote] = useState('')
+  const [found, setFound] = useState<string | null>(null)
   const { busy, error, run: act } = useAction()
   useEffect(
     () =>
@@ -30,6 +31,7 @@ export function NoticeFields({ workspaceId, servers }: { workspaceId: string; se
   )
   const change = (next: NoticeSettings | null) => {
     setNote('')
+    setFound(null)
     setSettings(next)
   }
   const changed = JSON.stringify(settings) !== JSON.stringify(saved)
@@ -56,7 +58,7 @@ export function NoticeFields({ workspaceId, servers }: { workspaceId: string; se
               value={settings?.via.type ?? 'off'}
               onChange={(event) => {
                 const type = event.target.value
-                change(type === 'tool' || type === 'web' ? { on: settings?.on ?? ['needs', 'failed'], via: START[type] } : null)
+                change(type === 'tool' || type === 'web' ? { on: settings?.on ?? ['needs', 'failed'], via: START[type], answers: null } : null)
               }}
             >
               <option value="off">Off</option>
@@ -83,6 +85,33 @@ export function NoticeFields({ workspaceId, servers }: { workspaceId: string; se
               <p className="hint">
                 <code>{'{{message}}'}</code> stands for the whole text. <code>{'{{title}}'}</code>, <code>{'{{details}}'}</code>, <code>{'{{bot}}'}</code> and <code>{'{{workspace}}'}</code> give parts of it.
               </p>
+              <Field
+                label="Let me answer from there"
+                hint={settings.answers ? undefined : 'Mithril looks for your answers while a bot waits. Anyone who can write there could then approve what a bot asks for.'}
+              >
+                <select
+                  value={settings.answers?.type ?? 'off'}
+                  onChange={(event) => {
+                    const type = event.target.value
+                    const connection = settings.via.type === 'tool' ? settings.via.connection : ''
+                    change({ ...settings, answers: type === 'tool' ? { type, connection, tool: '', input: {} } : type === 'web' ? { type, method: 'GET', url: '', headers: {}, body: '' } : null })
+                  }}
+                >
+                  <option value="off">No, only in Mithril</option>
+                  <option value="tool">Yes, read them with a connection</option>
+                  <option value="web">Yes, read them with a web request</option>
+                </select>
+              </Field>
+              {settings.answers && (
+                <div className="nested stack" role="group" aria-label="Where to read answers">
+                  <p className="warn">Anyone who can write there can approve what a bot asks for, so use a private place that no bot can reach.</p>
+                  <p className="hint">
+                    Each request comes with a code that works once, for a day. Write <strong>yes CODE</strong> or <strong>no CODE</strong>. For a question, write <strong>answer CODE</strong> and your words.
+                    Mithril looks about every 20 seconds, so choose a tool that only reads, such as one that lists the latest messages of a channel. Replies in threads may not be in that list.
+                  </p>
+                  <ViaFields key={settings.answers.type} reading like={settings.via} via={settings.answers} servers={servers} onChange={(answers) => change({ ...settings, answers })} />
+                </div>
+              )}
             </>
           )}
           <ErrorNote message={error} />
@@ -105,15 +134,36 @@ export function NoticeFields({ workspaceId, servers }: { workspaceId: string; se
                 Send a test
               </button>
             )}
+            {saved?.answers && (
+              <button type="button" disabled={busy || changed} onClick={() => void act(async () => setFound(await call('notices:read', workspaceId)))}>
+                Read answers now
+              </button>
+            )}
             <span role="status" className="hint">{note}</span>
           </div>
+          {found !== null && (
+            <div>
+              <p className="hint">This is the start of what Mithril finds there. Your latest messages should be in it.</p>
+              <pre className="diff" aria-label="Found">{found || '(nothing)'}</pre>
+            </div>
+          )}
         </div>
       </fieldset>
     </form>
   )
 }
 
-function ViaFields({ via, servers, onChange }: { via: NoticeVia; servers: McpServer[]; onChange: (via: NoticeVia) => void }) {
+type ViaProps = {
+  via: NoticeVia
+  servers: McpServer[]
+  /** Looks for answers instead of sending a message. */
+  reading?: boolean
+  /** How messages are sent, to start from the same channel. */
+  like?: NoticeVia
+  onChange: (via: NoticeVia) => void
+}
+
+function ViaFields({ via, servers, reading = false, like, onChange }: ViaProps) {
   if (via.type === 'web') {
     return (
       <>
@@ -125,8 +175,11 @@ function ViaFields({ via, servers, onChange }: { via: NoticeVia; servers: McpSer
               ))}
             </select>
           </Field>
-          <Field label="Address" hint="If part of it is private, as with Slack and Discord webhooks, save that part as a secret and write {{secrets.NAME}}.">
-            <input value={via.url} placeholder="https://ntfy.sh/my-private-topic" onChange={(event) => onChange({ ...via, url: event.target.value })} />
+          <Field
+            label="Address"
+            hint={reading ? 'For ntfy, add /json?poll=1&since=2h to the address of your topic.' : 'If part of it is private, as with Slack and Discord webhooks, save that part as a secret and write {{secrets.NAME}}.'}
+          >
+            <input value={via.url} placeholder={reading ? 'https://ntfy.sh/my-private-topic/json?poll=1&since=2h' : 'https://ntfy.sh/my-private-topic'} onChange={(event) => onChange({ ...via, url: event.target.value })} />
           </Field>
         </div>
         <PairsField label="Headers" hint="One per line, like Authorization: Bearer {{secrets.NTFY_TOKEN}}" separator=":" pairs={via.headers} onChange={(headers) => onChange({ ...via, headers })} />
@@ -158,7 +211,7 @@ function ViaFields({ via, servers, onChange }: { via: NoticeVia; servers: McpSer
             value={via.tool}
             onChange={(event) => {
               const chosen = server?.tools.find(({ name }) => name === event.target.value)
-              onChange({ ...via, tool: event.target.value, input: chosen ? firstInput(chosen) : {} })
+              onChange({ ...via, tool: event.target.value, input: !chosen ? {} : reading ? sameInput(chosen, like) : firstInput(chosen) })
             }}
           >
             <option value="">Choose…</option>
@@ -184,6 +237,12 @@ function ViaFields({ via, servers, onChange }: { via: NoticeVia; servers: McpSer
         ))}
     </>
   )
+}
+
+/** Takes over what does not depend on the message, such as the channel. */
+function sameInput(tool: McpTool, like: NoticeVia | undefined): Record<string, string> {
+  const names = inputFields(tool).map(({ name }) => name)
+  return Object.fromEntries(Object.entries(like?.type === 'tool' ? like.input : {}).filter(([name, value]) => names.includes(name) && !value.includes('{{')))
 }
 
 /** Guesses where the message goes, so that often only the channel is left to fill in. */

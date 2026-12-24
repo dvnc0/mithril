@@ -26,7 +26,7 @@ export async function startControl({ dataDir, dispatch, store, onRecord, onChang
   const answer = async (request: IncomingMessage): Promise<IpcResult<unknown>> => {
     const channel = (request.url ?? '').slice(1) as Channel
     if (request.method !== 'POST' || !Object.hasOwn(IPC_INPUTS, channel) || !isControlChannel(channel)) return { ok: false, error: `Unknown request ${channel}` }
-    const source = Source.exclude(['user', 'schedule', 'handoff', 'computer']).safeParse(request.headers['x-mithril-client'])
+    const source = Source.extract(['cli', 'mcp']).safeParse(request.headers['x-mithril-client'])
     if (!source.success) return { ok: false, error: 'Unknown client' }
     const body = await readBody(request)
     // A body of `null` stands for no input.

@@ -40,13 +40,25 @@ export const NoticeVia = z.discriminatedUnion('type', [ViaTool, ViaWeb])
 export type NoticeVia = z.infer<typeof NoticeVia>
 
 export const NoticeSettings = z
-  .strictObject({ on: z.array(NoticeKind).min(1, 'Choose at least one thing to hear about'), via: NoticeVia })
-  .superRefine(({ via }, context) => {
-    const problem = viaProblem(via)
+  .strictObject({
+    on: z.array(NoticeKind).min(1, 'Choose at least one thing to hear about'),
+    via: NoticeVia,
+    /** Where to look for the user's answers. Null: they are given in Mithril only. */
+    answers: NoticeVia.nullable().default(null),
+  })
+  .superRefine(({ on, via, answers }, context) => {
+    const problem = viaProblem(via) ?? (answers && answersProblem(on, via, answers))
     if (problem) context.addIssue({ code: 'custom', path: ['via'], message: problem })
   })
 /** How the bots of a workspace reach the user away from this computer. */
 export type NoticeSettings = z.infer<typeof NoticeSettings>
+
+function answersProblem(on: NoticeKind[], via: NoticeVia, answers: NoticeVia): string | null {
+  if (!on.includes('needs')) return 'To answer from elsewhere, also choose to hear when a bot needs an answer'
+  if (!templatesOf(via).flatMap(templateReferences).some((name) => name === 'message' || name === 'details')) return 'The text has to include {{message}} or {{details}}, which hold the codes for answering'
+  if (templatesOf(answers).flatMap(templateReferences).some((name) => !name.startsWith('secrets.'))) return 'Looking for answers cannot use parts of a message'
+  return viaProblem(answers)
+}
 
 const templatesOf = (via: NoticeVia) => (via.type === 'tool' ? Object.values(via.input) : [via.url, ...Object.values(via.headers), via.body])
 export const secretsIn = (via: NoticeVia) => [...new Set(templatesOf(via).flatMap(templateReferences).flatMap((name) => (name.startsWith('secrets.') ? [name.slice(8)] : [])))]
@@ -105,7 +117,7 @@ export function makeNotice(bot: string, workspace: string, title: string, detail
   return { bot, workspace, title, details: text, message: text ? `${title}\n${text}` : title }
 }
 
-const ASKS: Record<ApprovalSubject['kind'], string> = { tool: 'Wants to run: ', network: 'Wants ', secret: 'Wants permission for ', step: '', question: '' }
+export const ASKS: Record<ApprovalSubject['kind'], string> = { tool: 'Wants to run: ', network: 'Wants ', secret: 'Wants permission for ', step: '', question: '' }
 export const describeAsks = (subjects: ApprovalSubject[]) => subjects.map((subject) => `${ASKS[subject.kind]}${describeSubject(subject)}`).join('\n')
 
 /** What an ended run is worth telling about, if anything. The user knows about runs they stopped. */

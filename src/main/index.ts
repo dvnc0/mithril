@@ -24,7 +24,9 @@ import { RunManager, type SpawnWorker } from './runs.ts'
 import { McpHub } from './mcp.ts'
 import { autostartFile, BACKGROUND_FLAG, setStartAtLogin, startsAtLogin } from './autostart.ts'
 import { Planned, Scheduler } from './scheduler.ts'
+import { rivalOf, RemoteAnswers } from './answers.ts'
 import { Notices } from './notices.ts'
+import { Reach } from './reach.ts'
 import { Store } from './store.ts'
 import { decryptSecret, encryptSecret, vaultProblem } from './vault.ts'
 
@@ -164,10 +166,20 @@ async function main(): Promise<void> {
   const send = (channel: 'run:update' | 'data:changed', ...args: unknown[]) => {
     if (window && !window.isDestroyed()) window.webContents.send(channel, ...args)
   }
+  const reach = new Reach({ store, mcp, decrypt: decryptSecret })
+  const answers = new RemoteAnswers({
+    store,
+    reach,
+    decide: async (id, approved, answer) => {
+      await cleanup
+      runs.decide(id, approved, answer, 'remote')
+    },
+    onProblem: notify,
+  })
   const notices = new Notices({
     store,
-    mcp,
-    decrypt: decryptSecret,
+    reach,
+    ask: (workspaceId, settings, approvals) => answers.ask(workspaceId, settings, approvals),
     willRetry: (runId) => scheduler.willRetry(runId),
     onRecord: (record) => send('run:update', { type: 'record', record }),
     onProblem: notify,
@@ -230,6 +242,7 @@ async function main(): Promise<void> {
     .catch((error: unknown) => console.error('Could not clean up old containers:', errorMessage(error)))
     .then(() => runs.resumeWaiting())
   void cleanup.then(() => scheduler.run())
+  answers.run()
 
   const loginFile = autostartFile()
   const answer = createDispatch({
@@ -263,7 +276,18 @@ async function main(): Promise<void> {
       return canceled ? null : (filePaths[0] ?? null)
     },
     'notices:get': (id) => notices.get(id),
-    'notices:save': ({ workspaceId, settings }) => notices.save(workspaceId, settings),
+    'notices:save': ({ workspaceId, settings }) => {
+      const rival = settings && rivalOf(store, workspaceId, settings)
+      if (rival) throw new Error(`${rival} can use the same place, so it could answer for you. Take that away from the bot, or answer somewhere no bot can reach`)
+      const saved = notices.save(workspaceId, settings)
+      answers.forget(workspaceId)
+      return saved
+    },
+    'notices:read': async (id) => {
+      const found = await answers.read(id)
+      await answers.look()
+      return found.slice(0, 2000)
+    },
     'notices:test': async (id) => {
       await notices.test(id)
       return null
@@ -532,7 +556,7 @@ async function main(): Promise<void> {
     event.preventDefault()
     scheduler.stop()
     control?.close()
-    void Promise.allSettled([runs.stopAll(), folders.stop(), notices.stop()]).finally(() => {
+    void Promise.allSettled([runs.stopAll(), folders.stop(), notices.stop(), answers.stop()]).finally(() => {
       readyToQuit = true
       store.close()
       rmSync(egressRoot, { recursive: true, force: true })
