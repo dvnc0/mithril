@@ -422,6 +422,27 @@ Known limits:
 - Requests of one run are gathered for three seconds. Failures that will be tried again, handed-off runs, and runs the user
   stopped are not reported.
 
+### Answers from elsewhere
+
+- Off by default, set for each workspace. The main process looks for answers itself, so no port is opened: every 20 seconds
+  while a request is pending, and every 2 minutes once an hour has passed since the last one.
+- **Each request has a random code** of 6 characters that works once, for 24 hours, and survives a restart. New settings make
+  old codes useless. Codes are left out of the log.
+- **Mithril reads its own messages back**, so they must never count as an answer. Codes are shown in brackets, before the
+  request, and an answer needs the word directly before a code without brackets. A message that would still match is sent
+  without codes. If both yes and no are found, no wins.
+- **What is approved was shown in full.** Longer requests get no code.
+- **No bot may be able to answer.** Answering is refused while any bot of any workspace, or a run that is still going, has a
+  connection to the same server or a secret for the same site. This is checked when saving, when asking, and again before
+  acting on an answer. All bots count, because one misled bot could approve another's request.
+- Decisions are logged as made by a message.
+
+Known limits:
+
+- Mithril cannot tell who wrote an answer. Whoever can write there can approve.
+- A bot could still get there in a way Mithril cannot see, such as a website sign-in in its browser, or a public topic whose
+  address it was given.
+
 ## Risks
 
 | Risk | Mitigation |

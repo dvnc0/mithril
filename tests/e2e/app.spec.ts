@@ -780,3 +780,58 @@ test('messages about bots reach the user through a web request', async ({ launch
     site.close()
   }
 })
+
+test('answer a bot from elsewhere with the code in its message', async ({ launch }) => {
+  // Keeps messages and gives them back as lines of JSON, like ntfy.
+  const messages: string[] = []
+  const site = createServer((request, response) => {
+    let body = ''
+    request.on('data', (data) => (body += String(data)))
+    request.on('end', () => {
+      if (request.method === 'POST') messages.push(body)
+      response.end(messages.map((message) => `${JSON.stringify({ event: 'message', message })}\n`).join(''))
+    })
+  })
+  await new Promise<void>((resolve) => site.listen(0, '127.0.0.1', resolve))
+  const topic = `http://127.0.0.1:${(site.address() as AddressInfo).port}/topic`
+  try {
+    const { page, dataDir } = await launch([{ command: 'echo "ran on $(hostname)"' }, { text: 'All done here.' }])
+    const cli = cliIn(dataDir)
+    await page.getByRole('button', { name: 'Settings', exact: true }).click()
+    await page.getByLabel('Shell commands').selectOption('ask')
+    await page.getByRole('button', { name: 'Save changes' }).click()
+    await expect(page.getByText('Saved', { exact: true })).toBeVisible()
+
+    await page.getByRole('button', { name: 'Manage workspace' }).click()
+    await page.getByLabel('Send through').selectOption('web')
+    await page.getByLabel('Address').fill(topic)
+    await page.getByLabel('Let me answer from there').selectOption('web')
+    await page.getByRole('group', { name: 'Where to read answers' }).getByLabel('Address').fill(`${topic}/json?poll=1`)
+    await page.getByRole('button', { name: 'Save notifications' }).click()
+    await page.getByRole('button', { name: 'Send a test' }).click()
+    await expect(page.getByText('Test sent')).toBeVisible()
+    await page.getByRole('button', { name: 'Read answers now' }).click()
+    await expect(page.getByLabel('Found')).toContainText('Test from Mithril')
+    await page.getByLabel('Let me answer from there').scrollIntoViewIfNeeded()
+    await page.screenshot({ path: 'test-results/answers.png' })
+
+    await page.getByRole('button', { name: 'Tester' }).click()
+    await page.getByLabel('Task').fill('Work')
+    await page.getByRole('button', { name: 'Start run' }).click()
+    await expect(page.getByText('Run this command?')).toBeVisible()
+    await expect.poll(() => messages.at(-1)).toMatch(/\[\w{6}\] Wants to run: echo/)
+    const code = /\[(\w{6})\]/.exec(messages.at(-1) ?? '')?.[1] ?? ''
+    await cli('notify', 'read', 'Personal')
+    await expect(page.getByText('Run this command?')).toBeVisible()
+
+    messages.push(`Yes ${code.toLowerCase()}`)
+    await cli('notify', 'read', 'Personal')
+    await expect(page.getByText(/Your message approved/)).toBeVisible()
+    await expect(page.getByText('All done here.')).toBeVisible()
+    await page.screenshot({ path: 'test-results/answered.png' })
+    await expect(page.locator('body')).not.toContainText(code)
+  } finally {
+    site.closeAllConnections()
+    site.close()
+  }
+})

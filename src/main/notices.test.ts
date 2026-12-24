@@ -1,17 +1,24 @@
 import { createServer, type IncomingHttpHeaders } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { afterEach, beforeEach, expect, test } from 'vitest'
+import type { Approval } from '../shared/policy.ts'
 import { startMockMcp } from '../../tests/mock-mcp.ts'
 import { BotConfig, defaultBot } from '../shared/bot.ts'
 import type { RunStatus } from '../shared/events.ts'
-import { makeNotice, NoticeSettings, webRequest, type NoticeKind, type NoticeVia } from '../shared/notice.ts'
+import { describeAsks, makeNotice, NoticeSettings, webRequest, type NoticeKind, type NoticeVia } from '../shared/notice.ts'
 import { checkUnused, placeFor } from './checks.ts'
 import { McpHub } from './mcp.ts'
 import { Notices } from './notices.ts'
+import { Reach } from './reach.ts'
 import { Store } from './store.ts'
 
 const vault = { encrypt: async (value: string) => Buffer.from(value), decrypt: async (value: Uint8Array) => Buffer.from(value).toString() }
 const TOKEN = 'canary-token-123'
+
+const plainAsk = (_id: string, _settings: NoticeSettings, approvals: Approval[]) => {
+  const text = describeAsks(approvals.map(({ subject }) => subject))
+  return { text, logged: text }
+}
 
 let store: Store
 let home: string
@@ -45,7 +52,7 @@ beforeEach(async () => {
   retrying = false
   const mcp = new McpHub({ store, vault, openBrowser: async () => {} })
   notices = new Notices({
-    store, mcp, decrypt: vault.decrypt, willRetry: () => retrying, onRecord: () => {}, onProblem: (title, body) => problems.push(`${title}: ${body}`), gatherMs: 20, retryMs: 5,
+    store, reach: new Reach({ store, mcp, decrypt: vault.decrypt }), ask: plainAsk, willRetry: () => retrying, onRecord: () => {}, onProblem: (title, body) => problems.push(`${title}: ${body}`), gatherMs: 20, retryMs: 5,
   })
 })
 afterEach(async () => {
@@ -192,7 +199,7 @@ test('a connection’s tool can carry the message, and its key stays out of erro
 
     const careless = async () => Promise.reject(new Error(`bad key ${TOKEN}`))
     const strict = new Notices({
-      store, mcp: { connect: careless, secretsOf: async () => [TOKEN] }, decrypt: vault.decrypt, willRetry: () => false, onRecord: () => {}, onProblem: () => {},
+      store, reach: new Reach({ store, mcp: { connect: careless, secretsOf: async () => [TOKEN] }, decrypt: vault.decrypt }), ask: plainAsk, willRetry: () => false, onRecord: () => {}, onProblem: () => {},
     })
     await expect(strict.test(home)).rejects.toThrow('bad key [redacted]')
   } finally {

@@ -28,9 +28,9 @@ const namesUsed = (config: BotConfig, kind: Kind) => (kind === 'secrets' ? confi
 
 /** The same for a workspace's notifications. */
 function namesNotified(store: Store, workspaceId: string, kind: Kind): string[] {
-  const via = noticesOf(store, workspaceId)?.via
-  if (!via) return []
-  return kind === 'secrets' ? secretsIn(via) : via.type === 'tool' ? [via.connection] : []
+  const settings = noticesOf(store, workspaceId)
+  const places = [settings?.via, settings?.answers].filter((place) => place != null)
+  return places.flatMap((place) => (kind === 'secrets' ? secretsIn(place) : place.type === 'tool' ? [place.connection] : []))
 }
 
 /** Throws if something still needs this secret or connection. */

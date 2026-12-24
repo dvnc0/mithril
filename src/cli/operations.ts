@@ -115,21 +115,31 @@ export const OPERATIONS: Operation[] = [
       method: z.enum(['GET', 'POST', 'PUT']).default('POST'),
       header: z.array(z.string()).default([]).describe('For a web request, like "Authorization: Bearer {{secrets.NTFY_TOKEN}}"'),
       body: z.string().default('{{message}}').describe('For a web request. In JSON, placeholders go in quotes'),
+      answerTool: z.string().optional().describe('Lets the user answer from there: a tool of the same connection that reads the latest messages. Whoever can write there can then approve what bots ask for, so only turn this on if the user wants it'),
+      answerInput: z.array(z.string()).default([]).describe('What to give that tool, like channel=C0123'),
+      answerUrl: z.string().optional().describe('The same with a web request: the address to read the latest messages from'),
+      answerHeader: z.array(z.string()).default([]).describe('Headers for that request'),
     },
     ['workspace'],
-    async (client, { workspace, on, connection, tool, input, url, method, header, body }) => {
+    async (client, { workspace, on, connection, tool, input, url, method, header, body, answerTool, answerInput, answerUrl, answerHeader }) => {
       if ((url === undefined) === (connection === undefined)) throw new Error('Give either a connection and its tool, or a url')
       const via: NoticeSettings['via'] = connection === undefined
         ? { type: 'web', method, url: url ?? '', headers: readPairs(header, ':'), body: method === 'GET' ? '' : body }
         : { type: 'tool', connection, tool: tool ?? '', input: readPairs(input, '=') }
+      if (answerTool !== undefined && (answerUrl !== undefined || connection === undefined)) throw new Error('Give an answer tool together with its connection, or an answer url')
+      const answers: NoticeSettings['answers'] = answerUrl !== undefined
+        ? { type: 'web', method: 'GET', url: answerUrl, headers: readPairs(answerHeader, ':'), body: '' }
+        : answerTool === undefined ? null : { type: 'tool', connection: connection ?? '', tool: answerTool, input: readPairs(answerInput, '=') }
       const { id } = findNamed(await client.call('workspaces:list'), workspace, 'workspace')
-      return client.call('notices:save', { workspaceId: id, settings: { on, via } })
+      return client.call('notices:save', { workspaceId: id, settings: { on, via, answers } })
     },
   ),
   operation('notify test', 'Sends the user a test message.', 'write', { workspace: z.string().describe('By name or id') }, ['workspace'], async (client, { workspace }) => {
     await client.call('notices:test', findNamed(await client.call('workspaces:list'), workspace, 'workspace').id)
     return 'Sent'
   }),
+  operation('notify read', 'Looks for the user’s answers right away, acts on them, and shows the start of what was found.', 'write', { workspace: z.string().describe('By name or id') }, ['workspace'], async (client, { workspace }) =>
+    client.call('notices:read', findNamed(await client.call('workspaces:list'), workspace, 'workspace').id)),
   operation('notify off', 'Stops sending messages for a workspace.', 'write', { workspace: z.string().describe('By name or id') }, ['workspace'], async (client, { workspace }) => {
     await client.call('notices:save', { workspaceId: findNamed(await client.call('workspaces:list'), workspace, 'workspace').id, settings: null })
     return 'Off'

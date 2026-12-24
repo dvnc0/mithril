@@ -235,7 +235,20 @@ Mithril can tell you when a bot needs an answer, or a run fails or finishes. Set
 the Secrets page and write `{{secrets.NAME}}` in its place.
 
 The messages hold what bots ask for, their answers and their errors, so send them somewhere only you can read. Mithril has to
-be running to send them. To answer a bot, you still open Mithril.
+be running to send them.
+
+**Answering from there** is off until you turn it on under **Let me answer from there**. You choose a tool or an address that
+reads the latest messages of the same place. Each request then comes with a code:
+
+- `yes K7QF2M` or `no K7QF2M` decides it. Several codes can follow one yes or no.
+- `answer K7QF2M use the blue one` replies to a question.
+
+Mithril looks about every 20 seconds while a bot waits, and less often after an hour. **Read answers now** looks right away and
+shows what it finds. A code works once, for a day.
+
+Anyone who can write there can approve what your bots ask for, so use a private place. Mithril turns answering off while any
+bot has a connection or secret for the same site, but it cannot know every way a bot might get there: do not give bots the
+address or another sign-in. Requests that are too long to show in full can only be answered in Mithril.
 
 ## Command line and AI assistants
 
