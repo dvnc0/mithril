@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react'
 import type { BotConfig } from '../shared/bot.ts'
-import { formatCost, type ModelInfo, type ModelRef, type Routing } from '../shared/model.ts'
+import { formatCost, withStrategy, type ModelInfo, type ModelRef, type Routing } from '../shared/model.ts'
 import type { Provider } from '../shared/provider.ts'
 import { call } from './api.ts'
 import { ModelPicker } from './ModelPicker.tsx'
@@ -103,11 +103,7 @@ export function RoutingFields({ config, providers, onChange }: { config: BotConf
       <Field label="More models">
         <select
           value={routing.strategy}
-          onChange={(event) => {
-            const strategy = event.target.value as Routing['strategy']
-            const others = strategy !== 'single' && routing.others.length === 0 ? [{ ...blank, use: '' }] : routing.others
-            update({ strategy, others: strategy === 'images' ? others.slice(0, 1) : others, classifier: strategy === 'classifier' ? (routing.classifier ?? blank) : routing.classifier })
-          }}
+          onChange={(event) => onChange(withStrategy(routing, event.target.value as Routing['strategy'], config.model.providerId))}
         >
           {Object.entries(STRATEGIES).map(([strategy, label]) => (
             <option key={strategy} value={strategy}>
