@@ -231,14 +231,19 @@ test('a busy bot runs late if missed runs are made up for', () => {
 test('a failed run is tried again, further apart each time, even after a restart, and then reported', () => {
   const world = schedule({ ...DAILY, retries: 2 })
   world.status = 'failed'
-  world.tick(0, 10, 11)
+  world.tick(0, 10)
+  expect(world.scheduler.willRetry('run 1')).toBe(true)
+  world.tick(11)
   expect(world.started).toHaveLength(1)
   world.restart()
   world.tick(12)
   expect(world.started).toHaveLength(2)
   world.tick(13, 17)
   expect(world.started).toHaveLength(2)
-  world.tick(18, 19, 60)
+  world.tick(18)
+  // The last try, so its failure is final.
+  expect(world.scheduler.willRetry('run 3')).toBe(false)
+  world.tick(19, 60)
   expect(world.started).toHaveLength(3)
   expect(world.failed).toEqual(['run 3'])
 })

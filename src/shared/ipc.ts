@@ -4,6 +4,7 @@ import { ComputerUse } from './computer.ts'
 import type { AuditRecord, Memory, Run, RunUpdate, VerifyResult } from './events.ts'
 import { ModelRef, type ModelInfo } from './model.ts'
 import { McpServerInput, type McpServer } from './mcp.ts'
+import { NoticeSettings } from './notice.ts'
 import type { Approval } from './policy.ts'
 import { ProviderInput, type Provider } from './provider.ts'
 import type { RunReport } from './report.ts'
@@ -25,6 +26,10 @@ export const IPC_INPUTS = {
   'workspaces:save': WorkspaceInput,
   'workspaces:delete': Id,
   'workspaces:chooseFolder': Nothing,
+  'notices:get': Id,
+  /** Null turns them off. */
+  'notices:save': z.strictObject({ workspaceId: Id, settings: NoticeSettings.nullable() }),
+  'notices:test': Id,
   'folders:status': Nothing,
   /** Settles a difference between a bot and its file. `hash` is what the user looked at. */
   'folders:resolve': z.strictObject({ workspaceId: Id, path: FileName, hash: Hash.nullable(), use: z.enum(['file', 'app']) }),
@@ -104,6 +109,9 @@ export type IpcOutputs = {
   'workspaces:delete': null
   /** Null when the user cancelled. */
   'workspaces:chooseFolder': string | null
+  'notices:get': NoticeSettings | null
+  'notices:save': NoticeSettings | null
+  'notices:test': null
   'folders:status': FolderStatus[]
   'folders:resolve': null
   'bots:save': Bot

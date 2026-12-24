@@ -55,7 +55,7 @@ A workspace holds the bots of one project. Switch between them at the top of the
 
 - Bots hand work only to bots in the same workspace, and names only have to be unique inside it.
 - A secret or connection belongs to one workspace or to all. If both exist under one name, a workspace's bots use its own.
-- A workspace can keep its bots in a folder, and can pause all its schedules.
+- A workspace can keep its bots in a folder, can pause all its schedules, and can send you [messages](#messages-away-from-your-computer).
 
 Providers are shared by all workspaces. To move a bot, use **Move to…** in its settings. Bots that hand work to each other
 move together.
@@ -224,6 +224,19 @@ the bot changed, and can restore an earlier version.
 Run history has every run, with its commands, model calls, costs, network requests and your decisions. **Export log**
 saves one run, and **Verify log** checks that no entry has been changed.
 
+## Messages away from your computer
+
+Mithril can tell you when a bot needs an answer, or a run fails or finishes. Set this up for each workspace, on its page:
+
+- **A connection:** pick one of its tools, such as Slack's "send message", and fill in the channel and the text.
+- **A web request:** for ntfy, Discord, a Slack webhook or your own service. For ntfy, the address of your topic is enough.
+
+`{{message}}` stands for the text. **Send a test** checks that it arrives. If part of the address is private, save that part on
+the Secrets page and write `{{secrets.NAME}}` in its place.
+
+The messages hold what bots ask for, their answers and their errors, so send them somewhere only you can read. Mithril has to
+be running to send them. To answer a bot, you still open Mithril.
+
 ## Command line and AI assistants
 
 Everything you can do in the window, you can do with the `mithril` command, and so can an AI assistant such as Claude Code.
@@ -252,7 +265,7 @@ Then ask it for what you want, such as "build a Mithril bot that sums up my open
 - Values of secrets and API keys are read from a file, or piped in with `-`, so they stay out of chats and command history:
   `mithril secret save GITHUB_TOKEN --hosts api.github.com --value-file -`
 - An assistant can also approve what a bot asks for, and change what a bot may do. To keep those decisions to yourself, have
-  your assistant ask before it uses `approval_decide`, `run_allow_site`, `bot_save`, `folder_resolve` and `workspace_save`. In Claude Code, add
+  your assistant ask before it uses `approval_decide`, `run_allow_site`, `bot_save`, `folder_resolve`, `workspace_save` and `notify_set`. In Claude Code, add
   `mcp__mithril__approval_decide` and the others to `permissions.ask` in its settings.
 - Only your own user account can reach the app this way. Bots cannot.
 

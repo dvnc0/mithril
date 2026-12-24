@@ -6,6 +6,7 @@ import { BrowserInput, ComputerInput } from '../shared/computer.ts'
 import { fromShortYaml, toYaml } from '../shared/document.ts'
 import { diffLines } from '../shared/diff.ts'
 import { needsUser, type Workspace } from '../shared/workspace.ts'
+import { NOTICE_KINDS, NoticeKind, type NoticeSettings } from '../shared/notice.ts'
 import type { Provider } from '../shared/provider.ts'
 import { isOver, withFiles, type RunReport } from '../shared/report.ts'
 import { ROOT, startApp, type Client } from './client.ts'
@@ -97,6 +98,41 @@ export const OPERATIONS: Operation[] = [
   operation('workspace delete', 'Deletes an empty workspace. Files in its folder stay.', 'destroy', { name: z.string() }, ['name'], async (client, { name }) => {
     await client.call('workspaces:delete', findNamed(await client.call('workspaces:list'), name, 'workspace').id)
     return `Deleted ${name}`
+  }),
+  operation('notify show', 'Shows how a workspace reaches the user away from this computer.', 'read', { workspace: z.string().describe('By name or id') }, ['workspace'], async (client, { workspace }) =>
+    (await client.call('notices:get', findNamed(await client.call('workspaces:list'), workspace, 'workspace').id)) ?? 'Off'),
+  operation(
+    'notify set',
+    'Sends the user messages about the bots of a workspace, through a tool of a connection or a web request. Texts can hold {{message}}, or its parts {{title}}, {{details}}, {{bot}} and {{workspace}}. What bots ask, answer and report goes there, so the place should be private.',
+    'write',
+    {
+      workspace: z.string().describe('By name or id'),
+      on: z.array(NoticeKind).default(['needs', 'failed']).describe(`When to send one. ${Object.entries(NOTICE_KINDS).map(([kind, about]) => `${kind}: ${about}`).join('. ')}`),
+      connection: z.string().optional().describe('The connection to send through'),
+      tool: z.string().optional().describe('Its tool'),
+      input: z.array(z.string()).default([]).describe('What to give the tool, like channel=C0123 and text={{message}}'),
+      url: z.string().optional().describe('Instead of a connection: the address to send a web request to. Private parts belong in a secret, written as {{secrets.NAME}}'),
+      method: z.enum(['GET', 'POST', 'PUT']).default('POST'),
+      header: z.array(z.string()).default([]).describe('For a web request, like "Authorization: Bearer {{secrets.NTFY_TOKEN}}"'),
+      body: z.string().default('{{message}}').describe('For a web request. In JSON, placeholders go in quotes'),
+    },
+    ['workspace'],
+    async (client, { workspace, on, connection, tool, input, url, method, header, body }) => {
+      if ((url === undefined) === (connection === undefined)) throw new Error('Give either a connection and its tool, or a url')
+      const via: NoticeSettings['via'] = connection === undefined
+        ? { type: 'web', method, url: url ?? '', headers: readPairs(header, ':'), body: method === 'GET' ? '' : body }
+        : { type: 'tool', connection, tool: tool ?? '', input: readPairs(input, '=') }
+      const { id } = findNamed(await client.call('workspaces:list'), workspace, 'workspace')
+      return client.call('notices:save', { workspaceId: id, settings: { on, via } })
+    },
+  ),
+  operation('notify test', 'Sends the user a test message.', 'write', { workspace: z.string().describe('By name or id') }, ['workspace'], async (client, { workspace }) => {
+    await client.call('notices:test', findNamed(await client.call('workspaces:list'), workspace, 'workspace').id)
+    return 'Sent'
+  }),
+  operation('notify off', 'Stops sending messages for a workspace.', 'write', { workspace: z.string().describe('By name or id') }, ['workspace'], async (client, { workspace }) => {
+    await client.call('notices:save', { workspaceId: findNamed(await client.call('workspaces:list'), workspace, 'workspace').id, settings: null })
+    return 'Off'
   }),
   operation('folder status', 'Compares the bots of linked workspaces with their files, and says which changes wait for a decision and why.', 'read', {
     workspace: WorkspaceRef.describe('Only this workspace, by name or id'), all: z.boolean().default(false).describe('Include files that are up to date'),
@@ -497,6 +533,14 @@ export const OPERATIONS: Operation[] = [
 ]
 
 const nameOf = (providers: Provider[], id: string) => providers.find((provider) => provider.id === id)?.name ?? '(deleted provider)'
+
+function readPairs(lines: string[], separator: string): Record<string, string> {
+  return Object.fromEntries(lines.map((line) => {
+    const at = line.indexOf(separator)
+    if (at < 1) throw new Error(`Write ${line} as name${separator}value`)
+    return [line.slice(0, at).trim(), line.slice(at + 1).trim()]
+  }))
+}
 
 function findNamed<T extends { id: string; name: string }>(items: T[], ref: string, kind: string): T {
   const found = items.find(({ id, name }) => id === ref || name === ref) ?? items.find(({ name }) => name.toLowerCase() === ref.toLowerCase())

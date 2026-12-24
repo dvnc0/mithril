@@ -63,6 +63,14 @@ export class Scheduler {
     this.timer = null
   }
 
+  /** Whether a run that failed is about to be tried again. */
+  willRetry(runId: string): boolean {
+    const plan = [...this.plans.values()].find((other) => other.runId === runId)
+    const status = this.deps.runOf(runId)?.status
+    const bot = plan && this.deps.bots().find(({ id }) => id === plan.botId)
+    return (status === 'failed' || status === 'interrupted') && plan !== undefined && plan.retries < (bot?.config.schedule?.retries ?? 0)
+  }
+
   tick(now = new Date()): void {
     const plans = new Map<string, Planned>()
     for (const bot of this.deps.bots()) {

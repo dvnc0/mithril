@@ -239,6 +239,7 @@ export class Store {
   deleteWorkspace(id: string): void {
     this.transaction(() => {
       this.db.prepare('DELETE FROM workspaces WHERE id = ?').run(id)
+      this.db.prepare('DELETE FROM settings WHERE key = ?').run(`notices:${id}`)
       this.append(null, change('workspace', id, 'deleted', null))
     })
   }

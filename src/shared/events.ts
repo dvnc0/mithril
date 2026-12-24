@@ -46,6 +46,9 @@ export const AuditEvent = z.discriminatedUnion('type', [
   /** Another program changed something. Comes just before what it did. */
   z.object({ type: z.literal('control.used'), source: Source, action: z.string(), target: z.string().nullable() }),
   z.object({ type: z.literal('schedule.skipped'), botId: z.string(), reason: z.string() }),
+  /** Written before a message for the user leaves this computer. */
+  z.object({ type: z.literal('notice.sent'), workspaceId: z.string(), to: z.string(), text: z.string() }),
+  z.object({ type: z.literal('notice.failed'), workspaceId: z.string(), to: z.string(), reason: z.string() }),
   z.object({ type: z.literal('sandbox.started'), container: z.string(), image: z.string() }),
   z.object({
     type: z.literal('network.request'),
@@ -81,7 +84,7 @@ export const AuditEvent = z.discriminatedUnion('type', [
   z.object({ type: z.literal('run.finished'), status: RunStatus, reason: z.string().nullable() }),
   z.object({
     type: z.literal('config.changed'),
-    entity: z.enum(['bot', 'provider', 'computer', 'secret', 'memory', 'price', 'connection', 'workspace', 'settings']),
+    entity: z.enum(['bot', 'provider', 'computer', 'secret', 'memory', 'price', 'connection', 'workspace', 'settings', 'notifications']),
     entityId: z.string(),
     action: z.enum(['created', 'updated', 'deleted', 'reset', 'moved']),
     detail: z.unknown(),

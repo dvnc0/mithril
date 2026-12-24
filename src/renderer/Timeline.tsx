@@ -3,7 +3,7 @@ import type { AuditEvent, AuditRecord } from '../shared/events.ts'
 import { errorMessage } from '../shared/errors.ts'
 import { formatCost } from '../shared/model.ts'
 import { call } from './api.ts'
-import { describeCall, describeSubject, SOURCE_NAMES } from './describe.ts'
+import { describeCall, describeSubject, SOURCE_NAMES } from '../shared/describe.ts'
 import { Icon } from './Icon.tsx'
 import { Markdown } from './Markdown.tsx'
 import { STEP_LABELS } from './steps.ts'
@@ -280,6 +280,10 @@ function Entry({ record, records, live }: { record: AuditRecord; records: AuditR
           {event.reason && ` (${event.reason.split('. ')[0]})`}
         </Note>
       )
+    case 'notice.sent':
+      return <Note record={record}>Sent you a message through {event.to}</Note>
+    case 'notice.failed':
+      return <Note record={record}>The message through {event.to} did not arrive: {event.reason}</Note>
     case 'artifact.saved':
       return <Artifact runId={record.runId ?? ''} name={event.name} hash={event.hash} size={event.size} />
     case 'artifact.exported':

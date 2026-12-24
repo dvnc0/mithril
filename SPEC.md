@@ -409,6 +409,19 @@ Known limits:
 - Two people who link the same repository both run its schedules.
 - Dragging steps on the canvas changes their positions in the file.
 
+### Messages to the user
+
+- Each workspace can send messages through a connection's tool or a web request. The settings stay on this computer, not in the
+  linked folder, so a commit cannot redirect them.
+- **The main process sends them**, so they do not pass the egress proxy. The site of a web request must be fixed, https (except
+  on this computer) and, if a secret is used, one of that secret's sites. Redirects are not followed.
+- Unlike in bots' requests, a secret may be part of the address, since webhooks work that way. Errors are redacted.
+- Bot text is inserted once and escaped for JSON, addresses and headers, so it cannot change the request.
+- Each message is logged before it is sent, with its text and destination. A failed one is tried once more after 15 seconds,
+  so it can arrive twice. After that, a desktop notification says so, once until a message gets through.
+- Requests of one run are gathered for three seconds. Failures that will be tried again, handed-off runs, and runs the user
+  stopped are not reported.
+
 ## Risks
 
 | Risk | Mitigation |

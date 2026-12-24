@@ -1,7 +1,9 @@
 import { realpathSync, statSync } from 'node:fs'
 import { isAbsolute } from 'node:path'
 import { botProblems, handoffGroup, modelProblems, modelsOf, type Bot, type BotConfig } from '../shared/bot.ts'
+import { secretsIn } from '../shared/notice.ts'
 import { visibleIn } from '../shared/workspace.ts'
+import { noticesOf } from './notices.ts'
 import type { Store } from './store.ts'
 
 /** Throws a message for the user if a bot cannot work in a workspace. Every way of saving a bot goes through this. */
@@ -24,6 +26,23 @@ type Kind = 'secrets' | 'connections'
 const listOf = (store: Store, kind: Kind): { id: string; name: string; workspaceId: string | null }[] => (kind === 'secrets' ? store.listSecrets() : store.listMcpServers())
 const namesUsed = (config: BotConfig, kind: Kind) => (kind === 'secrets' ? config.secrets : config.connections.map(({ server }) => server))
 
+/** The same for a workspace's notifications. */
+function namesNotified(store: Store, workspaceId: string, kind: Kind): string[] {
+  const via = noticesOf(store, workspaceId)?.via
+  if (!via) return []
+  return kind === 'secrets' ? secretsIn(via) : via.type === 'tool' ? [via.connection] : []
+}
+
+/** Throws if something still needs this secret or connection. */
+export function checkUnused(store: Store, kind: Kind, id: string): void {
+  const what = kind === 'secrets' ? 'secret' : 'connection'
+  const bot = userOf(store, kind, id)
+  if (bot) throw new Error(`"${bot.config.name}" still uses this ${what}`)
+  const items = listOf(store, kind)
+  const workspace = store.listWorkspaces().find((other) => visibleIn(items, other.id).some((item) => item.id === id && namesNotified(store, other.id, kind).includes(item.name)))
+  if (workspace) throw new Error(`The notifications of ${workspace.name} still use this ${what}`)
+}
+
 /** A bot that uses this very secret or connection, not another with the same name. */
 export function userOf(store: Store, kind: Kind, id: string): Bot | undefined {
   const items = listOf(store, kind)
@@ -41,6 +60,8 @@ export function placeFor(store: Store, kind: Kind, id: string | undefined, name:
     const after = items.map((item) => (item.id === id ? { ...item, workspaceId } : item))
     const loser = store.listBots().find((bot) => namesUsed(bot.config, kind).includes(name) && !visibleIn(after, bot.workspaceId).some((item) => item.name === name))
     if (loser) throw new Error(`"${loser.config.name}" in another workspace still uses ${name}`)
+    const silenced = store.listWorkspaces().find((other) => namesNotified(store, other.id, kind).includes(name) && !visibleIn(after, other.id).some((item) => item.name === name))
+    if (silenced) throw new Error(`The notifications of ${silenced.name} still use ${name}`)
   }
   return workspaceId
 }

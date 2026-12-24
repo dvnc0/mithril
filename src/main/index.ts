@@ -12,7 +12,7 @@ import { errorMessage } from '../shared/errors.ts'
 import { BlobStore } from './blobs.ts'
 import { DesktopViews } from './desktop.ts'
 import { handoffTargets, modelsOf, type BotConfig } from '../shared/bot.ts'
-import { botsToMove, checkBot, checkFolder, placeFor, userOf } from './checks.ts'
+import { botsToMove, checkBot, checkFolder, checkUnused, placeFor } from './checks.ts'
 import { isRead } from '../shared/control.ts'
 import { startControl } from './control.ts'
 import { createDispatch, type Dispatch } from './dispatch.ts'
@@ -24,6 +24,7 @@ import { RunManager, type SpawnWorker } from './runs.ts'
 import { McpHub } from './mcp.ts'
 import { autostartFile, BACKGROUND_FLAG, setStartAtLogin, startsAtLogin } from './autostart.ts'
 import { Planned, Scheduler } from './scheduler.ts'
+import { Notices } from './notices.ts'
 import { Store } from './store.ts'
 import { decryptSecret, encryptSecret, vaultProblem } from './vault.ts'
 
@@ -163,6 +164,14 @@ async function main(): Promise<void> {
   const send = (channel: 'run:update' | 'data:changed', ...args: unknown[]) => {
     if (window && !window.isDestroyed()) window.webContents.send(channel, ...args)
   }
+  const notices = new Notices({
+    store,
+    mcp,
+    decrypt: decryptSecret,
+    willRetry: (runId) => scheduler.willRetry(runId),
+    onRecord: (record) => send('run:update', { type: 'record', record }),
+    onProblem: notify,
+  })
   const runs = new RunManager({
     store,
     blobs,
@@ -172,18 +181,40 @@ async function main(): Promise<void> {
     secretsFor,
     egressRoot,
     mcp,
-    notify,
+    notify: (title, body, runId) => {
+      notify(title, body)
+      const run = store.getRun(runId)
+      if (run) notices.tell(run.botId, runId, 'message', title, body)
+    },
     publish: (update) => {
       if (update.type === 'approval' && update.approval.status === 'pending' && !window?.isFocused()) {
         notify('A bot is waiting for you', store.getRun(update.approval.runId)?.botName ?? '')
       }
       send('run:update', update)
+      notices.update(update)
       if (update.type === 'run' || update.type === 'approval') {
         reports.changed()
         updateTray()
       }
     },
   })
+  const scheduler = new Scheduler({
+    bots: () => {
+      const paused = new Set(store.listWorkspaces().filter(({ schedulesPaused }) => schedulesPaused).map(({ id }) => id))
+      return store.listBots().filter(({ workspaceId }) => !paused.has(workspaceId))
+    },
+    start: (bot, task) => runs.start(bot, task, { trigger: 'schedule' }).id,
+    runOf: (id) => store.getRun(id),
+    skipped: (bot, reason) => {
+      store.append(null, { type: 'schedule.skipped', botId: bot.id, reason })
+      notify(`${bot.config.name} did not run on schedule`, reason)
+      notices.tell(bot.id, null, 'failed', `${bot.config.name} did not run on schedule`, reason)
+    },
+    failed: (bot, run) => notify(`${bot.config.name} failed on schedule`, run.reason ?? 'See its log for what went wrong'),
+    load: () => Planned.array().catch([]).parse(store.getSetting('schedules') ?? []),
+    save: (plans) => store.setSetting('schedules', plans),
+  })
+  // Ends runs that were cut off, which may be worth a message or another try.
   runs.recover()
   const folders = new FolderSync({ store, check, changed: () => send('data:changed') })
   const artifactOf = (runId: string, hash: string) => {
@@ -198,21 +229,6 @@ async function main(): Promise<void> {
     .removeOrphans()
     .catch((error: unknown) => console.error('Could not clean up old containers:', errorMessage(error)))
     .then(() => runs.resumeWaiting())
-  const scheduler = new Scheduler({
-    bots: () => {
-      const paused = new Set(store.listWorkspaces().filter(({ schedulesPaused }) => schedulesPaused).map(({ id }) => id))
-      return store.listBots().filter(({ workspaceId }) => !paused.has(workspaceId))
-    },
-    start: (bot, task) => runs.start(bot, task, { trigger: 'schedule' }).id,
-    runOf: (id) => store.getRun(id),
-    skipped: (bot, reason) => {
-      store.append(null, { type: 'schedule.skipped', botId: bot.id, reason })
-      notify(`${bot.config.name} did not run on schedule`, reason)
-    },
-    failed: (bot, run) => notify(`${bot.config.name} failed on schedule`, run.reason ?? 'See its log for what went wrong'),
-    load: () => Planned.array().catch([]).parse(store.getSetting('schedules') ?? []),
-    save: (plans) => store.setSetting('schedules', plans),
-  })
   void cleanup.then(() => scheduler.run())
 
   const loginFile = autostartFile()
@@ -245,6 +261,12 @@ async function main(): Promise<void> {
       if (!window) throw new Error('There is no window')
       const { canceled, filePaths } = await dialog.showOpenDialog(window, { title: 'Choose a folder for the bots', properties: ['openDirectory', 'createDirectory'] })
       return canceled ? null : (filePaths[0] ?? null)
+    },
+    'notices:get': (id) => notices.get(id),
+    'notices:save': ({ workspaceId, settings }) => notices.save(workspaceId, settings),
+    'notices:test': async (id) => {
+      await notices.test(id)
+      return null
     },
     'folders:status': () => folders.status(),
     'folders:resolve': async (decision) => {
@@ -330,8 +352,7 @@ async function main(): Promise<void> {
       return store.saveMcpServer(id, { name, workspaceId, url, auth, ...(secret !== undefined && { secretEnc: await encryptSecret(secret) }) })
     },
     'mcp:delete': (id) => {
-      const user = userOf(store, 'connections', id)
-      if (user) throw new Error(`"${user.config.name}" still uses this connection`)
+      checkUnused(store, 'connections', id)
       store.deleteMcpServer(id)
       return null
     },
@@ -348,8 +369,7 @@ async function main(): Promise<void> {
       return store.saveSecret(id, { name, workspaceId, hosts, valueEnc })
     },
     'secrets:delete': (id) => {
-      const user = userOf(store, 'secrets', id)
-      if (user) throw new Error(`"${user.config.name}" still uses this secret`)
+      checkUnused(store, 'secrets', id)
       store.deleteSecret(id)
       return null
     },
@@ -512,7 +532,7 @@ async function main(): Promise<void> {
     event.preventDefault()
     scheduler.stop()
     control?.close()
-    void Promise.allSettled([runs.stopAll(), folders.stop()]).finally(() => {
+    void Promise.allSettled([runs.stopAll(), folders.stop(), notices.stop()]).finally(() => {
       readyToQuit = true
       store.close()
       rmSync(egressRoot, { recursive: true, force: true })
