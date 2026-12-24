@@ -330,7 +330,13 @@ Known limits:
   values are removed before saving. It can carry misleading text from one run to the next, like any
   other text a bot reads, so the user can see and delete it on the Memory tab. Deleting the bot deletes it.
 - **Questions** use the approval system, so they survive a restart. **Waits** do not: closing the app stops the run.
-- **Schedules** run while the app is open. Times missed while it is closed or the bot is busy are skipped.
+- **Schedules** run while the app is running, with or without its window. The next times are saved, so a time missed while it was
+  closed is noticed: it is skipped with a notification, or run once if the schedule says so. More than five minutes late counts
+  as missed.
+- **Failed scheduled runs** can be tried again, but not ones that were stopped or reached a limit. A new try starts from the
+  beginning, so what the bot already did may happen twice.
+- **In the background,** closing the window hides it and leaves a tray icon. Starting Mithril again shows the window, which also
+  works on desktops without a tray. Starting at login uses `~/.config/autostart`, as Electron has no support for it on Linux.
 
 ### Connections, code, and computer visits
 

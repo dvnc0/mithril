@@ -155,8 +155,10 @@ example, can run other programs through its settings.
 **Limits per run.** A run stops at 40 agent turns, 500,000 tokens or 30 minutes unless you change them. You can add a cost
 limit, which needs a known price for every model the bot uses. Time spent waiting for you does not count.
 
-**Schedule.** Run every so many minutes, or at a time on chosen days. Schedules work only while Mithril is open, and
-missed times are skipped.
+**Schedule.** Run every so many minutes, or at a time on chosen days. Mithril has to be running, so turn on **Keep running
+when the window is closed** in Preferences, and **Start when I log in** if you like. A run that was missed, because Mithril was
+closed or the bot was busy, is skipped unless you choose to run it late. A failed run can be tried again up to three times,
+after 1, 5 and 15 minutes. You get a notification when a scheduled run fails for good.
 
 **Reset computer** deletes everything on the bot's computer. Otherwise its files and website sign-ins stay between runs.
 

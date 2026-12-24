@@ -52,6 +52,16 @@ const SECRET_FILE = 'Path of a file that holds only the value, so that it stays 
 export const OPERATIONS: Operation[] = [
   operation('app start', 'Opens the Mithril app if it is not running. Everything else needs it running.', 'write', {}, [], (client) => startApp(client)),
   operation('app status', 'Says whether Docker, the bots’ computer image and the keyring are ready.', 'read', {}, [], (client) => client.call('system:status')),
+  operation('app settings', 'Shows whether Mithril keeps running when its window is closed and starts at login, or changes that.', 'write', {
+    background: z.enum(['on', 'off']).optional().describe('Keep running when the window is closed, so that schedules go on'),
+    startAtLogin: z.enum(['on', 'off']).optional().describe('Start in the background at login. Needs background to be on'),
+  }, [], async (client, { background, startAtLogin }) => {
+    const now = await client.call('settings:get')
+    if (background === undefined && startAtLogin === undefined) return now
+    const next = { background: background === undefined ? now.background : background === 'on', startAtLogin: startAtLogin === undefined ? now.startAtLogin : startAtLogin === 'on' }
+    if (startAtLogin === 'on' && !next.background) throw new Error('Turn on background too: --background on')
+    return client.call('settings:save', next)
+  }),
   operation('app build-computer', 'Builds the image for the bots’ computers. Needed once, and after updates. Takes a few minutes.', 'write', {}, [], async (client) => {
     await client.call('system:buildImage')
     return 'Built'

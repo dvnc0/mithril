@@ -9,13 +9,13 @@ export function ScheduleFields({ config, onChange }: Props) {
   const valid = schedule?.type === 'times' && Schedule.safeParse(schedule).success
   return (
     <div className="stack">
-      <Field label="Run by itself" hint="Only while Mithril is open. If the bot is busy at that time, the run is skipped.">
+      <Field label="Run by itself" hint="Mithril has to be running. Preferences has a setting that keeps it running in the background.">
         <select
           value={schedule?.type ?? 'off'}
           onChange={(event) => {
-            const task = schedule?.task ?? ''
-            if (event.target.value === 'times') onChange({ type: 'times', at: '09:00', days: [1, 2, 3, 4, 5], task })
-            else onChange(event.target.value === 'interval' ? { type: 'interval', minutes: 60, task } : null)
+            const { task = '', catchUp = false, retries = 0 } = schedule ?? {}
+            if (event.target.value === 'times') onChange({ type: 'times', at: '09:00', days: [1, 2, 3, 4, 5], task, catchUp, retries })
+            else onChange(event.target.value === 'interval' ? { type: 'interval', minutes: 60, task, catchUp, retries } : null)
           }}
         >
           <option value="off">Off</option>
@@ -50,6 +50,24 @@ export function ScheduleFields({ config, onChange }: Props) {
         <Field label={config.kind === 'workflow' ? 'Input for scheduled runs' : 'Task for scheduled runs'}>
           <textarea rows={3} value={schedule.task} onChange={(event) => onChange({ ...schedule, task: event.target.value })} />
         </Field>
+      )}
+      {schedule && (
+        <div className="row">
+          <Field label="If a run is missed" hint="Because Mithril was closed or the bot was busy">
+            <select value={schedule.catchUp ? 'late' : 'skip'} onChange={(event) => onChange({ ...schedule, catchUp: event.target.value === 'late' })}>
+              <option value="skip">Skip it</option>
+              <option value="late">Run once as soon as possible</option>
+            </select>
+          </Field>
+          <Field label="If a run fails" hint="A new try starts over, so anything the bot already did may happen twice">
+            <select value={schedule.retries} onChange={(event) => onChange({ ...schedule, retries: Number(event.target.value) })}>
+              <option value={0}>Tell me</option>
+              <option value={1}>Try once more, then tell me</option>
+              <option value={2}>Try twice more, then tell me</option>
+              <option value={3}>Try three times more, then tell me</option>
+            </select>
+          </Field>
+        </div>
       )}
       {valid && <p className="hint">Next run: {nextTime(schedule, new Date()).toLocaleString()}</p>}
     </div>

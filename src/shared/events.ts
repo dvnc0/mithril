@@ -81,7 +81,7 @@ export const AuditEvent = z.discriminatedUnion('type', [
   z.object({ type: z.literal('run.finished'), status: RunStatus, reason: z.string().nullable() }),
   z.object({
     type: z.literal('config.changed'),
-    entity: z.enum(['bot', 'provider', 'computer', 'secret', 'memory', 'price', 'connection', 'workspace']),
+    entity: z.enum(['bot', 'provider', 'computer', 'secret', 'memory', 'price', 'connection', 'workspace', 'settings']),
     entityId: z.string(),
     action: z.enum(['created', 'updated', 'deleted', 'reset', 'moved']),
     detail: z.unknown(),
