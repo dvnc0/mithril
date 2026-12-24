@@ -13,13 +13,13 @@ import { xdotool } from '../shared/computer.ts'
 let close = () => {}
 afterEach(() => close())
 
-async function run(replies: Reply[], options: Partial<EngineDeps> & { maxTurns?: number; resume?: PausedState; tools?: ToolName[]; strategy?: Routing['strategy']; others?: string[]; connected?: WorkerStart['connected'] } = {}) {
+async function run(replies: Reply[], options: Partial<EngineDeps> & { maxTurns?: number; resume?: PausedState; plain?: boolean; tools?: ToolName[]; strategy?: Routing['strategy']; others?: string[]; connected?: WorkerStart['connected'] } = {}) {
   const mock = await startMockOpenAI(replies)
   close = mock.close
   const events: WorkerEvent[] = []
   const deltas: Delta[] = []
   const commands: string[] = []
-  const { maxTurns = 10, resume = null, tools = ['shell'], strategy = 'single', others = [], connected = [], ...deps } = options
+  const { maxTurns = 10, resume = null, plain = false, tools = ['shell'], strategy = 'single', others = [], connected = [], ...deps } = options
   const connection = { baseUrl: mock.baseUrl, api: 'chat', apiKey: 'sk-test-key' } as const
   const outcome = await runAgent(
     {
@@ -35,6 +35,7 @@ async function run(replies: Reply[], options: Partial<EngineDeps> & { maxTurns?:
       limits: { maxTurns, maxTokens: 100_000 },
       briefing: resume ? '- The user approved it.' : '- Nothing yet.',
       resume,
+      plain,
       tools,
       connected,
     },
@@ -250,4 +251,11 @@ test('a model is not called until the call is logged', async () => {
   confirm()
   await reading
   expect(mock.requests).toHaveLength(1)
+})
+
+test('a plain question gets one answer, without tools or notes about a computer', async () => {
+  const { outcome, requests } = await run([{ text: 'PASS. Fine.' }], { plain: true, maxTurns: 1 })
+  expect(outcome).toMatchObject({ type: 'done', status: 'completed' })
+  expect(requests[0]?.body['tools'] ?? []).toEqual([])
+  expect(JSON.stringify(requests[0]?.body)).not.toContain('Linux computer')
 })

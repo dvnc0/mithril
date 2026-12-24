@@ -64,4 +64,4 @@ export type FolderStatus = { workspaceId: string; folder: string; problem: strin
 export const needsUser = ({ state }: FolderFile) => state !== 'synced'
 
 /** An earlier state of a bot, from the log. */
-export type BotVersion = { seq: number; savedAt: string; from: 'folder' | 'restore' | null; config: BotConfig }
+export type BotVersion = { seq: number; savedAt: string; from: 'folder' | 'restore' | null; config: BotConfig; tests?: { passed: number; total: number } }

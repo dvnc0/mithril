@@ -456,6 +456,21 @@ Known limits:
   An entry leaves the queue once its run has started. At most 20 can wait; more are left out, with a message.
 - What a trigger finds is text from elsewhere and may try to mislead the bot, like anything else it reads. The bot's rules hold.
 
+### Bot tests
+
+- `tests` in a bot holds example tasks with expectations, so they follow the bot into its file and its history. They start only when the
+  user or a program asks, so a change to them does not wait for review.
+- **A test is an ordinary run** with the name of the test, under the same rules, limits and log. The approval steps are asked too.
+- **Its computer and memories are its own,** named after the test's run, and deleted when it ends. This makes tests repeatable and leaves the
+  bot's files alone. Bots it hands work to get theirs the same way.
+- **The plain checks come first.** Only if they pass does the bot's main model compare the answer with what was expected. That call is part of
+  the run: logged, and within its cost and token limits. It gets no tools, and anything but PASS counts as not passed.
+- The answer that is checked can try to talk the model into passing it. A verdict is a hint for the user; nothing else depends on it.
+- A run that fails, hits a limit or is refused an approval step does not pass. One that the user stops, or that is cut off when Mithril closes,
+  has no verdict.
+- Results belong to the settings a run had. They count for each version that differs only in its tests.
+- Tests that wait for their turn are forgotten when Mithril closes.
+
 ## Risks
 
 | Risk | Mitigation |

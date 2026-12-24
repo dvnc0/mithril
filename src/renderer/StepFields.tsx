@@ -374,7 +374,7 @@ export function PairsField(props: { label: string; hint: string; separator: stri
 }
 
 /** Keeps the text as typed, so that half-written lines are not lost. */
-function LinesField(props: { label: string; hint: string; lines: string[]; onChange: (lines: string[]) => void }) {
+export function LinesField(props: { label: string; hint: string; lines: string[]; onChange: (lines: string[]) => void }) {
   const [text, setText] = useState(() => props.lines.join('\n'))
   return (
     <Field label={props.label} hint={props.hint}>

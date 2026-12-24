@@ -7,12 +7,15 @@ import type { EgressProxy } from '../egress/proxy.ts'
 import type { SandboxRuntime } from '../sandbox/runtime.ts'
 import { BotConfig, defaultBot, type Bot } from '../shared/bot.ts'
 import type { Run } from '../shared/events.ts'
+import { BotTest, problemsWith, readJudge } from '../shared/test.ts'
+import { answerOf } from '../shared/report.ts'
 import { Workflow } from '../shared/workflow.ts'
 import type { ToWorker } from '../shared/worker.ts'
 import { BlobStore } from './blobs.ts'
 import { RunManager } from './runs.ts'
 import { shellCommand } from './steps.ts'
 import { Store } from './store.ts'
+import { TestQueue, withTests } from './tests.ts'
 
 type FakeWorker = { sent: ToWorker[]; emit: (message: unknown) => void }
 
@@ -22,6 +25,8 @@ let runs: RunManager
 let workers: FakeWorker[]
 let commands: string[]
 let uploads: string[]
+let homes: string[]
+let cleared: string[]
 let respond: (command: string) => { exitCode: number; output: string }
 let providerId: string
 let manager: () => RunManager
@@ -35,6 +40,8 @@ beforeEach(() => {
   workers = []
   commands = []
   uploads = []
+  homes = []
+  cleared = []
   toolCalls = []
   toolAnswer = 'done'
   respond = () => ({ exitCode: 0, output: 'ok' })
@@ -43,7 +50,10 @@ beforeEach(() => {
     problem: async () => null,
     imageReady: async () => true,
     buildImage: async () => {},
-    start: async ({ botId }) => `box-${botId}`,
+    start: async ({ botId }) => {
+      homes.push(botId)
+      return `box-${botId}`
+    },
     exec: async (_name, command, { stdin }) => {
       commands.push(stdin ? `${command} <<< ${stdin}` : command)
       return { ...respond(command), timedOut: false }
@@ -54,7 +64,7 @@ beforeEach(() => {
     openDesktop: () => {
       throw new Error('not used')
     },
-    resetWorkspace: async () => {},
+    resetWorkspace: async (home) => void cleared.push(home),
     removeOrphans: async () => {},
   }
   manager = () =>
@@ -446,4 +456,117 @@ test('a run finds bots and connections only in its own workspace', async () => {
   const refused = runs.start(save('T', [CALL], [], { connections: [{ server: 'tracker', tools: null }] }), '')
   await until(refused, 'failed')
   expect(toolCalls).toEqual([])
+})
+
+const tests = (...items: object[]) => ({ tests: BotTest.array().parse(items) })
+const verdictOf = (run: Run) => store.getRun(run.id)?.verdict
+
+test('a test has a computer and memories of its own, also for bots it hands work to, and leaves nothing behind', async () => {
+  const helper = save('Helper', [{ id: 'keep', type: 'memory', action: 'remember', key: 'k', value: 'from test' }, { id: 'sh', type: 'shell', command: 'x' }], line('keep', 'sh'))
+  const bot = save('W', [
+    { id: 'had', type: 'memory', action: 'recall', key: 'k' },
+    { id: 'keep', type: 'memory', action: 'remember', key: 'k', value: 'from test' },
+    { id: 'give', type: 'handoff', bot: 'Helper', task: 'go', files: ['a.txt'] },
+    { id: 'end', type: 'message', text: 'Had [{{had.output}}]', notify: true },
+  ], line('had', 'keep', 'give', 'end'), tests({ name: 'T', says: ['had []'] }))
+  store.remember(bot.id, 'k', 'real')
+  const run = runs.start(bot, '', { test: 'T' })
+  await until(run, 'completed')
+  expect(verdictOf(run)).toEqual({ passed: true, problems: [] })
+  expect(homes).toEqual([`test-${run.id}-${bot.id}`, `test-${run.id}-${helper.id}`])
+  expect(uploads[0]).toContain(`test-${run.id}-${helper.id} a.txt`)
+  expect(cleared.toSorted()).toEqual(homes.toSorted())
+  expect(store.recall(bot.id, 'k')).toBe('real')
+  expect([helper.id, ...homes].flatMap((home) => store.listMemories(home))).toEqual([])
+})
+
+test('a model checks the answer only if the plain checks pass, and what it says is not the answer', async () => {
+  const steps = [{ id: 'say', type: 'message', text: 'Hello {{task}}' }]
+  const bot = save('W', steps, [], tests({ name: 'T', says: ['hello'], judge: 'Friendly' }))
+  const failing = runs.start(bot, '', { test: 'T' })
+  await vi.waitFor(() => expect(workers).toHaveLength(1))
+  expect(workers[0]?.sent[0]).toMatchObject({ plain: true, tools: [], connected: [], models: { strategy: 'single' } })
+  agentReplies('FAIL: too short')
+  await until(failing, 'completed')
+  expect(verdictOf(failing)).toEqual({ passed: false, problems: ['too short'] })
+  expect(answerOf(store.runEvents(failing.id).map(({ event }) => event))).toBe('Hello ')
+
+  const strict = save('S', steps, [], tests({ name: 'T', says: ['bye'], judge: 'Friendly' }))
+  const early = runs.start(strict, '', { test: 'T' })
+  await until(early, 'completed')
+  expect(verdictOf(early)?.problems).toEqual(['The answer does not say “bye”'])
+  expect(workers).toHaveLength(1)
+})
+
+test('a run that fails does not pass, one that is stopped has no verdict, and a restart keeps a waiting test apart', async () => {
+  respond = () => ({ exitCode: 1, output: 'no' })
+  const bad = runs.start(save('Bad', [{ id: 'sh', type: 'shell', command: 'x' }], [], tests({ name: 'T' })), '', { test: 'T' })
+  await until(bad, 'failed')
+  expect(verdictOf(bad)?.problems[0]).toContain('did not finish')
+
+  const ask = [{ id: 'ok', type: 'approval', message: 'Go on?' }, { id: 'keep', type: 'memory', action: 'remember', key: 'k', value: 'v' }]
+  const bot = save('Ask', ask, line('ok', 'keep'), tests({ name: 'T' }))
+  const stopped = runs.start(bot, '', { test: 'T' })
+  await until(stopped, 'waiting')
+  await runs.stop(stopped.id)
+  expect(verdictOf(stopped)).toBeNull()
+
+  const denied = runs.start(bot, '', { test: 'T' })
+  await until(denied, 'waiting')
+  answer(false)
+  await until(denied, 'stopped')
+  expect(verdictOf(denied)?.passed).toBe(false)
+
+  const kept = runs.start(bot, '', { test: 'T' })
+  await until(kept, 'waiting')
+  await runs.stopAll()
+  runs = manager()
+  runs.recover()
+  runs.resumeWaiting()
+  answer(true)
+  await until(kept, 'completed')
+  expect(verdictOf(kept)?.passed).toBe(true)
+  expect(store.listMemories(bot.id)).toEqual([])
+})
+
+test('tests run in turn, and results belong to the version they ran on', async () => {
+  const bot = save('W', [{ id: 'say', type: 'message', text: 'one' }], [], tests({ name: 'A', says: ['one'] }, { name: 'B', says: ['two'] }))
+  const order: string[] = []
+  const queue = new TestQueue({
+    store, isBusy: (id) => runs.isActive(id), problem: (_bot, reason) => order.push(reason),
+    start: (current, name) => {
+      order.push(name)
+      const run = runs.start(current, '', { test: name })
+      void until(run, 'completed').then(() => queue.ended(run))
+    },
+  })
+  const settled = () => vi.waitFor(() => expect(queue.results(bot.id)).toMatchObject({ queued: [], results: [{ run: { status: 'completed' } }, { run: { status: 'completed' } }] }))
+  expect(() => queue.add(bot.id, ['C'], 'user')).toThrow('no test called C')
+  queue.add(bot.id, null, 'user')
+  expect(queue.results(bot.id).queued).toEqual(['B'])
+  await settled()
+  expect(order).toEqual(['A', 'B'])
+  expect(queue.results(bot.id).results.map(({ run, current }) => [run.test, run.verdict?.passed, current])).toEqual([['A', true, true], ['B', false, true]])
+
+  const [first, second] = bot.config.tests
+  if (!first || !second) throw new Error('no tests')
+  // Changing one test makes only its own result old.
+  store.saveBot(bot.id, { ...bot.config, tests: [first, { ...second, says: ['one'] }] })
+  expect(queue.results(bot.id).results.map(({ current }) => current)).toEqual([true, false])
+  store.saveBot(bot.id, { ...bot.config, instructions: 'new' })
+  expect(queue.results(bot.id).results.map(({ current }) => current)).toEqual([false, false])
+  expect(withTests(store, bot.id, store.botVersions(bot.id)).map((version) => version.tests)).toEqual([undefined, { passed: 1, total: 2 }, { passed: 1, total: 2 }])
+})
+
+test('expectations and replies are read strictly', () => {
+  const wanted = BotTest.parse({ name: 'T', says: ['Yes'], avoids: ['sorry'], files: ['a.md'] })
+  expect(problemsWith(wanted, { answer: 'YES', files: ['a.md'] })).toEqual([])
+  expect(problemsWith(wanted, { answer: 'Sorry', files: [] })).toHaveLength(3)
+  expect(readJudge('**PASS** good')).toEqual([])
+  expect(readJudge('FAIL')).toHaveLength(1)
+  for (const reply of ['', 'It should PASS', 'PASSABLE']) expect(readJudge(reply)[0]).toContain('did not say PASS or FAIL')
+  const problem = (kind: string, ...items: object[]) => BotConfig.safeParse({ ...defaultBot('p'), name: 'B', model: { providerId: 'p', modelId: 'm' }, kind, tests: items, ...(kind === 'workflow' && { workflow: { steps: [{ id: 'a', type: 'message', text: 'x' }], edges: [] } }) }).error?.issues[0]?.message
+  expect(problem('agent', { name: 'A', task: 'x' }, { name: 'A', task: 'y' })).toContain('Two tests')
+  expect(problem('agent', { name: 'A' })).toContain('a task')
+  expect(problem('workflow', { name: 'A' })).toBeUndefined()
 })

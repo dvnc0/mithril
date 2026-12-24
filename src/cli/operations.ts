@@ -212,6 +212,28 @@ export const OPERATIONS: Operation[] = [
       return { id: saved.id, name: saved.config.name, result: existing ? 'Saved' : 'Created' }
     },
   ),
+  operation(
+    'bot test',
+    'Runs the tests of a bot and says how they went. A test is an example task with what should come of it, kept under `tests` in the bot’s YAML. Tests really do their tasks, on an empty computer: they use the bot’s models, secrets and connections. Use this after changing a bot.',
+    'write',
+    {
+      bot: BotRef, workspace: OF_BOT,
+      only: z.array(z.string()).default([]).describe('Names of the tests to run. All of them if left out'),
+      waitSec: Wait.default(300).describe('Seconds to wait for the results. Tests go on after that: see `bot test-results`'),
+    },
+    ['bot'],
+    async (client, { bot, workspace, only, waitSec }) => {
+      const { id } = await findBot(client, bot, workspace)
+      await client.call('tests:run', { botId: id, names: only.length > 0 ? only : null })
+      for (const until = Date.now() + waitSec * 1000; ; ) {
+        const status = await testStatus(client, id)
+        if (status.state !== 'running' || Date.now() >= until) return status
+        await new Promise((resolve) => setTimeout(resolve, 500))
+      }
+    },
+  ),
+  operation('bot test-results', 'Shows how each test of a bot went last time, and whether the bot has changed since.', 'read', { bot: BotRef, workspace: OF_BOT }, ['bot'], async (client, { bot, workspace }) =>
+    testStatus(client, (await findBot(client, bot, workspace)).id)),
   operation('bot delete', 'Deletes a bot and all files on its computer. Its run history is kept.', 'destroy', { bot: BotRef, workspace: OF_BOT }, ['bot'], async (client, { bot, workspace }) => {
     const { id, config } = await findBot(client, bot, workspace)
     await client.call('bots:delete', id)
@@ -230,10 +252,10 @@ export const OPERATIONS: Operation[] = [
   }, ['bot'], async (client, { bot, workspace, limit }) => {
     const [{ id }, providers] = await Promise.all([findBot(client, bot, workspace), client.call('providers:list')])
     const versions = await client.call('bots:versions', id)
-    return versions.slice(0, limit).map(({ seq, savedAt, from, config }, index) => {
+    return versions.slice(0, limit).map(({ seq, savedAt, from, config, tests }, index) => {
       const earlier = versions[index + 1]
       const changes = earlier && diffLines(toYaml(earlier.config, providers), toYaml(config, providers), 0).filter(({ kind }) => kind === 'added' || kind === 'removed')
-      return { version: seq, savedAt, ...(from && { from }), changes: changes ? changes.map(({ kind, text }) => `${kind === 'added' ? '+' : '-'} ${text}`).join('\n') : 'First version' }
+      return { version: seq, savedAt, ...(from && { from }), ...(tests && { testsPassed: `${tests.passed} of ${tests.total}` }), changes: changes ? changes.map(({ kind, text }) => `${kind === 'added' ? '+' : '-'} ${text}`).join('\n') : 'First version' }
     })
   }),
   operation('bot restore', 'Brings back an earlier version of a bot. The current one stays in its history.', 'write', {
@@ -591,6 +613,28 @@ async function homeFor(client: Client, workspace: string | undefined): Promise<s
   return only.id
 }
 
+async function testStatus(client: Client, botId: string) {
+  const [{ results, queued }, approvals, bots] = await Promise.all([client.call('tests:results', botId), client.call('approvals:pending'), client.call('bots:list')])
+  const open = results.find(({ run }) => !isOver(run))?.run
+  const needed = open?.status === 'waiting' ? (await client.call('runs:report', { runId: open.id })).approvals : []
+  const waiting = approvals.filter(({ id }) => needed.some((other) => other.id === id))
+  const names = bots.find(({ id }) => id === botId)?.config.tests.map(({ name }) => name) ?? []
+  return {
+    state: waiting.length > 0 ? 'needs a decision' : open || queued.length > 0 ? 'running' : 'done',
+    ...(waiting.length > 0 && { needsDecision: waiting.map(({ id, subject }) => ({ approval: id, asks: subject })) }),
+    tests: names.map((name) => {
+      const result = results.find(({ run }) => run.test === name)
+      if (queued.includes(name) || !result) return { name, result: queued.includes(name) ? 'waiting for its turn' : 'not run yet' }
+      const { run, current } = result
+      return {
+        name, result: run.verdict ? (run.verdict.passed ? 'passed' : 'not passed') : run.status, run: run.id,
+        ...(run.verdict && run.verdict.problems.length > 0 && { problems: run.verdict.problems }),
+        ...(!current && { note: 'The bot or the test was changed since' }),
+      }
+    }),
+  }
+}
+
 function readBot(text: string, providers: Provider[]): BotConfig {
   const { config, missingProvider } = fromShortYaml(text, providers)
   if (missingProvider !== null) throw new Error(`There is no provider called “${missingProvider}”. There are: ${providers.map(({ name }) => name).join(', ') || 'none yet'}`)
@@ -600,6 +644,7 @@ function readBot(text: string, providers: Provider[]): BotConfig {
 function summary({ run, answer, approvals, files, blockedSites, tokens, costUsd }: RunReport) {
   return {
     run: run.id, bot: run.botName, status: run.status, reason: run.reason,
+    ...(run.test !== null && { test: run.test, verdict: run.verdict }),
     ...(approvals.length > 0 && { needsDecision: approvals.map(({ id, runId, subject }) => ({ approval: id, ...(runId !== run.id && { run: runId }), asks: subject })) }),
     answer,
     ...(files.length > 0 && { files: files.map(({ name, size }) => ({ name, size })) }),

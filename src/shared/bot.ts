@@ -6,6 +6,7 @@ import { BotConnection } from './mcp.ts'
 import { DEFAULT_POLICY, Policy } from './policy.ts'
 import { Schedule } from './schedule.ts'
 import { SecretName } from './secret.ts'
+import { BotTest } from './test.ts'
 import { Trigger, triggerProblem } from './trigger.ts'
 import { Workflow, workflowProblems, type StepType } from './workflow.ts'
 
@@ -41,6 +42,8 @@ export const BotConfig = z
   schedule: Schedule.nullable().default(null),
   /** Starts by itself when something is new. */
   trigger: Trigger.nullable().default(null),
+  /** Example tasks to try after a change. */
+  tests: z.array(BotTest).max(50).default([]),
   // Kept while the bot is an agent, so switching back and forth loses nothing.
   workflow: Workflow.optional(),
 })
@@ -55,6 +58,11 @@ export const BotConfig = z
       const problem = config.kind === 'agent' && !config.trigger.task.trim() ? 'Say what the bot should do when its trigger starts it' : triggerProblem(config.trigger, config)
       if (problem) context.addIssue({ code: 'custom', path: ['trigger'], message: problem })
     }
+    const names = config.tests.map(({ name }) => name)
+    const twice = names.find((name, index) => names.indexOf(name) !== index)
+    if (twice !== undefined) context.addIssue({ code: 'custom', path: ['tests'], message: `Two tests are called ${twice}` })
+    const blank = config.kind === 'agent' && config.tests.find(({ task }) => !task.trim())
+    if (blank) context.addIssue({ code: 'custom', path: ['tests'], message: `Give the test ${blank.name} a task` })
     if (config.kind !== 'workflow') return
     const problems = workflowProblems(config.workflow ?? { steps: [], edges: [] }, config.secrets, config.connections)
     const uses = (...types: StepType[]) => config.workflow?.steps.some(({ type }) => types.includes(type))
@@ -147,4 +155,5 @@ export const defaultBot = (providerId = ''): BotConfig => ({
   commands: NO_COMMAND_RULES,
   schedule: null,
   trigger: null,
+  tests: [],
 })

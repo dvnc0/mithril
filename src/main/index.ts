@@ -24,9 +24,11 @@ import { RunManager, type SpawnWorker } from './runs.ts'
 import { McpHub } from './mcp.ts'
 import { autostartFile, BACKGROUND_FLAG, setStartAtLogin, startsAtLogin } from './autostart.ts'
 import { Planned, Scheduler } from './scheduler.ts'
+import { TestQueue, withTests } from './tests.ts'
 import { Triggers, Watched } from './triggers.ts'
 import { filesIn, readNewFile } from './watch.ts'
 import { makeNotice } from '../shared/notice.ts'
+import { isOver } from '../shared/report.ts'
 import { newTask } from '../shared/trigger.ts'
 import { rivalOf, RemoteAnswers } from './answers.ts'
 import { Notices } from './notices.ts'
@@ -212,10 +214,20 @@ async function main(): Promise<void> {
         if (update.type === 'run' && update.run.status === 'failed' && store.runEvents(update.run.id).some(({ event }) => event.type === 'run.started' && event.trigger === 'trigger')) {
           notify(`${update.run.botName} failed`, update.run.reason ?? 'See its log for what went wrong')
         }
+        if (update.type === 'run' && isOver(update.run)) tests.ended(update.run)
         reports.changed()
         updateTray()
       }
     },
+  })
+  const tests = new TestQueue({
+    store,
+    isBusy: (id) => runs.isActive(id),
+    start: (bot, name, by) => {
+      const test = bot.config.tests.find((other) => other.name === name)
+      if (test) runs.start(bot, test.task, { trigger: by, test: name })
+    },
+    problem: (bot, reason) => notify(`The tests of ${bot.config.name} stopped`, reason),
   })
   /** Bots that may start by themselves. */
   const freeBots = () => {
@@ -330,6 +342,14 @@ async function main(): Promise<void> {
       if (!bot) throw new Error('That bot no longer exists')
       return triggers.look(bot)
     },
+    'tests:run': async ({ botId, names }, source) => {
+      await cleanup
+      const bot = store.getBot(botId)
+      if (bot) void learnModels(bot.config)
+      tests.add(botId, names, source)
+      return null
+    },
+    'tests:results': (id) => tests.results(id),
     'folders:status': () => folders.status(),
     'folders:resolve': async (decision) => {
       await folders.resolve(decision)
@@ -356,7 +376,7 @@ async function main(): Promise<void> {
       await move(ids)
       return store.listBots().filter((bot) => ids.includes(bot.id))
     },
-    'bots:versions': (id) => store.botVersions(id),
+    'bots:versions': (id) => withTests(store, id, store.botVersions(id)),
     'bots:restore': async ({ id, seq }) => {
       const bot = store.getBot(id)
       const version = store.botVersions(id).find((other) => other.seq === seq)
@@ -454,6 +474,9 @@ async function main(): Promise<void> {
       return runs.start(bot, task, { trigger: source })
     },
     'runs:stop': async (id) => {
+      const run = store.getRun(id)
+      // Stopping a test stops the ones after it too.
+      if (run && run.test !== null) tests.cancel(run.botId)
       await runs.stop(id)
       return null
     },
@@ -590,6 +613,7 @@ async function main(): Promise<void> {
     quitting = true
     event.preventDefault()
     scheduler.stop()
+    tests.close()
     control?.close()
     void Promise.allSettled([runs.stopAll(), folders.stop(), notices.stop(), answers.stop(), triggers.stop()]).finally(() => {
       readyToQuit = true

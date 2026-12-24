@@ -20,14 +20,14 @@ export function HistoryTab({ bot, providers, dirty }: { bot: Bot; providers: Pro
     <>
       <ErrorNote message={error} />
       <ul className="list">
-        {versions.map(({ seq, savedAt, from, config }, index) => {
+        {versions.map(({ seq, savedAt, from, config, tests }, index) => {
           const earlier = versions[index + 1]
           const isOpen = seq === openSeq
           return (
             <li key={seq}>
               <button aria-expanded={isOpen} onClick={() => setOpenSeq(isOpen ? null : seq)}>
                 <strong>{new Date(savedAt).toLocaleString()}</strong>
-                <span className="clip hint">{[index === 0 && 'Current', from && ORIGIN[from], !earlier && 'Oldest version'].filter(Boolean).join(', ')}</span>
+                <span className="clip hint">{[index === 0 && 'Current', from && ORIGIN[from], !earlier && 'Oldest version', tests && `${tests.passed} of ${tests.total} tests passed`].filter(Boolean).join(', ')}</span>
               </button>
               {isOpen && (
                 <div className="version">

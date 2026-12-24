@@ -49,6 +49,8 @@ const CHECKS: Record<keyof BotConfig, Check> = {
   },
   schedule: (before, after) => (same(before.schedule, after.schedule) ? [] : ['Changes when it runs by itself']),
   trigger: (before, after) => (same(before.trigger, after.trigger) ? [] : [after.trigger ? `Starts by itself when ${describeTrigger(after.trigger)}` : 'No longer starts when there is news']),
+  // They run only when the user asks, with the access the bot already has.
+  tests: () => [],
   workflow: (before, after) => [...list('Hands work to other bots', added(handoffTargets(before), handoffTargets(after))), ...weakenedApprovals(before, after)],
 }
 
