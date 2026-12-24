@@ -464,7 +464,7 @@ export class Store {
     const row = this.db.prepare('SELECT info FROM models WHERE provider_id = ? AND model_id = ?').get(providerId, modelId)
     const price = this.db.prepare('SELECT input, output FROM prices WHERE provider_id = ? AND model_id = ?').get(providerId, modelId)
     if (!row && !price) return null
-    const known = row ? ModelInfo.parse(JSON.parse(String(row['info']))) : { id: modelId, inputPrice: null, outputPrice: null, vision: null, tools: null }
+    const known = row ? ModelInfo.parse(JSON.parse(String(row['info']))) : { id: modelId, inputPrice: null, outputPrice: null, vision: null, tools: null, maxOutput: null }
     return price ? { ...known, inputPrice: Number(price['input']), outputPrice: Number(price['output']) } : known
   }
 

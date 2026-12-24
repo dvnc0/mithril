@@ -8,7 +8,7 @@ import { expect, test } from 'vitest'
 import { BotConfig, defaultBot, modelProblems, modelsOf, type Bot } from '../shared/bot.ts'
 import type { Run } from '../shared/events.ts'
 import { fromYaml, toYaml } from '../shared/document.ts'
-import { costOf, type ModelInfo } from '../shared/model.ts'
+import { answerLimit, costOf, type ModelInfo } from '../shared/model.ts'
 import { nextTime, type Schedule } from '../shared/schedule.ts'
 import { writeBriefing } from './briefing.ts'
 import { fetchModels } from './models.ts'
@@ -19,7 +19,7 @@ import { Store } from './store.ts'
 
 const model = (modelId: string, providerId = 'p') => ({ providerId, modelId })
 const bot = (extra: Partial<BotConfig> = {}): BotConfig => BotConfig.parse({ ...defaultBot('p'), name: 'B', model: model('main'), ...extra })
-const info = (extra: Partial<ModelInfo> = {}): ModelInfo => ({ id: 'x', inputPrice: 1, outputPrice: 2, vision: true, tools: true, ...extra })
+const info = (extra: Partial<ModelInfo> = {}): ModelInfo => ({ id: 'x', inputPrice: 1, outputPrice: 2, vision: true, tools: true, maxOutput: null, ...extra })
 
 test('a bot saved before routing, schedules and cost limits still loads', () => {
   const old = JSON.parse(JSON.stringify(bot())) as Record<string, unknown> & { limits: Record<string, unknown> }
@@ -72,8 +72,8 @@ test('providers go by name wherever a model is named', () => {
 
 test('prices and abilities are read when a provider gives them', async () => {
   const data = [
-    { id: 'full', pricing: { prompt: '0.000003', completion: '0.000015' }, architecture: { input_modalities: ['text', 'image'] }, supported_parameters: ['tools'] },
-    { id: 'auto', pricing: { prompt: '-1', completion: '-1' }, architecture: { input_modalities: ['text'] }, supported_parameters: [] },
+    { id: 'full', pricing: { prompt: '0.000003', completion: '0.000015' }, architecture: { input_modalities: ['text', 'image'] }, supported_parameters: ['tools'], context_length: 200_000, top_provider: { max_completion_tokens: 64_000 } },
+    { id: 'auto', pricing: { prompt: '-1', completion: '-1' }, architecture: { input_modalities: ['text'] }, supported_parameters: [], context_length: 8192, top_provider: { max_completion_tokens: null } },
     { id: 'bare' },
   ]
   const server = createServer((_request, response) => void response.end(JSON.stringify({ data })))
@@ -81,9 +81,9 @@ test('prices and abilities are read when a provider gives them', async () => {
   try {
     const models = await fetchModels(`http://127.0.0.1:${(server.address() as AddressInfo).port}`, null)
     expect(models).toEqual([
-      { id: 'auto', inputPrice: null, outputPrice: null, vision: false, tools: false },
-      { id: 'bare', inputPrice: null, outputPrice: null, vision: null, tools: null },
-      { id: 'full', inputPrice: 3, outputPrice: 15, vision: true, tools: true },
+      { id: 'auto', inputPrice: null, outputPrice: null, vision: false, tools: false, maxOutput: 4096 },
+      { id: 'bare', inputPrice: null, outputPrice: null, vision: null, tools: null, maxOutput: null },
+      { id: 'full', inputPrice: 3, outputPrice: 15, vision: true, tools: true, maxOutput: 64_000 },
     ])
     expect(costOf({ inputTokens: 1_000_000, outputTokens: 100_000 }, models[2] ?? null)).toBeCloseTo(4.5)
     expect(costOf({ inputTokens: 1, outputTokens: 1 }, models[1] ?? null)).toBeNull()
@@ -267,4 +267,14 @@ test('the login entry quotes its command, and can be removed', () => {
   setStartAtLogin(file, null)
   expect(startsAtLogin(file)).toBe(false)
   rmSync(dir, { recursive: true })
+})
+
+test('answers through OpenRouter are always limited, and others only if the user says so', () => {
+  const router = 'https://openrouter.ai/api/v1'
+  expect(answerLimit(null, router, null)).toBe(16_000)
+  expect(answerLimit(null, router, info({ maxOutput: 64_000 }))).toBe(16_000)
+  expect(answerLimit(null, router, info({ maxOutput: 4096 }))).toBe(4096)
+  expect(answerLimit(50_000, router, info({ maxOutput: 4096 }))).toBe(50_000)
+  expect(answerLimit(null, 'http://localhost:11434/v1', info({ maxOutput: 4096 }))).toBeNull()
+  expect(answerLimit(500, 'http://localhost:11434/v1', null)).toBe(500)
 })

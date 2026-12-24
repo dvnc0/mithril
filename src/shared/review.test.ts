@@ -29,6 +29,7 @@ test.each([
   ['any command', { commands: { only: ['git'], never: [] } }, { commands: { only: [], never: [] } }],
   ['a ban lifted', { commands: { only: [], never: ['*.env'] } }, { commands: { only: [], never: [] } }],
   ['more turns', {}, limits({ maxTurns: 500 })],
+  ['longer answers', {}, limits({ maxAnswerTokens: 50_000 })],
   ['no cost limit', limits({ maxCostUsd: 1 }), limits({ maxCostUsd: null })],
   ['a bigger computer', {}, { sandbox: { memoryMb: 9000, cpus: 2, diskGb: 20 } }],
   ['a bigger disk', {}, { sandbox: { memoryMb: 2048, cpus: 2, diskGb: 21 } }],

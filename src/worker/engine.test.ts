@@ -13,14 +13,14 @@ import { xdotool } from '../shared/computer.ts'
 let close = () => {}
 afterEach(() => close())
 
-async function run(replies: Reply[], options: Partial<EngineDeps> & { maxTurns?: number; resume?: PausedState; plain?: boolean; tools?: ToolName[]; strategy?: Routing['strategy']; others?: string[]; connected?: WorkerStart['connected'] } = {}) {
+async function run(replies: Reply[], options: Partial<EngineDeps> & { maxTurns?: number; resume?: PausedState; plain?: boolean; tools?: ToolName[]; strategy?: Routing['strategy']; others?: string[]; connected?: WorkerStart['connected']; maxAnswer?: number } = {}) {
   const mock = await startMockOpenAI(replies)
   close = mock.close
   const events: WorkerEvent[] = []
   const deltas: Delta[] = []
   const commands: string[] = []
-  const { maxTurns = 10, resume = null, plain = false, tools = ['shell'], strategy = 'single', others = [], connected = [], ...deps } = options
-  const connection = { baseUrl: mock.baseUrl, api: 'chat', apiKey: 'sk-test-key' } as const
+  const { maxTurns = 10, resume = null, plain = false, tools = ['shell'], strategy = 'single', others = [], connected = [], maxAnswer = null, ...deps } = options
+  const connection = { baseUrl: mock.baseUrl, api: 'chat', apiKey: 'sk-test-key', maxAnswer } as const
   const outcome = await runAgent(
     {
       type: 'start',
@@ -239,7 +239,7 @@ test('a model is not called until the call is logged', async () => {
   const mock = await startMockOpenAI([{ text: 'ok' }])
   let confirm = () => {}
   const { model } = createModel(
-    { strategy: 'single', candidates: [{ baseUrl: mock.baseUrl, api: 'chat', apiKey: null, modelId: 'm', use: '' }], classifier: null },
+    { strategy: 'single', candidates: [{ baseUrl: mock.baseUrl, api: 'chat', apiKey: null, modelId: 'm', use: '', maxAnswer: null }], classifier: null },
     (event) => (event.type === 'model.call' ? new Promise((resolve) => (confirm = () => resolve(event))) : Promise.resolve(event)),
   )
   close = mock.close
@@ -258,4 +258,15 @@ test('a plain question gets one answer, without tools or notes about a computer'
   expect(outcome).toMatchObject({ type: 'done', status: 'completed' })
   expect(requests[0]?.body['tools'] ?? []).toEqual([])
   expect(JSON.stringify(requests[0]?.body)).not.toContain('Linux computer')
+})
+
+test('an answer limit is sent only if there is one, and a cut-off answer says what to do', async () => {
+  const free = await run([{ text: 'Hi' }])
+  expect(free.requests[0]?.body).not.toHaveProperty('max_completion_tokens')
+  close()
+  const { outcome, events, requests } = await run([{ text: 'Half an ans', finish: 'length' }], { maxAnswer: 500 })
+  expect(requests).toHaveLength(1)
+  expect(requests[0]?.body).toMatchObject({ max_completion_tokens: 500 })
+  expect(events.at(-1)).toMatchObject({ type: 'model.result', text: 'Half an ans', stopReason: 'maxTokens' })
+  expect(outcome).toMatchObject({ status: 'limit', reason: expect.stringContaining('Longest answer') })
 })

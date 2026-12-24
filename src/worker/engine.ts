@@ -4,6 +4,7 @@ import {
   BeforeModelCallEvent,
   BeforeToolCallEvent,
   InterruptResponseContent,
+  MaxTokensError,
   ModelStreamUpdateEvent,
   TextBlock,
   ToolResultBlock,
@@ -126,6 +127,9 @@ export async function runAgent(start: WorkerStart, deps: EngineDeps): Promise<Ou
     }
     return outcomeOf(stopReason)
   } catch (error) {
+    if (error instanceof MaxTokensError && !signal.aborted) {
+      return { type: 'done', status: 'limit', reason: 'The model’s answer was too long and was cut off. Raise “Longest answer” in the bot’s limits, or ask for less at once' }
+    }
     return signal.aborted
       ? { type: 'done', status: 'stopped', reason: null }
       : { type: 'done', status: 'failed', reason: errorMessage(error) }
