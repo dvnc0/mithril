@@ -42,7 +42,7 @@ export class Spending {
     const months = this.store.spendingByMonth(new Date(now.getFullYear() - 1, now.getMonth(), 1))
     return {
       month,
-      total: add('', rows),
+      total: add(rows),
       bots: grouped(rows, ({ botId }) => botId, (row) => names.get(row.botId) ?? `${row.botName} (deleted)`),
       models: grouped(rows, ({ modelId }) => modelId, ({ modelId }) => modelId || 'Unknown model'),
       months: months.some((other) => other.month === current) ? months : [{ month: current, costUsd: 0 }, ...months],
@@ -58,10 +58,10 @@ export class Spending {
 
 type Row = Omit<Spent, 'name'>
 
-function add(name: string, rows: Row[]): Spent {
+function add(rows: Row[]): Row {
   const sum = (key: keyof Row) => rows.reduce((total, row) => total + row[key], 0)
-  return { name, costUsd: sum('costUsd'), tokens: sum('tokens'), calls: sum('calls'), unpriced: sum('unpriced') }
+  return { costUsd: sum('costUsd'), tokens: sum('tokens'), calls: sum('calls'), unpriced: sum('unpriced') }
 }
 
 const grouped = <T extends Row>(rows: T[], keyOf: (row: T) => string, nameOf: (row: T) => string): Spent[] =>
-  [...Map.groupBy(rows, keyOf).values()].flatMap((group) => (group[0] ? [add(nameOf(group[0]), group)] : [])).toSorted((a, b) => b.costUsd - a.costUsd || b.tokens - a.tokens)
+  [...Map.groupBy(rows, keyOf).values()].flatMap((group) => (group[0] ? [{ name: nameOf(group[0]), ...add(group) }] : [])).toSorted((a, b) => b.costUsd - a.costUsd || b.tokens - a.tokens)
