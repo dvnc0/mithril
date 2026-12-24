@@ -10,6 +10,7 @@ import { ProviderInput, type Provider } from './provider.ts'
 import type { RunReport } from './report.ts'
 import { SecretInput, type Secret } from './secret.ts'
 import { AppSettings } from './settings.ts'
+import type { TestResults } from './test.ts'
 import { FileName, WorkspaceInput, type BotVersion, type FolderStatus, type Workspace } from './workspace.ts'
 
 const Id = z.string().min(1).max(100)
@@ -33,6 +34,9 @@ export const IPC_INPUTS = {
   'notices:read': Id,
   /** What a bot's trigger finds now. */
   'triggers:look': Id,
+  /** Null means all tests. */
+  'tests:run': z.strictObject({ botId: Id, names: z.array(z.string().max(80)).min(1).max(50).nullable() }),
+  'tests:results': Id,
   'folders:status': Nothing,
   /** Settles a difference between a bot and its file. `hash` is what the user looked at. */
   'folders:resolve': z.strictObject({ workspaceId: Id, path: FileName, hash: Hash.nullable(), use: z.enum(['file', 'app']) }),
@@ -118,6 +122,8 @@ export type IpcOutputs = {
   /** Acts on the answers that are there, and gives the start of what was found. */
   'notices:read': string
   'triggers:look': string
+  'tests:run': null
+  'tests:results': TestResults
   'folders:status': FolderStatus[]
   'folders:resolve': null
   'bots:save': Bot

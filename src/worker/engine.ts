@@ -45,12 +45,12 @@ export async function runAgent(start: WorkerStart, deps: EngineDeps): Promise<Ou
 
   /** Answers the gate gave for a call, which become that tool's result. */
   const gateNotes = new Map<string, string>()
-  const tools = createTools(start.tools, deps, gateNotes, start.connected)
+  const tools = start.plain ? [] : createTools(start.tools, deps, gateNotes, start.connected)
 
   const agent = new Agent({
     model: routed.model,
     ...(routed.retryStrategy && { retryStrategy: routed.retryStrategy }),
-    systemPrompt: [start.instructions.trim(), COMPUTER_NOTES, `# Access briefing\n${start.briefing}`].filter(Boolean).join('\n\n'),
+    systemPrompt: start.plain ? start.instructions : [start.instructions.trim(), COMPUTER_NOTES, `# Access briefing\n${start.briefing}`].filter(Boolean).join('\n\n'),
     tools,
     // Strands' sandbox feature is unused, so its built-in tools would run on the host. Never add them here:
     // every tool must go through `exec`, which runs inside the bot's container.

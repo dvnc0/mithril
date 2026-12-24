@@ -231,6 +231,26 @@ Servers that run as a local command are not supported yet. A bot's allowed sites
 - **Open computer** uses the bot's computer between runs, to sign in to a site or look around. While you have control you
   can open its browser, its files or a terminal.
 
+### Testing a bot
+
+The Tests tab keeps example tasks with what should come of them, to run again after you change the bot. **Make a test of it**
+turns a finished run into one. A test can check:
+
+- texts the answer must or must not say
+- files the bot must save
+- what a good answer is like, in your own words. The bot's main model compares the answer with that, which costs one more call
+  and can be wrong now and then
+
+A test without any of these passes if the bot finishes its task.
+
+**A test really does its task.** It uses the bot's models, secrets, connections and sites, so a bot that posts something will post
+it. It asks you like any run would. Only its computer and memory are new and empty, and are deleted afterwards. The same goes for
+bots it hands work to. Tests run one after another, and the bot can do nothing else meanwhile. They send no
+[messages](#messages-away-from-your-computer), except when they need you.
+
+The History tab shows how many tests passed for each version of the bot. `mithril bot test "Issue digest"` runs them from the command
+line, so an AI assistant can change a bot and check its work.
+
 The Memory tab shows what the bot remembers between runs, and lets you delete it. The History tab shows what each save of
 the bot changed, and can restore an earlier version.
 
@@ -313,6 +333,8 @@ secrets: [GITHUB_TOKEN]
 policy: { shell: allow, network.newDomain: ask, secrets.use: ask }
 commands: { only: [], never: ["*.env"] }
 schedule: { type: times, at: "09:00", days: [1, 2, 3, 4, 5] } # 0 is Sunday
+tests:
+  - { name: Short, judge: "At most five lines, and every issue has a link", avoids: ["I cannot"] }
 workflow:
   steps:
     - id: fetch

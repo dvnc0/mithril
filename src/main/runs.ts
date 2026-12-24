@@ -13,6 +13,7 @@ import { buildInput, toolsOf, type McpServer } from '../shared/mcp.ts'
 import { visibleIn } from '../shared/workspace.ts'
 import { costOf, type ModelRef } from '../shared/model.ts'
 import { answerOf, withFiles } from '../shared/report.ts'
+import { JUDGE_INSTRUCTIONS, judgeTask, problemsWith, readJudge } from '../shared/test.ts'
 import { TOOL_NAMES } from '../shared/policy.ts'
 import { FromWorker, PausedState, type HostRequest, type ToWorker, type WorkerModel, type WorkerStart } from '../shared/worker.ts'
 import type { BlobStore } from './blobs.ts'
@@ -46,7 +47,7 @@ type Deps = {
   notify?: (title: string, body: string, runId: string) => void
 }
 
-type StartOptions = { parentRunId?: string | null; trigger?: Source }
+type StartOptions = { parentRunId?: string | null; trigger?: Source; /** The name of one of the bot's tests, whose task this is. */ test?: string | null }
 
 type StopReason = Extract<AuditEvent, { type: 'run.stop_requested' }>['by']
 
@@ -81,6 +82,8 @@ type ActiveRun = {
   isVisit: boolean
   /** Open sessions with MCP servers, by id. */
   sessions: Map<string, Promise<McpSession>>
+  /** The bot is done, and a model checks its answer. */
+  judging: boolean
   /** True when an earlier part of this run used a different container. */
   newComputer: boolean
   stopping: StopReason | null
@@ -97,17 +100,23 @@ export class RunManager {
   private readonly launches = new Set<Promise<void>>()
   private readonly busyBots = new Set<string>()
   private closing = false
+  /** Computers of tests that are over. They can be deleted once no container uses them. */
+  private readonly leftovers = new Set<string>()
+  private containersGone = true
 
   constructor(private readonly deps: Deps) {}
 
   /** Closes out runs that were in progress when the app last exited. Runs awaiting approval keep waiting. */
   recover(): void {
     const reason = 'Mithril closed while this run was in progress'
-    for (const run of this.deps.store.unfinishedRuns()) this.finishRecord(run.id, 'interrupted', reason)
+    this.containersGone = false
+    for (const run of this.deps.store.unfinishedRuns()) this.finishRecord(run.id, 'interrupted', reason, true)
   }
 
   /** Carries on runs whose handoff ended while the app was closing. Needs leftover containers to be gone. */
   resumeWaiting(): void {
+    this.containersGone = true
+    this.clearLeftovers()
     for (const run of this.deps.store.waitingRuns()) this.resumeIfDecided(run.id)
   }
 
@@ -130,17 +139,17 @@ export class RunManager {
     }
   }
 
-  start(bot: Bot, task: string, { parentRunId = null, trigger = 'user' }: StartOptions = {}): Run {
+  start(bot: Bot, task: string, { parentRunId = null, trigger = 'user', test = null }: StartOptions = {}): Run {
     if (this.isActive(bot.id)) throw new Error('This bot is already running or waiting for you')
     if (trigger !== 'computer' && modelsOf(bot.config).some(({ providerId }) => !this.deps.store.getProvider(providerId))) {
       throw new Error('A provider this bot uses no longer exists. Choose another in Settings.')
     }
-    const run = this.deps.store.createRun(bot, task, parentRunId)
+    const run = this.deps.store.createRun(bot, task, parentRunId, test)
     this.deps.publish({ type: 'run', run })
     const active = this.activate(run, bot.config, 0, false)
     active.isVisit = trigger === 'computer'
     this.track(active, async () => {
-      this.record(active, { type: 'run.started', botId: bot.id, config: bot.config, task, parentRunId, trigger })
+      this.record(active, { type: 'run.started', botId: bot.id, config: bot.config, task, parentRunId, trigger, test })
       if (active.isVisit) return this.visit(active)
       await this.launch(active, null)
     })
@@ -229,7 +238,7 @@ export class RunManager {
     const active = this.active.get(runId)
     if (!active) {
       // Waiting since before the app restarted, so there is nothing to shut down.
-      if (this.deps.store.getRun(runId)?.status === 'waiting') this.finishRecord(runId, 'stopped', stopText(by))
+      if (this.deps.store.getRun(runId)?.status === 'waiting') this.finishRecord(runId, 'stopped', stopText(by), true)
       return
     }
     if (!active.stopping && !active.finished) {
@@ -299,7 +308,7 @@ export class RunManager {
   private activate(run: Run, config: BotConfig, activeMs: number, newComputer: boolean): ActiveRun {
     const active: ActiveRun = {
       run, config, phase: 'starting', hidden: [], apiKeys: new Map(), secrets: [], placeholders: new Map(), egress: null, container: null, worker: null,
-      timer: null, runningSince: null, activeMs, notes: new Set(), blocked: new Map(), userControl: false, heldSteps: [], wake: null, isVisit: false, sessions: new Map(), newComputer, stopping: null, finished: null,
+      timer: null, runningSince: null, activeMs, notes: new Set(), blocked: new Map(), userControl: false, heldSteps: [], wake: null, isVisit: false, sessions: new Map(), judging: false, newComputer, stopping: null, finished: null,
       gatekeeper: this.gatekeeperFor(run, config, []),
     }
     this.active.set(run.id, active)
@@ -352,7 +361,7 @@ export class RunManager {
       }
       if (this.remainingLimits(active).ms <= 0) return this.finish(active, 'limit', 'Reached the time limit')
       const position = locate(workflow, active.run.task, store.runEvents(active.run.id).map(({ event }) => event))
-      if (!position) return this.finish(active, 'completed', null)
+      if (!position) return this.conclude(active)
       const { step } = position
       if (!position.started) this.record(active, { type: 'step.started', stepId: step.id, kind: step.type })
       const result = await this.perform(active, position, saved)
@@ -391,7 +400,7 @@ export class RunManager {
     }
     if (step.type === 'message') {
       const message = text(step.text)
-      if (step.notify) this.deps.notify?.(active.config.name, redactText(message, active.hidden), active.run.id)
+      if (step.notify && !this.isTest(active.run)) this.deps.notify?.(active.config.name, redactText(message, active.hidden), active.run.id)
       return succeeded(message)
     }
     if (step.type === 'pick') return pick(text(step.source), step.path)
@@ -533,12 +542,13 @@ export class RunManager {
   /** Null means there is no such memory. Values are redacted, so a secret cannot be kept this way. */
   private memory({ run, hidden }: ActiveRun, action: 'remember' | 'recall' | 'forget', key: string, value: string): string | null {
     const { store } = this.deps
+    const home = this.homeOf(run)
     const name = redactText(key, hidden)
     if (!name.trim() || name.length > 200) throw new Error('The name of a memory must have 1 to 200 characters')
     if (value.length > 50_000) throw new Error('A memory can hold at most 50,000 characters')
-    if (action === 'recall') return store.recall(run.botId, name)
-    if (action === 'forget') store.forget(run.botId, name)
-    else store.remember(run.botId, name, redactText(value, hidden))
+    if (action === 'recall') return store.recall(home, name)
+    if (action === 'forget') store.forget(home, name)
+    else store.remember(home, name, redactText(value, hidden))
     return action === 'forget' ? `Forgot ${name}` : value
   }
 
@@ -579,13 +589,14 @@ export class RunManager {
     if (!bot) return failed(`there is no bot called ${name}`)
     if (this.isActive(bot.id)) return failed(`${name} is busy with another run`)
     const copied: string[] = []
+    const home = this.homeOf(active.run, bot.id)
     try {
       await this.whileIdle(bot.id, async () => {
         for (const path of files) {
           const data = await sandbox.readFile(container, path, MAX_ARTIFACT_BYTES)
           const fileName = basename(path)
           this.record(active, { type: 'file.uploaded', botId: bot.id, name: fileName, size: data.length, hash: blobs.save(data) })
-          await sandbox.upload(bot.id, fileName, data)
+          await sandbox.upload(home, fileName, data)
           copied.push(`/workspace/uploads/${fileName}`)
         }
       })
@@ -593,6 +604,7 @@ export class RunManager {
       const child = this.start(bot, withFiles(task, copied), { parentRunId: active.run.id, trigger: 'handoff' })
       this.record(active, { type: 'handoff.started', stepId, botId: bot.id, botName: name, childRunId: child.id, files: copied })
     } catch (error) {
+      if (home !== bot.id) this.clearHome(home)
       return failed(errorMessage(error))
     }
     return this.pauseStep(active)
@@ -615,6 +627,21 @@ export class RunManager {
       return this.finish(active, 'limit', 'Reached a limit for this run')
     }
     const container = active.container ?? ''
+    this.launchWorker(active, {
+      type: 'start',
+      container,
+      task,
+      instructions: config.instructions,
+      briefing: writeBriefing(config, active.secrets, store.runApprovals(run.id), active.newComputer, store.listMemories(this.homeOf(run)).map(({ key }) => key)),
+      models: this.workerModels(active, only),
+      limits: { maxTurns: remaining.turns, maxTokens: remaining.tokens },
+      resume,
+      tools: TOOL_NAMES.filter((name) => config.policy[name] !== 'deny'),
+      connected: this.connectedTools(active).map(({ id, server, tool }) => ({ id, description: `[${server}] ${tool.description}`, inputSchema: tool.inputSchema })),
+    })
+  }
+
+  private launchWorker(active: ActiveRun, start: WorkerStart): void {
     const worker: WorkerHandle = this.deps.spawnWorker({
       onMessage: (raw) => {
         if (active.worker === worker) this.onMessage(active, worker, raw)
@@ -624,18 +651,7 @@ export class RunManager {
       },
     })
     active.worker = worker
-    worker.send({
-      type: 'start',
-      container,
-      task,
-      instructions: config.instructions,
-      briefing: writeBriefing(config, active.secrets, store.runApprovals(run.id), active.newComputer, store.listMemories(run.botId).map(({ key }) => key)),
-      models: this.workerModels(active, only),
-      limits: { maxTurns: remaining.turns, maxTokens: remaining.tokens },
-      resume,
-      tools: TOOL_NAMES.filter((name) => config.policy[name] !== 'deny'),
-      connected: this.connectedTools(active).map(({ id, server, tool }) => ({ id, description: `[${server}] ${tool.description}`, inputSchema: tool.inputSchema })),
-    })
+    worker.send(start)
   }
 
   private workerModels({ config, apiKeys }: ActiveRun, only?: ModelRef): WorkerStart['models'] {
@@ -653,10 +669,98 @@ export class RunManager {
     }
   }
 
+  /** The bot did all it had to. A test still has to be checked. */
+  private async conclude(active: ActiveRun): Promise<void> {
+    const test = active.config.tests.find(({ name }) => name === active.run.test)
+    if (!test) return this.finish(active, 'completed', null)
+    active.worker?.kill()
+    active.worker = null
+    const events = this.deps.store.runEvents(active.run.id).map(({ event }) => event)
+    const outcome = { answer: answerOf(events), files: events.flatMap((event) => (event.type === 'artifact.saved' ? [event.name] : [])) }
+    const problems = problemsWith(test, outcome)
+    // An answer that already failed is not worth another call.
+    if (problems.length > 0 || !test.judge.trim()) return this.settleTest(active, problems)
+    const { tokens } = this.remainingLimits(active)
+    if (tokens <= 0) return this.finish(active, 'limit', 'Reached the token limit before the answer could be checked')
+    active.judging = true
+    this.record(active, { type: 'test.judging' })
+    if (active.apiKeys.size === 0) await this.loadKeys(active)
+    if (active.finished) return
+    active.phase = 'running'
+    this.startClock(active)
+    this.launchWorker(active, {
+      type: 'start', plain: true, container: '', task: judgeTask(test, outcome), instructions: JUDGE_INSTRUCTIONS, briefing: '',
+      models: this.workerModels(active, active.config.model), limits: { maxTurns: 1, maxTokens: tokens }, resume: null, tools: [], connected: [],
+    })
+  }
+
+  private lastReply(active: ActiveRun): string {
+    const last = this.deps.store.runEvents(active.run.id).findLast(({ event }) => event.type === 'model.result')?.event
+    return last?.type === 'model.result' ? last.text : ''
+  }
+
+  private settleTest(active: ActiveRun, problems: string[]): void {
+    this.recordVerdict(active.run, problems)
+    void this.finish(active, 'completed', null)
+  }
+
+  private recordVerdict(run: Run, problems: string[]): void {
+    const { store, publish } = this.deps
+    const verdict = { passed: problems.length === 0, problems }
+    const record = store.transaction(() => {
+      store.setVerdict(run.id, verdict)
+      return store.append(run.id, { type: 'test.finished', test: run.test ?? '', ...verdict })
+    })
+    publish({ type: 'record', record })
+  }
+
+  /** Bots that a test hands work to are part of the test. */
+  private testOf(run: Run): string | null {
+    let root = run
+    while (root.parentRunId !== null) {
+      const parent = this.deps.store.getRun(root.parentRunId)
+      if (!parent) break
+      root = parent
+    }
+    return root.test === null ? null : root.id
+  }
+
+  private isTest(run: Run): boolean {
+    return this.testOf(run) !== null
+  }
+
+  /** Whose computer and memories a run uses. Tests start with new ones, so that they are repeatable and leave the bot's alone. */
+  private homeOf(run: Run, botId = run.botId): string {
+    const test = this.testOf(run)
+    return test === null ? botId : `test-${test}-${botId}`
+  }
+
+  private clearHome(home: string): void {
+    for (const { key } of this.deps.store.listMemories(home)) this.deps.store.forget(home, key)
+    this.leftovers.add(home)
+    if (this.containersGone) this.clearLeftovers()
+  }
+
+  private clearLeftovers(): void {
+    for (const home of this.leftovers) {
+      this.leftovers.delete(home)
+      const work = this.deps.sandbox
+        .resetWorkspace(home)
+        .catch((error: unknown) => console.error('Could not delete the computer of a test:', errorMessage(error)))
+        .finally(() => this.launches.delete(work))
+      this.launches.add(work)
+    }
+  }
+
+  private async loadKeys(active: ActiveRun): Promise<void> {
+    for (const { providerId } of modelsOf(active.config)) active.apiKeys.set(providerId, await this.deps.apiKeyFor(providerId))
+    active.hidden = [...new Set([...active.hidden, ...[...active.apiKeys.values()].filter((key) => key !== null)])]
+  }
+
   private async startComputer(active: ActiveRun): Promise<void> {
     const { sandbox, startEgress = EgressProxy.start } = this.deps
     const { config, run } = active
-    for (const { providerId } of modelsOf(config)) active.apiKeys.set(providerId, await this.deps.apiKeyFor(providerId))
+    await this.loadKeys(active)
     active.secrets = await this.deps.secretsFor(config.secrets, this.workspaceOf(active))
     active.hidden = [...active.secrets.map(({ value }) => value), ...[...active.apiKeys.values()].filter((key) => key !== null)]
     active.gatekeeper = this.gatekeeperFor(run, config, active.secrets.flatMap(({ hosts }) => hosts))
@@ -666,7 +770,7 @@ export class RunManager {
     active.placeholders = new Map(placed.map(({ name, placeholder }) => [name, placeholder]))
     active.egress = await startEgress({ dir, secrets: placed, policy: this.egressPolicy(active) })
     active.container = await sandbox.start({
-      botId: run.botId,
+      botId: this.homeOf(run),
       runId: run.id,
       ...config.sandbox,
       egressDir: dir,
@@ -729,7 +833,9 @@ export class RunManager {
         case 'paused':
           return this.pause(active, message.state)
         case 'done':
+          if (active.judging && message.status === 'completed') return this.settleTest(active, readJudge(this.lastReply(active)))
           if (active.config.kind === 'workflow' && message.status === 'completed') return this.finishAgentStep(active, worker)
+          if (message.status === 'completed') return this.track(active, () => this.conclude(active))
           return void this.finish(active, message.status, message.reason)
       }
     } catch (error) {
@@ -935,23 +1041,27 @@ export class RunManager {
       finalReason = [finalReason, `The bot's computer could not be shut down: ${errorMessage(error)}`].filter(Boolean).join('. ')
     }
     try {
-      this.finishRecord(active.run.id, status, finalReason)
+      this.finishRecord(active.run.id, status, finalReason, active.stopping !== null && active.stopping !== 'time limit')
     } finally {
       this.active.delete(active.run.id)
     }
   }
 
-  private finishRecord(runId: string, status: RunStatus, reason: string | null): void {
+  /** `cutOff` means that how the run ended says nothing about the bot. */
+  private finishRecord(runId: string, status: RunStatus, reason: string | null, cutOff = false): void {
     const { store, publish } = this.deps
+    const ended = store.getRun(runId)
     const cancelled = store.runApprovals(runId).filter((approval) => approval.status === 'pending')
     try {
+      if (ended?.test && !ended.verdict && !cutOff) this.recordVerdict(ended, [`The run did not finish: ${reason ?? status}`])
       publish({ type: 'record', record: store.append(runId, { type: 'run.finished', status, reason }) })
     } catch (error) {
       console.error('Could not write the final audit entry:', errorMessage(error))
     }
     publish({ type: 'run', run: store.finishRun(runId, status, reason) })
     for (const approval of cancelled) publish({ type: 'approval', approval: { ...approval, status: 'cancelled' } })
-    const parent = store.getRun(runId)?.parentRunId
+    if (ended && this.isTest(ended)) this.clearHome(this.homeOf(ended))
+    const parent = ended?.parentRunId
     if (parent) this.resumeIfDecided(parent)
   }
 

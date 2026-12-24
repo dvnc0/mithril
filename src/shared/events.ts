@@ -1,6 +1,7 @@
 import { z } from 'zod'
 import { BotConfig } from './bot.ts'
 import { ApprovalSubject, type Approval } from './policy.ts'
+import { Verdict } from './test.ts'
 
 export const RunStatus = z.enum(['running', 'waiting', 'completed', 'stopped', 'limit', 'failed', 'interrupted'])
 export type RunStatus = z.infer<typeof RunStatus>
@@ -42,7 +43,7 @@ export type WorkerEvent = z.infer<typeof WorkerEvent>
 
 export const AuditEvent = z.discriminatedUnion('type', [
   ...WorkerEvent.options,
-  z.object({ type: z.literal('run.started'), botId: z.string(), config: BotConfig, task: z.string(), parentRunId: z.string().nullable().default(null), trigger: Source.default('user') }),
+  z.object({ type: z.literal('run.started'), botId: z.string(), config: BotConfig, task: z.string(), parentRunId: z.string().nullable().default(null), trigger: Source.default('user'), test: z.string().nullable().default(null) }),
   /** Another program changed something. Comes just before what it did. */
   z.object({ type: z.literal('control.used'), source: Source, action: z.string(), target: z.string().nullable() }),
   z.object({ type: z.literal('schedule.skipped'), botId: z.string(), reason: z.string() }),
@@ -79,6 +80,9 @@ export const AuditEvent = z.discriminatedUnion('type', [
   }),
   z.object({ type: z.literal('approval.requested'), approvalId: z.string(), subject: ApprovalSubject }),
   z.object({ type: z.literal('approval.decided'), approvalId: z.string(), subject: ApprovalSubject, approved: z.boolean(), answer: z.string().nullable().default(null), by: Source.default('user') }),
+  /** The bot is done with a test, and a model starts to compare its answer with what was expected. */
+  z.object({ type: z.literal('test.judging') }),
+  z.object({ type: z.literal('test.finished'), test: z.string(), ...Verdict.shape }),
   z.object({ type: z.literal('run.paused') }),
   z.object({ type: z.literal('run.resumed'), newComputer: z.boolean() }),
   z.object({ type: z.literal('run.stop_requested'), by: z.enum(['user', 'time limit', 'app exit']) }),
@@ -105,6 +109,10 @@ export type Run = {
   botName: string
   /** The run that handed off to this one. */
   parentRunId: string | null
+  /** The test of the bot that this run is. */
+  test: string | null
+  /** How that test went. Null until it is over, and if it was cut off. */
+  verdict: Verdict | null
   task: string
   status: RunStatus
   reason: string | null

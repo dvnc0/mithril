@@ -896,3 +896,43 @@ test('a trigger can watch a connection the bot may use', async ({ launch }) => {
     mcp.close()
   }
 })
+
+test('make a test of a run, change the bot, and see which version passed', async ({ launch }) => {
+  const { page, dataDir } = await launch([
+    { text: 'The sky is blue.' },
+    { command: 'ls -A /workspace; echo left > /workspace/mine.txt' }, { text: 'The sky is blue.' }, { text: 'PASS: it names the colour.' },
+    { command: 'ls -A /workspace' }, { text: 'The sky is green.' },
+  ])
+  const cli = cliIn(dataDir)
+  await page.getByLabel('Task').fill('What colour is the sky?')
+  await page.getByRole('button', { name: 'Start run' }).click()
+  await expect(page.locator('.finish')).toContainText('Completed', { timeout: 20_000 })
+  await page.getByRole('button', { name: 'Make a test of it' }).click()
+  await page.getByLabel('Answer must say').fill('blue')
+  await page.getByLabel('What a good answer is like').fill('Names the colour')
+  await page.getByRole('button', { name: 'Save changes' }).click()
+  await page.getByRole('button', { name: 'Run all tests' }).click()
+  await expect(page.getByText('1 of 1 passed as the bot is now')).toBeVisible({ timeout: 25_000 })
+  await page.screenshot({ path: 'test-results/tests.png' })
+  await page.getByRole('button', { name: 'Open its run' }).click()
+  await expect(page.locator('.finish').first()).toContainText('Test passed')
+  await page.screenshot({ path: 'test-results/test-run.png' })
+
+  const file = join(dataDir, 'tester.yaml')
+  writeFileSync(file, (await cli('bot', 'get', 'Tester')).replace(/^instructions: .*$/m, 'instructions: Be odd'))
+  await cli('bot', 'save', file, '--bot', 'Tester')
+  expect(await cli('bot', 'test-results', 'Tester')).toContain('changed since')
+  const outcome = await cli('bot', 'test', 'Tester')
+  expect(outcome).toContain('not passed')
+  expect(outcome).toContain('does not say “blue”')
+  // The second test did not find what the first one left.
+  const second = JSON.parse(await cli('run', 'list', '--json')) as { id: string }[]
+  expect(await cli('run', 'log', second[0]?.id ?? '')).not.toContain('mine.txt')
+  await page.getByRole('button', { name: 'History', exact: true }).click()
+  await expect(page.getByText('0 of 1 tests passed')).toBeVisible()
+  // The version before it had the test differs only in that, so it shares the result.
+  await expect(page.getByText('1 of 1 tests passed')).toHaveCount(2)
+  await page.screenshot({ path: 'test-results/test-history.png' })
+  const instance = createHash('sha256').update(dataDir).digest('hex').slice(0, 8)
+  await expect.poll(() => execFileSync('docker', ['volume', 'ls', '-q', '--filter', `name=mithril-${instance}-ws-test-`]).toString()).toBe('')
+})

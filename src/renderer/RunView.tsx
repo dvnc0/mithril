@@ -3,6 +3,7 @@ import type { AuditRecord, Run } from '../shared/events.ts'
 import { formatCost } from '../shared/model.ts'
 import type { Approval } from '../shared/policy.ts'
 import { call, onRunUpdate } from './api.ts'
+import { describeVerdict } from '../shared/test.ts'
 import { describeCall, SOURCE_NAMES } from '../shared/describe.ts'
 import { Desktop } from './Desktop.tsx'
 import { Icon } from './Icon.tsx'
@@ -10,7 +11,7 @@ import { Markdown } from './Markdown.tsx'
 import { NO_LIVE_TEXT, Timeline, type LiveText } from './Timeline.tsx'
 import { ErrorNote, OpenRun, StatusBadge, useAction } from './ui.tsx'
 
-export function RunView({ run, approvals, onRepeat }: { run: Run; approvals: Approval[]; onRepeat?: (task: string) => void }) {
+export function RunView({ run, approvals, onRepeat, onTest }: { run: Run; approvals: Approval[]; onRepeat?: (task: string) => void; onTest?: (task: string) => void }) {
   const [expanded, setExpanded] = useState(false)
   const [records, setRecords] = useState<AuditRecord[]>([])
   const [live, setLive] = useState<LiveText>(NO_LIVE_TEXT)
@@ -90,11 +91,17 @@ export function RunView({ run, approvals, onRepeat }: { run: Run; approvals: App
             Started by a handoff
           </button>
         )}
+        {run.test !== null && <span className="hint">{describeVerdict(run)}</span>}
         <Totals records={records} />
         <span className="spacer" />
         {isOver && !isVisit && onRepeat && run.task && (
           <button className="quiet" onClick={() => onRepeat(run.task)}>
             Use this task again
+          </button>
+        )}
+        {isOver && !isVisit && onTest && run.test === null && !parent && (
+          <button className="quiet" onClick={() => onTest(run.task)}>
+            Make a test of it
           </button>
         )}
         <button className="quiet" disabled={busy} onClick={() => void act(async () => void (await call('runs:export', run.id)))}>

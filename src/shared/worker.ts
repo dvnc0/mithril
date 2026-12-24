@@ -27,6 +27,8 @@ export type WorkerStart = {
   models: { strategy: Routing['strategy']; candidates: WorkerModel[]; classifier: WorkerModel | null }
   limits: { maxTurns: number; maxTokens: number }
   resume: PausedState | null
+  /** Only answers: no tools, and no word about a computer. */
+  plain?: boolean
   tools: ToolName[]
   /** Tools of connected servers. The main process makes the calls. */
   connected: { id: string; description: string; inputSchema: Record<string, unknown> }[]

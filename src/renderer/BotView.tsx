@@ -7,6 +7,7 @@ import type { Approval } from '../shared/policy.ts'
 import type { Provider } from '../shared/provider.ts'
 import type { Secret } from '../shared/secret.ts'
 import { withFiles } from '../shared/report.ts'
+import { describeVerdict } from '../shared/test.ts'
 import type { Workspace } from '../shared/workspace.ts'
 import { call } from './api.ts'
 import { BotForm } from './BotForm.tsx'
@@ -16,6 +17,7 @@ import { Canvas } from './Canvas.tsx'
 import { Icon } from './Icon.tsx'
 import { RunView } from './RunView.tsx'
 import { ErrorNote, StatusBadge, useAction } from './ui.tsx'
+import { newTest, TestsTab } from './TestsTab.tsx'
 import { ImportReview, YamlEditor } from './YamlEditor.tsx'
 
 export type ImportedBot = { config: BotConfig; missingProvider: string | null }
@@ -38,7 +40,8 @@ type Props = {
   onDirty: (dirty: boolean) => void
 }
 
-type EditorProps = Pick<Props, 'bot' | 'workspace' | 'workspaces' | 'bots' | 'providers' | 'secrets' | 'servers' | 'imported' | 'onSaved' | 'onDeleted'> & {
+type EditorProps = Pick<Props, 'bot' | 'workspace' | 'workspaces' | 'bots' | 'providers' | 'secrets' | 'servers' | 'imported' | 'runs' | 'onSaved' | 'onDeleted'> & {
+  onOpenRun: (runId: string) => void
   tab: Exclude<Tab, 'run' | 'memory' | 'history'>
   draft: BotConfig
   onDraft: Dispatch<SetStateAction<BotConfig>>
@@ -47,7 +50,7 @@ type EditorProps = Pick<Props, 'bot' | 'workspace' | 'workspaces' | 'bots' | 'pr
   onDiscard: () => void
 }
 
-const TAB_LABELS: Record<Tab, string> = { run: 'Run', settings: 'Settings', steps: 'Steps', yaml: 'YAML', memory: 'Memory', history: 'History' }
+const TAB_LABELS: Record<Tab, string> = { run: 'Run', settings: 'Settings', steps: 'Steps', yaml: 'YAML', tests: 'Tests', memory: 'Memory', history: 'History' }
 
 /** The form, the canvas, and the YAML all edit one draft, so switching between them loses nothing. */
 export function BotView({ bot, workspace, workspaces, bots, imported, providers, secrets, servers, approvals, runs, ready, onSaved, onDeleted, onDirty }: Props) {
@@ -55,6 +58,7 @@ export function BotView({ bot, workspace, workspaces, bots, imported, providers,
   const [original, setOriginal] = useState(() => bot?.config ?? imported?.config ?? defaultBot(providers[0]?.id))
   const [draft, setDraft] = useState(original)
   const [version, setVersion] = useState(0)
+  const [shownRun, setShownRun] = useState<string | null>(null)
   const dirty = JSON.stringify(draft) !== JSON.stringify(original)
   useEffect(() => {
     onDirty(dirty || (imported !== null && !bot))
@@ -70,7 +74,7 @@ export function BotView({ bot, workspace, workspaces, bots, imported, providers,
     setDraft(bot.config)
     setVersion((count) => count + 1)
   }, [bot])
-  const tabs: Tab[] = [...(bot ? (['run'] as const) : []), 'settings', ...(draft.kind === 'workflow' ? (['steps'] as const) : []), 'yaml', ...(bot ? (['memory', 'history'] as const) : [])]
+  const tabs: Tab[] = [...(bot ? (['run'] as const) : []), 'settings', ...(draft.kind === 'workflow' ? (['steps'] as const) : []), 'yaml', 'tests', ...(bot ? (['memory', 'history'] as const) : [])]
   return (
     <>
       <header className="page-head">
@@ -85,13 +89,25 @@ export function BotView({ bot, workspace, workspaces, bots, imported, providers,
         </nav>
       </header>
       {isStale && dirty && <p className="warn">This bot was changed somewhere else. Saving replaces that change; discarding shows it.</p>}
-      {bot && tab === 'run' && <RunTab bot={bot} runs={runs} approvals={approvals} ready={ready} />}
+      {bot && tab === 'run' && (
+        <RunTab
+          bot={bot} runs={runs} approvals={approvals} ready={ready} shown={shownRun}
+          onTest={(task) => {
+            setDraft((current) => ({ ...current, tests: [...current.tests, newTest(current.tests, task)] }))
+            setTab('tests')
+          }}
+        />
+      )}
       {bot && tab === 'memory' && <MemoryView botId={bot.id} />}
       {bot && tab === 'history' && <HistoryTab bot={bot} providers={providers} dirty={dirty} />}
       {tab !== 'run' && tab !== 'memory' && tab !== 'history' && (
         <EditorTabs
           key={version}
-          {...{ tab, draft, bot, workspace, workspaces, bots, providers, secrets, servers, imported, dirty }}
+          {...{ tab, draft, bot, workspace, workspaces, bots, providers, secrets, servers, imported, dirty, runs }}
+          onOpenRun={(runId) => {
+            setShownRun(runId)
+            setTab('run')
+          }}
           onDeleted={() => {
             onDirty(false)
             onDeleted()
@@ -118,10 +134,12 @@ export function BotView({ bot, workspace, workspaces, bots, imported, providers,
   )
 }
 
-function RunTab({ bot, runs, approvals, ready }: { bot: Bot; runs: Run[]; approvals: Approval[]; ready: boolean }) {
+type RunTabProps = { bot: Bot; runs: Run[]; approvals: Approval[]; ready: boolean; shown: string | null; onTest: (task: string) => void }
+
+function RunTab({ bot, runs, approvals, ready, shown, onTest }: RunTabProps) {
   const [task, setTask] = useState('')
   const [files, setFiles] = useState<string[]>([])
-  const [selectedId, setSelectedId] = useState<string | null>(null)
+  const [selectedId, setSelectedId] = useState(shown)
   const { busy, error, run: act } = useAction()
   const selected = runs.find((run) => run.id === selectedId) ?? runs[0]
   const running = runs.some((run) => run.status === 'running')
@@ -210,13 +228,13 @@ function RunTab({ bot, runs, approvals, ready }: { bot: Bot; runs: Run[]; approv
         <select aria-label="Show run" value={selected?.id} onChange={(event) => setSelectedId(event.target.value)}>
           {runs.map((run) => (
             <option key={run.id} value={run.id}>
-              {new Date(run.startedAt).toLocaleString()}: {run.task.slice(0, 80)}
+              {new Date(run.startedAt).toLocaleString()}: {describeVerdict(run) ?? run.task.slice(0, 80)}
             </option>
           ))}
         </select>
       )}
       {selected ? (
-        <RunView key={selected.id} run={selected} approvals={approvals} onRepeat={setTask} />
+        <RunView key={selected.id} run={selected} approvals={approvals} onRepeat={setTask} onTest={onTest} />
       ) : (
         <p className="empty">No runs yet. Describe a task above and the bot will work on it in its own computer.</p>
       )}
@@ -224,9 +242,9 @@ function RunTab({ bot, runs, approvals, ready }: { bot: Bot; runs: Run[]; approv
   )
 }
 
-type Tab = 'run' | 'settings' | 'steps' | 'yaml' | 'memory' | 'history'
+type Tab = 'run' | 'settings' | 'steps' | 'yaml' | 'tests' | 'memory' | 'history'
 
-function EditorTabs({ tab, draft, onDraft, dirty, onDiscard, bot, workspace, workspaces, bots, providers, secrets, servers, imported, onSaved, onDeleted, onValid }: EditorProps) {
+function EditorTabs({ tab, draft, onDraft, dirty, onDiscard, bot, workspace, workspaces, bots, providers, secrets, servers, imported, runs, onOpenRun, onSaved, onDeleted, onValid }: EditorProps) {
   const [saved, setSaved] = useState(false)
   const [valid, setValid] = useState(true)
   const { busy, error, run: act } = useAction()
@@ -261,6 +279,7 @@ function EditorTabs({ tab, draft, onDraft, dirty, onDiscard, bot, workspace, wor
           onChange={(edit) => change((current) => ({ ...current, workflow: edit(current.workflow ?? { steps: [], edges: [] }) }))}
         />
       )}
+      {tab === 'tests' && <TestsTab config={draft} bot={bot} runs={runs} dirty={dirty} onChange={(tests) => change((current) => ({ ...current, tests }))} onOpenRun={onOpenRun} />}
       {tab === 'yaml' && (
         <YamlEditor
           config={draft}
@@ -356,6 +375,7 @@ export function RunList({ runs, onOpen }: { runs: Run[]; onOpen: (run: Run) => v
           <button onClick={() => onOpen(run)}>
             <StatusBadge status={run.status} />
             <strong>{run.botName}</strong>
+            {run.test !== null && <span className="hint">{describeVerdict(run)}</span>}
             <span className="clip">{run.task}</span>
             <time className="hint">{new Date(run.startedAt).toLocaleString()}</time>
           </button>

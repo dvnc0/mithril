@@ -153,7 +153,7 @@ test('answers stop counting once a bot can write there', async () => {
   expect(blocked.text).toContain('Rival can also write here')
   // Its running copy keeps what it was started with.
   const run = store.createRun(rival, 'go')
-  store.append(run.id, { type: 'run.started', botId: rival.id, config: rival.config, task: 'go', parentRunId: null, trigger: 'user' })
+  store.append(run.id, { type: 'run.started', botId: rival.id, config: rival.config, task: 'go', parentRunId: null, trigger: 'user', test: null })
   store.saveBot(rival.id, bot({ name: 'Rival' }))
   expect(rivalOf(store, home, SETTINGS)).toBe('Rival')
   store.finishRun(run.id, 'completed', null)

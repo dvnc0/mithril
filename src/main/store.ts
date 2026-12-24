@@ -4,6 +4,7 @@ import { BotConfig, type Bot } from '../shared/bot.ts'
 import { AuditEvent, RunStatus, type AuditRecord, type Memory, type Run, type VerifyResult } from '../shared/events.ts'
 import { ApprovalStatus, ApprovalSubject, type Approval } from '../shared/policy.ts'
 import { McpAuth, McpTool, type McpServer } from '../shared/mcp.ts'
+import { Verdict } from '../shared/test.ts'
 import { ModelInfo, type ModelRef } from '../shared/model.ts'
 import type { Provider } from '../shared/provider.ts'
 import type { Secret } from '../shared/secret.ts'
@@ -81,7 +82,7 @@ export class Store {
     this.db = new DatabaseSync(path)
     this.db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;')
     this.db.exec(SCHEMA)
-    this.addColumn('runs', 'parent_run_id')
+    for (const column of ['parent_run_id', 'test', 'verdict']) this.addColumn('runs', column)
     this.addColumn('approvals', 'answer')
     this.transaction(() => this.addWorkspaces())
   }
@@ -503,12 +504,14 @@ export class Store {
     return this.db.prepare("SELECT 1 FROM runs WHERE bot_id = ? AND status = 'waiting'").get(botId) !== undefined
   }
 
-  createRun(bot: Bot, task: string, parentRunId: string | null = null): Run {
+  createRun(bot: Bot, task: string, parentRunId: string | null = null, test: string | null = null): Run {
     const run: Run = {
       id: shortId(),
       botId: bot.id,
       botName: bot.config.name,
       parentRunId,
+      test,
+      verdict: null,
       task,
       status: 'running',
       reason: null,
@@ -516,9 +519,27 @@ export class Store {
       finishedAt: null,
     }
     this.db
-      .prepare('INSERT INTO runs (id, bot_id, bot_name, parent_run_id, task, status, started_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
-      .run(run.id, run.botId, run.botName, parentRunId, run.task, run.status, run.startedAt)
+      .prepare('INSERT INTO runs (id, bot_id, bot_name, parent_run_id, test, task, status, started_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
+      .run(run.id, run.botId, run.botName, parentRunId, test, run.task, run.status, run.startedAt)
     return run
+  }
+
+  setVerdict(id: string, verdict: Verdict): void {
+    this.db.prepare('UPDATE runs SET verdict = ? WHERE id = ?').run(JSON.stringify(verdict), id)
+  }
+
+  /** The latest runs of a bot's tests, newest first, with the settings they used. */
+  testRuns(botId: string): { run: Run; config: BotConfig }[] {
+    return this.db
+      .prepare(
+        `SELECT *, (SELECT event FROM audit WHERE run_id = runs.id ORDER BY seq LIMIT 1) AS started
+         FROM runs WHERE bot_id = ? AND test IS NOT NULL ORDER BY rowid DESC LIMIT 300`,
+      )
+      .all(botId)
+      .flatMap((row) => {
+        const event = row['started'] === null ? null : AuditEvent.parse(JSON.parse(String(row['started'])))
+        return event?.type === 'run.started' ? [{ run: toRun(row), config: event.config }] : []
+      })
   }
 
   finishRun(id: string, status: RunStatus, reason: string | null): Run {
@@ -663,6 +684,8 @@ const toRun = (row: Row): Run => ({
   botId: String(row['bot_id']),
   botName: String(row['bot_name']),
   parentRunId: row['parent_run_id'] === null ? null : String(row['parent_run_id']),
+  test: row['test'] === null ? null : String(row['test']),
+  verdict: row['verdict'] === null ? null : Verdict.parse(JSON.parse(String(row['verdict']))),
   task: String(row['task']),
   status: RunStatus.parse(row['status']),
   reason: row['reason'] === null ? null : String(row['reason']),

@@ -17,7 +17,7 @@ const FILTERS = {
   all: { label: 'Everything', shows: () => true },
   replies: {
     label: 'Replies',
-    shows: ({ type }) => type === 'model.result' || type === 'step.finished' || type === 'artifact.saved',
+    shows: ({ type }) => type === 'model.result' || type === 'step.finished' || type === 'artifact.saved' || type === 'test.finished',
   },
   actions: { label: 'Actions', shows: ({ type }) => type === 'tool.call' || type === 'handoff.started' || type === 'secret.used' },
   network: { label: 'Network', shows: ({ type }) => type === 'network.request' },
@@ -30,6 +30,7 @@ function isProblem(event: AuditEvent, records: AuditRecord[]): boolean {
   if (event.type === 'model.result') return event.error !== null
   if (event.type === 'network.request') return !event.allowed
   if (event.type === 'step.finished') return event.status === 'error'
+  if (event.type === 'test.finished') return !event.passed
   if (event.type === 'run.finished') return event.status !== 'completed'
   return event.type === 'tool.call' && records.some(({ event: other }) => other.type === 'tool.result' && other.toolUseId === event.toolUseId && other.status === 'error')
 }
@@ -299,6 +300,14 @@ function Entry({ record, records, live }: { record: AuditRecord; records: AuditR
           {event.by === 'user' ? 'You' : capitalize(SOURCE_NAMES[event.by])} {event.subject.kind === 'question' ? (event.approved ? 'answered' : 'did not answer') : event.approved ? 'approved' : 'denied'}{' '}
           {describeSubject(event.subject)}
         </Note>
+      )
+    case 'test.judging':
+      return <Note record={record}>The bot is done. A model now compares its answer with what the test expects</Note>
+    case 'test.finished':
+      return (
+        <div className="entry finish">
+          <span className={`badge badge-${event.passed ? 'completed' : 'failed'}`}>{event.passed ? 'Test passed' : 'Test not passed'}</span> {event.problems.join('. ')}
+        </div>
       )
     case 'run.resumed':
       return <Note record={record}>Resumed{event.newComputer && ' on a restarted computer'}</Note>
