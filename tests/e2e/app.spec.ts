@@ -362,6 +362,12 @@ workflow:
 test('fall back to another model, with costs, filters, and a cost limit that needs prices', async ({ launch }) => {
   const { page, requests } = await launch([{ status: 401, body: '{"error":{"message":"out of credit"}}' }, { command: 'echo hi; exit 3' }, { text: 'Saved the day.' }])
   await page.getByRole('button', { name: 'Settings', exact: true }).click()
+  // Looking at an option and going back leaves nothing behind that would block saving.
+  await page.getByLabel('More models').selectOption('classifier')
+  await page.getByLabel('More models').selectOption('single')
+  await page.getByLabel('Instructions').fill('Be brief')
+  await page.getByRole('button', { name: 'Save changes' }).click()
+  await expect(page.getByText('Saved', { exact: true })).toBeVisible()
   await page.getByLabel('More models').selectOption('fallback')
   await page.getByRole('combobox', { name: 'Other model 1' }).fill('vendor/model-007')
   await page.getByRole('option', { name: 'vendor/model-007' }).click()

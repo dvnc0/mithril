@@ -22,6 +22,20 @@ export const Routing = z.strictObject({
 export type Routing = z.infer<typeof Routing>
 export const NO_ROUTING: Routing = { strategy: 'single', others: [], use: '', classifier: null }
 
+/**
+ * Changes the strategy and adds blank models for the user to fill in. Models the new strategy does not show are
+ * kept for switching back, unless they are blank: those would stop the bot from being saved with nothing to see.
+ */
+export function withStrategy(routing: Routing, strategy: Routing['strategy'], providerId: string): Routing {
+  const blank: ModelRef = { providerId, modelId: '' }
+  const isFilled = (model: ModelRef) => model.modelId.trim() !== ''
+  const filled = routing.others.filter(isFilled)
+  const shown = routing.others.length > 0 ? routing.others : [{ ...blank, use: '' }]
+  const others = { single: filled, images: (filled.length > 0 ? filled : shown).slice(0, 1), fallback: shown, classifier: shown }[strategy]
+  const classifier = strategy === 'classifier' ? (routing.classifier ?? blank) : routing.classifier && isFilled(routing.classifier) ? routing.classifier : null
+  return { ...routing, strategy, others, classifier }
+}
+
 /** What a provider says about a model. Null means it does not say. Prices are US dollars per million tokens. */
 export const ModelInfo = z.object({
   id: z.string(),
