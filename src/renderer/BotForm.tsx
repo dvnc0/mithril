@@ -52,6 +52,7 @@ export function BotForm({ config, providers, secrets, servers, saved, onChange }
         <div className="row">
           <NumberField label="Memory (MB)" value={config.sandbox.memoryMb} step={256} onChange={(memoryMb) => setSandbox({ memoryMb })} />
           <NumberField label="CPUs" value={config.sandbox.cpus} step={0.25} onChange={(cpus) => setSandbox({ cpus })} />
+          <NumberField label="Disk (GB)" value={config.sandbox.diskGb} step={1} onChange={(diskGb) => setSandbox({ diskGb })} />
         </div>
       </fieldset>
       <fieldset className="card">

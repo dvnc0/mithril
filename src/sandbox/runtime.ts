@@ -45,6 +45,13 @@ export interface SandboxRuntime {
   /** A raw VNC connection to the bot's screen. */
   openDesktop(name: string): DesktopConnection
   resetWorkspace(botId: string): Promise<void>
+  /** Whose files exist, whether or not a computer is running. */
+  computers(): Promise<string[]>
+  /** Bytes used by the files of each. */
+  diskUse(botIds: string[]): Promise<Map<string, number>>
+  /** Writes the files of a computer to an archive on the host. False if some could not be read or changed meanwhile. */
+  exportFiles(botId: string, archive: string): Promise<boolean>
+  importFiles(botId: string, archive: string): Promise<void>
   /** Removes computers left behind by a crash. */
   removeOrphans(): Promise<void>
 }

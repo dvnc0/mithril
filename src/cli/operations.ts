@@ -53,15 +53,37 @@ const SECRET_FILE = 'Path of a file that holds only the value, so that it stays 
 export const OPERATIONS: Operation[] = [
   operation('app start', 'Opens the Mithril app if it is not running. Everything else needs it running.', 'write', {}, [], (client) => startApp(client)),
   operation('app status', 'Says whether Docker, the bots’ computer image and the keyring are ready.', 'read', {}, [], (client) => client.call('system:status')),
-  operation('app settings', 'Shows whether Mithril keeps running when its window is closed and starts at login, or changes that.', 'write', {
+  operation('app settings', 'Shows or changes Mithril’s settings: whether it keeps running when its window is closed and starts at login, what bots may cost, and how long files are kept.', 'write', {
     background: z.enum(['on', 'off']).optional().describe('Keep running when the window is closed, so that schedules go on'),
     startAtLogin: z.enum(['on', 'off']).optional().describe('Start in the background at login. Needs background to be on'),
-  }, [], async (client, { background, startAtLogin }) => {
+    monthlyCapUsd: z.number().min(0).optional().describe('The most that all bots together may cost in a calendar month, in dollars. 0 for no limit. Only change this if the user asked'),
+    keepPicturesDays: z.number().int().min(0).optional().describe('Delete screenshots after this many days. 0 keeps them'),
+    keepFilesDays: z.number().int().min(0).optional().describe('Delete files that bots saved or were given after this many days. 0 keeps them'),
+  }, [], async (client, { background, startAtLogin, ...limits }) => {
     const now = await client.call('settings:get')
-    if (background === undefined && startAtLogin === undefined) return now
-    const next = { background: background === undefined ? now.background : background === 'on', startAtLogin: startAtLogin === undefined ? now.startAtLogin : startAtLogin === 'on' }
+    const changed = Object.fromEntries(Object.entries(limits).flatMap(([key, value]) => (value === undefined ? [] : [[key, value === 0 ? null : value]])))
+    if (background === undefined && startAtLogin === undefined && Object.keys(changed).length === 0) return now
+    const next = { ...now, ...changed, background: background === undefined ? now.background : background === 'on', startAtLogin: startAtLogin === undefined ? now.startAtLogin : startAtLogin === 'on' }
     if (startAtLogin === 'on' && !next.background) throw new Error('Turn on background too: --background on')
     return client.call('settings:save', next)
+  }),
+  operation('spending show', 'Shows what the bots cost in a month, by bot and by model, and the limit for this month. Calls to models without a known price are counted as unpriced.', 'read', {
+    month: z.string().optional().describe('Like 2026-12. This month if left out'),
+  }, ['month'], (client, { month }) => client.call('spending:get', month ?? null)),
+  operation('storage show', 'Shows how much space stored files, the log and the bots’ computers take, in bytes.', 'read', {}, [], (client) => client.call('storage:get')),
+  operation('storage clean', 'Deletes screenshots and saved files that are older than `app settings` says to keep them. Log entries stay.', 'destroy', {}, [], (client) => client.call('storage:clean')),
+  operation('storage delete-computer', 'Deletes the files of a computer that no bot uses any more.', 'destroy', { id: z.string().describe('From `storage show`') }, ['id'], async (client, { id }) => {
+    await client.call('storage:deleteComputer', id)
+    return 'Deleted'
+  }),
+  operation('backup create', 'Copies everything into a new folder: bots, memory, run history, settings, stored files and the files on the bots’ computers. Secrets stay encrypted with this computer’s keyring. The backup is private.', 'write', {
+    folder: z.string().describe('Path of the folder to put it in'),
+  }, ['folder'], (client, { folder }) => client.call('backup:create', resolve(folder))),
+  operation('backup restore', 'Replaces everything in Mithril with a backup, and closes it. Also replaces the files on the bots’ computers. Schedules and triggers are paused afterwards.', 'destroy', {
+    folder: z.string().describe('Path of the backup'),
+  }, ['folder'], async (client, { folder }) => {
+    await client.call('backup:restore', { folder: resolve(folder), reopen: false })
+    return 'Mithril is closing. Open it again with `app start` to use the backup'
   }),
   operation('app build-computer', 'Builds the image for the bots’ computers. Needed once, and after updates. Takes a few minutes.', 'write', {}, [], async (client) => {
     await client.call('system:buildImage')

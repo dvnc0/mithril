@@ -253,7 +253,7 @@ Each milestone ends in something runnable.
 - Strands' built-in tools must never be registered: without its sandbox feature they run on the host. Every
   tool goes through Mithril's own container exec, and a test checks which tools the model is offered.
 - E2E tests attach over DevTools because Playwright's Electron launcher forces the insecure password store.
-- Workspace volumes have no disk quota: Docker's default volume driver cannot enforce one.
+- Workspace volumes have no disk quota: Docker's default volume driver cannot enforce one. Later, use is measured instead.
 
 ### Milestone 2 notes
 
@@ -470,6 +470,22 @@ Known limits:
   has no verdict.
 - Results belong to the settings a run had. They count for each version that differs only in its tests.
 - Tests that wait for their turn are forgotten when Mithril closes.
+
+### Spending, space and backups
+
+- **Costs come from the log.** A partial index makes the sum for a month cheap enough to check before every model call. Months are local.
+- **The monthly limit** is checked in the main process, at the same gate as the limit per run. Calls whose price is unknown cannot count. They
+  are shown, not refused, because many local models have no price. Several runs at once can each finish one call beyond the limit.
+- **Disk limits are measured, not enforced,** since Docker's default volume driver has no quotas. A separate container without a network
+  measures once a minute. A bot can fill the disk faster than that, or hide files from it, so this guards against accidents.
+- **Deleting stored files never touches the log.** A file goes only if nothing newer than the chosen age mentions the same contents.
+- **A backup is a folder** with the database, copied with SQLite's own backup, the stored files, and one archive per computer. Bots choose what is
+  in the archives, so they are only packed and unpacked in a container, never on the host.
+- It is refused inside Mithril's own folder and inside a linked folder, where it could be committed by accident.
+- **A restore is prepared next to the current data** and swapped in at the next start, before the database is opened. Each part can be repeated if it
+  is cut off. Until the bots' files are back, no run starts.
+- Schedules and triggers are paused after a restore. An older state would otherwise see everything since then as new.
+- Whoever can give Mithril a backup decides what its bots are and may do, so restore only your own.
 
 ## Risks
 

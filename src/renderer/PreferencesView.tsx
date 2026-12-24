@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import type { AppSettings } from '../shared/settings.ts'
 import { call } from './api.ts'
+import { BackupFields, SpaceFields } from './StorageFields.tsx'
 import { ErrorNote, useAction } from './ui.tsx'
 
 export function PreferencesView() {
@@ -44,6 +45,8 @@ export function PreferencesView() {
           </label>
         </fieldset>
       )}
+      {settings && <SpaceFields settings={settings} onChange={change} />}
+      <BackupFields />
     </>
   )
 }

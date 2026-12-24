@@ -66,6 +66,10 @@ beforeEach(() => {
     },
     resetWorkspace: async (home) => void cleared.push(home),
     removeOrphans: async () => {},
+    computers: async () => [],
+    diskUse: async (ids) => new Map(ids.map((id) => [id, 5e9])),
+    exportFiles: async () => true,
+    importFiles: async () => {},
   }
   manager = () =>
     new RunManager({

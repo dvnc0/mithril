@@ -1,4 +1,7 @@
-import { execFile, spawn } from 'node:child_process'
+import { execFile, spawn, type ChildProcessByStdio } from 'node:child_process'
+import { createReadStream, createWriteStream } from 'node:fs'
+import type { Readable, Writable } from 'node:stream'
+import { pipeline } from 'node:stream/promises'
 import { StringDecoder } from 'node:string_decoder'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
@@ -197,6 +200,59 @@ export class DockerRuntime implements SandboxRuntime {
 
   async resetWorkspace(botId: string): Promise<void> {
     await run('docker', ['volume', 'rm', '--force', this.volume(botId)])
+  }
+
+  async computers(): Promise<string[]> {
+    const prefix = this.volume('')
+    const { stdout } = await run('docker', ['volume', 'ls', '--quiet', '--filter', `name=${prefix}`], { timeout: 30_000 })
+    return stdout.split('\n').filter((name) => name.startsWith(prefix)).map((name) => name.slice(prefix.length))
+  }
+
+  async diskUse(botIds: string[]): Promise<Map<string, number>> {
+    if (botIds.length === 0) return new Map()
+    const mounts = botIds.flatMap((id, index) => ['--mount', `type=volume,source=${this.volume(id)},target=/measure/${index},readonly`])
+    // Folders the bot made unreadable are left out, so this is a guard against accidents.
+    const script = 'for d in /measure/*; do du -s --block-size=1 "$d" 2>/dev/null; done; true'
+    const { stdout } = await run('docker', [...this.helper(), ...mounts, this.image, 'sh', '-c', script], { timeout: 120_000 })
+    return new Map([...stdout.matchAll(/^(\d+)\t\/measure\/(\d+)$/gm)].flatMap(([, bytes, index]) => {
+      const id = botIds[Number(index)]
+      return id === undefined ? [] : [[id, Number(bytes)] as const]
+    }))
+  }
+
+  async exportFiles(botId: string, archive: string): Promise<boolean> {
+    const code = await this.tar(['--mount', `type=volume,source=${this.volume(botId)},target=/workspace,readonly`], ['-czf', '-'], (child) =>
+      pipeline(child.stdout, createWriteStream(archive, { mode: 0o600, flags: 'wx' })))
+    // tar says 1 if a file changed while it was read, and 2 if one could not be read.
+    if (code > 2) throw new Error(`Could not copy the files of a bot (code ${code})`)
+    return code === 0
+  }
+
+  async importFiles(botId: string, archive: string): Promise<void> {
+    const code = await this.tar(['--interactive', '--mount', `type=volume,source=${this.volume(botId)},target=/workspace`], ['-xzf', '-'], (child) =>
+      pipeline(createReadStream(archive), child.stdin))
+    if (code !== 0) throw new Error(`Could not put back the files of a bot (code ${code})`)
+  }
+
+  /** Archives come from bots, so they are only ever packed and unpacked inside a container. */
+  private async tar(options: string[], args: string[], move: (child: ChildProcessByStdio<Writable, Readable, null>) => Promise<void>): Promise<number> {
+    const child = spawn('docker', [...this.helper(), ...options, this.image, 'tar', '-C', '/workspace', ...args, ...(args[0] === '-czf' ? ['.'] : [])], { stdio: ['pipe', 'pipe', 'ignore'] })
+    const ended = new Promise<number>((resolve, reject) => {
+      child.on('error', reject)
+      child.on('close', (code) => resolve(code ?? 255))
+    })
+    try {
+      const [code] = await Promise.all([ended, move(child)])
+      return code
+    } catch (error) {
+      child.kill()
+      throw error
+    }
+  }
+
+  /** A short-lived container that only looks after files. */
+  private helper(): string[] {
+    return ['run', '--rm', '--label', `mithril.instance=${this.instance}`, ...this.confinement(), '--memory', '512m', '--pids-limit', '32', '--log-driver', 'none', '--pull', 'never']
   }
 
   async removeOrphans(): Promise<void> {

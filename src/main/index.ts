@@ -23,7 +23,10 @@ import { fetchModels } from './models.ts'
 import { RunManager, type SpawnWorker } from './runs.ts'
 import { McpHub } from './mcp.ts'
 import { autostartFile, BACKGROUND_FLAG, setStartAtLogin, startsAtLogin } from './autostart.ts'
+import { applyRestore, createBackup, restoreComputers, stageRestore } from './backup.ts'
 import { Planned, Scheduler } from './scheduler.ts'
+import { Spending, upkeepOf } from './spending.ts'
+import { Storage } from './storage.ts'
 import { TestQueue, withTests } from './tests.ts'
 import { Triggers, Watched } from './triggers.ts'
 import { filesIn, readNewFile } from './watch.ts'
@@ -93,6 +96,7 @@ async function main(): Promise<void> {
 
   const dataDir = app.getPath('userData')
   const dbPath = join(dataDir, 'mithril.db')
+  applyRestore(dataDir)
   const store = new Store(dbPath)
   chmodSync(dbPath, 0o600)
   const instance = createHash('sha256').update(dataDir).digest('hex').slice(0, 8)
@@ -158,6 +162,10 @@ async function main(): Promise<void> {
     notification.on('click', showWindow)
     notification.show()
   }
+  const spending = new Spending(store, notify)
+  const storage = new Storage({ store, blobs, sandbox, dbPath })
+  /** Set if the bots' files from a backup could not be put back. */
+  let restoreProblem: string | null = null
   const mcp = new McpHub({ store, vault: { encrypt: encryptSecret, decrypt: decryptSecret }, openBrowser: (url) => shell.openExternal(url) })
   const secretsFor = (names: string[], workspaceId: string) =>
     Promise.all(
@@ -177,7 +185,7 @@ async function main(): Promise<void> {
     store,
     reach,
     decide: async (id, approved, answer) => {
-      await cleanup
+      await ready()
       runs.decide(id, approved, answer, 'remote')
     },
     onProblem: notify,
@@ -199,6 +207,8 @@ async function main(): Promise<void> {
     secretsFor,
     egressRoot,
     mcp,
+    blocked: () => restoreProblem,
+    overspent: () => spending.reached(),
     notify: (title, body, runId) => {
       notify(title, body)
       const run = store.getRun(runId)
@@ -210,6 +220,7 @@ async function main(): Promise<void> {
       }
       send('run:update', update)
       notices.update(update)
+      if (update.type === 'record' && update.record.event.type === 'model.result') spending.check()
       if (update.type === 'run' || update.type === 'approval') {
         if (update.type === 'run' && update.run.status === 'failed' && store.runEvents(update.run.id).some(({ event }) => event.type === 'run.started' && event.trigger === 'trigger')) {
           notify(`${update.run.botName} failed`, update.run.reason ?? 'See its log for what went wrong')
@@ -284,24 +295,63 @@ async function main(): Promise<void> {
   const cleanup = sandbox
     .removeOrphans()
     .catch((error: unknown) => console.error('Could not clean up old containers:', errorMessage(error)))
+    .then(() => restoreComputers(dataDir, store, sandbox))
     .then(() => runs.resumeWaiting())
+    .catch((error: unknown) => {
+      restoreProblem = `The files of your bots are not back from the backup yet: ${errorMessage(error)}. Start Mithril again to go on`
+      notify('The backup is not fully restored', restoreProblem)
+    })
+  /** Before anything that starts or continues a run. */
+  const ready = async () => {
+    await cleanup
+    if (restoreProblem) throw new Error(restoreProblem)
+  }
+  const clean = () => void storage.clean().catch((error: unknown) => console.error('Could not delete old files:', errorMessage(error)))
+  void cleanup.then(clean)
+  const cleaning = setInterval(clean, 6 * 60 * 60_000)
+  let isMeasuring = false
+  const measuring = setInterval(() => {
+    if (isMeasuring) return
+    isMeasuring = true
+    void runs.checkDisks().catch((error: unknown) => console.error('Could not measure the bots’ computers:', errorMessage(error))).finally(() => (isMeasuring = false))
+  }, 60_000)
   void cleanup.then(() => scheduler.run())
   void cleanup.then(() => triggers.run())
   answers.run()
 
   const loginFile = autostartFile()
   const answer = createDispatch({
-    'settings:get': () => ({ background: runsInBackground(), startAtLogin: startsAtLogin(loginFile) }),
-    'settings:save': ({ background, startAtLogin: wanted }) => {
+    'settings:get': () => ({ background: runsInBackground(), startAtLogin: startsAtLogin(loginFile), ...upkeepOf(store) }),
+    'settings:save': ({ background, startAtLogin: wanted, ...upkeep }) => {
       const startAtLogin = background && wanted
       const dataFlag = app.commandLine.hasSwitch('user-data-dir') ? [`--user-data-dir=${dataDir}`] : []
       if (startAtLogin !== startsAtLogin(loginFile)) setStartAtLogin(loginFile, startAtLogin ? [process.execPath, app.getAppPath(), ...dataFlag, BACKGROUND_FLAG] : null)
       store.transaction(() => {
         store.setSetting('background', background)
-        store.append(null, { type: 'config.changed', entity: 'settings', entityId: 'app', action: 'updated', detail: { background, startAtLogin } })
+        store.setSetting('upkeep', upkeep)
+        store.append(null, { type: 'config.changed', entity: 'settings', entityId: 'app', action: 'updated', detail: { background, startAtLogin, ...upkeep } })
       })
       updateTray()
-      return { background, startAtLogin }
+      return { background, startAtLogin, ...upkeep }
+    },
+    'spending:get': (month) => spending.report(month ?? undefined),
+    'storage:get': () => storage.report(),
+    'storage:clean': () => storage.clean(),
+    'storage:deleteComputer': async (id) => {
+      await storage.deleteComputer(id)
+      return null
+    },
+    'backup:create': async (folder) => {
+      await ready()
+      return storage.exclusive(() => createBackup({ store, sandbox, dataDir, isBusy: (id) => runs.isActive(id) }, folder))
+    },
+    'backup:restore': async ({ folder, reopen }) => {
+      await ready()
+      await storage.exclusive(() => stageRestore(dataDir, folder))
+      if (reopen) app.relaunch()
+      // Whoever asked gets an answer first.
+      setTimeout(() => app.quit(), 300)
+      return null
     },
     'workspaces:list': () => store.listWorkspaces(),
     'workspaces:save': ({ id, folder, ...rest }) => {
@@ -343,7 +393,7 @@ async function main(): Promise<void> {
       return triggers.look(bot)
     },
     'tests:run': async ({ botId, names }, source) => {
-      await cleanup
+      await ready()
       const bot = store.getBot(botId)
       if (bot) void learnModels(bot.config)
       tests.add(botId, names, source)
@@ -457,7 +507,7 @@ async function main(): Promise<void> {
     },
     'approvals:pending': () => store.pendingApprovals(),
     'approvals:decide': async ({ id, approved, answer }, source) => {
-      await cleanup
+      await ready()
       runs.decide(id, approved, answer, source)
       return null
     },
@@ -465,7 +515,7 @@ async function main(): Promise<void> {
     'runs:events': (id) => store.runEvents(id),
     'runs:report': ({ runId, waitSec }) => reports.report(runId, waitSec),
     'runs:start': async ({ botId, task }, source) => {
-      await cleanup
+      await ready()
       const bot = store.getBot(botId)
       if (!bot) throw new Error('That bot no longer exists')
       if (!task && bot.config.kind === 'agent') throw new Error('Describe the task')
@@ -499,7 +549,7 @@ async function main(): Promise<void> {
       return null
     },
     'computer:open': async (id) => {
-      await cleanup
+      await ready()
       const bot = store.getBot(id)
       if (!bot) throw new Error('That bot no longer exists')
       return runs.openComputer(bot)
@@ -529,13 +579,14 @@ async function main(): Promise<void> {
     },
     'artifacts:save': async ({ runId, hash }) => {
       const artifact = artifactOf(runId, hash)
+      const source = blobs.existing(hash)
       if (!window) throw new Error('There is no window')
       const { canceled, filePath } = await dialog.showSaveDialog(window, {
         defaultPath: join(app.getPath('downloads'), safeFileName(artifact.name)),
       })
       if (canceled) return false
       store.append(runId, { type: 'artifact.exported', name: artifact.name, hash })
-      await copyFile(blobs.path(hash), filePath)
+      await copyFile(source, filePath)
       return true
     },
     'artifacts:read': ({ runId, hash }) => {
@@ -613,6 +664,8 @@ async function main(): Promise<void> {
     quitting = true
     event.preventDefault()
     scheduler.stop()
+    clearInterval(cleaning)
+    clearInterval(measuring)
     tests.close()
     control?.close()
     void Promise.allSettled([runs.stopAll(), folders.stop(), notices.stop(), answers.stop(), triggers.stop()]).finally(() => {

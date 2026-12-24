@@ -11,6 +11,7 @@ import type { RunReport } from './report.ts'
 import { SecretInput, type Secret } from './secret.ts'
 import { AppSettings } from './settings.ts'
 import type { TestResults } from './test.ts'
+import type { BackupResult, SpendingReport, StorageReport } from './upkeep.ts'
 import { FileName, WorkspaceInput, type BotVersion, type FolderStatus, type Workspace } from './workspace.ts'
 
 const Id = z.string().min(1).max(100)
@@ -23,6 +24,15 @@ export const IPC_INPUTS = {
   'bots:list': Nothing,
   'settings:get': Nothing,
   'settings:save': AppSettings,
+  /** A month like 2026-12. Null means this one. */
+  'spending:get': z.string().regex(/^\d{4}-(0[1-9]|1[0-2])$/).nullable(),
+  'storage:get': Nothing,
+  /** Deletes stored files that are older than the settings allow. */
+  'storage:clean': Nothing,
+  'storage:deleteComputer': Id,
+  'backup:create': z.string().min(1).max(4000),
+  /** Closes Mithril. The backup is in use from the next start. */
+  'backup:restore': z.strictObject({ folder: z.string().min(1).max(4000), reopen: z.boolean() }),
   'workspaces:list': Nothing,
   'workspaces:save': WorkspaceInput,
   'workspaces:delete': Id,
@@ -111,6 +121,12 @@ export type IpcOutputs = {
   'bots:list': Bot[]
   'settings:get': AppSettings
   'settings:save': AppSettings
+  'spending:get': SpendingReport
+  'storage:get': StorageReport
+  'storage:clean': { count: number; bytes: number }
+  'storage:deleteComputer': null
+  'backup:create': BackupResult
+  'backup:restore': null
   'workspaces:list': Workspace[]
   'workspaces:save': Workspace
   'workspaces:delete': null

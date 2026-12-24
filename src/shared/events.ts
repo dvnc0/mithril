@@ -50,6 +50,11 @@ export const AuditEvent = z.discriminatedUnion('type', [
   /** Written before a message for the user leaves this computer. */
   z.object({ type: z.literal('notice.sent'), workspaceId: z.string(), to: z.string(), text: z.string() }),
   z.object({ type: z.literal('notice.failed'), workspaceId: z.string(), to: z.string(), reason: z.string() }),
+  /** Stored files that were older than the user wants to keep. */
+  z.object({ type: z.literal('files.deleted'), count: z.number(), bytes: z.number() }),
+  z.object({ type: z.literal('backup.created'), to: z.string() }),
+  /** Everything before this comes from a backup made at that time. */
+  z.object({ type: z.literal('backup.restored'), createdAt: z.string() }),
   z.object({ type: z.literal('trigger.failed'), botId: z.string(), reason: z.string() }),
   z.object({ type: z.literal('sandbox.started'), container: z.string(), image: z.string() }),
   z.object({

@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto'
-import { DatabaseSync } from 'node:sqlite'
+import { backup, DatabaseSync } from 'node:sqlite'
 import { BotConfig, type Bot } from '../shared/bot.ts'
 import { AuditEvent, RunStatus, type AuditRecord, type Memory, type Run, type VerifyResult } from '../shared/events.ts'
 import { ApprovalStatus, ApprovalSubject, type Approval } from '../shared/policy.ts'
@@ -55,6 +55,7 @@ const SCHEMA = `
     seq INTEGER PRIMARY KEY, run_id TEXT, ts TEXT NOT NULL, event TEXT NOT NULL, hash TEXT NOT NULL
   ) STRICT;
   CREATE INDEX IF NOT EXISTS audit_run ON audit (run_id, seq);
+  CREATE INDEX IF NOT EXISTS audit_costs ON audit (ts) WHERE event ->> 'type' = 'model.result';
   CREATE TABLE IF NOT EXISTS audit_head (
     id INTEGER PRIMARY KEY CHECK (id = 1), seq INTEGER NOT NULL, hash TEXT NOT NULL
   ) STRICT;
@@ -65,6 +66,8 @@ const SCHEMA = `
     BEGIN SELECT RAISE(ABORT, 'audit log is append-only'); END;
 `
 
+/** Written just like in the index, or SQLite would not use it. */
+const MODEL_CALLS = "event ->> 'type' = 'model.result'"
 const MAX_MEMORIES = 500
 const MAX_VERSIONS = 100
 const FIRST_WORKSPACE = 'personal'
@@ -588,6 +591,57 @@ export class Store {
     }
     this.transaction(write)
     return { seq, runId, ts, event }
+  }
+
+  /** Dollars for the model calls in a period, as far as their prices were known. */
+  spent(from: Date, to: Date): number {
+    const row = this.db.prepare(`SELECT total(event ->> 'costUsd') AS cost FROM audit WHERE ${MODEL_CALLS} AND ts >= ? AND ts < ?`).get(from.toISOString(), to.toISOString())
+    return Number(row?.['cost'])
+  }
+
+  /** The same for each bot and model. */
+  spending(from: Date, to: Date): { botId: string; botName: string; modelId: string; costUsd: number; tokens: number; calls: number; unpriced: number }[] {
+    return this.db
+      .prepare(
+        `SELECT runs.bot_id AS bot_id, max(runs.bot_name) AS bot_name, event ->> 'modelId' AS model_id, count(*) AS calls,
+           total(event ->> 'costUsd') AS cost, total(event ->> '$.usage.totalTokens') AS tokens,
+           sum(event ->> '$.usage.totalTokens' IS NOT NULL AND event ->> 'costUsd' IS NULL) AS unpriced
+         FROM audit LEFT JOIN runs ON runs.id = audit.run_id WHERE ${MODEL_CALLS} AND ts >= ? AND ts < ? GROUP BY runs.bot_id, model_id`,
+      )
+      .all(from.toISOString(), to.toISOString())
+      .map((row) => ({
+        botId: String(row['bot_id']), botName: String(row['bot_name']), modelId: String(row['model_id'] ?? ''),
+        costUsd: Number(row['cost']), tokens: Number(row['tokens']), calls: Number(row['calls']), unpriced: Number(row['unpriced']),
+      }))
+  }
+
+  /** Newest first. Months are local, like the user's calendar. */
+  spendingByMonth(from: Date): { month: string; costUsd: number }[] {
+    return this.db
+      .prepare(`SELECT strftime('%Y-%m', ts, 'localtime') AS month, total(event ->> 'costUsd') AS cost FROM audit WHERE ${MODEL_CALLS} AND ts >= ? GROUP BY month ORDER BY month DESC`)
+      .all(from.toISOString())
+      .map((row) => ({ month: String(row['month']), costUsd: Number(row['cost']) }))
+  }
+
+  /** Hashes of stored files that the log mentions since then, or ever. */
+  filesSince(kind: 'pictures' | 'files', since: Date | null): Set<string> {
+    const [types, key] = kind === 'pictures' ? ["'tool.result'", 'image'] : ["'artifact.saved', 'file.uploaded'", 'hash']
+    const rows = this.db.prepare(`SELECT DISTINCT event ->> '${key}' AS hash FROM audit WHERE ts >= ? AND event ->> 'type' IN (${types}) AND event ->> '${key}' IS NOT NULL`).all(since?.toISOString() ?? '')
+    return new Set(rows.map((row) => String(row['hash'])))
+  }
+
+  async backupTo(path: string): Promise<void> {
+    await backup(this.db, path)
+  }
+
+  /** Checks a database from a backup, and makes sure that nothing in it starts by itself. */
+  prepareRestored(createdAt: string): void {
+    if (this.db.prepare('PRAGMA quick_check').get()?.['quick_check'] !== 'ok') throw new Error('The database in this backup is damaged')
+    this.listBots()
+    this.transaction(() => {
+      this.db.exec("UPDATE workspaces SET schedules_paused = 1; DELETE FROM settings WHERE key IN ('schedules', 'triggers')")
+      this.append(null, { type: 'backup.restored', createdAt })
+    })
   }
 
   runEvents(runId: string): AuditRecord[] {
