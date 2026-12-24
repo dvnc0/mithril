@@ -43,7 +43,7 @@ type Deps = {
   egressRoot: string
   publish: (update: RunUpdate) => void
   mcp?: Pick<McpHub, 'connect' | 'secretsOf'>
-  notify?: (title: string, body: string) => void
+  notify?: (title: string, body: string, runId: string) => void
 }
 
 type StartOptions = { parentRunId?: string | null; trigger?: Source }
@@ -391,7 +391,7 @@ export class RunManager {
     }
     if (step.type === 'message') {
       const message = text(step.text)
-      if (step.notify) this.deps.notify?.(active.config.name, redactText(message, active.hidden))
+      if (step.notify) this.deps.notify?.(active.config.name, redactText(message, active.hidden), active.run.id)
       return succeeded(message)
     }
     if (step.type === 'pick') return pick(text(step.source), step.path)

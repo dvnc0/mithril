@@ -1,6 +1,8 @@
 import { execFile, execFileSync, spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { once } from 'node:events'
+import { createServer } from 'node:http'
+import type { AddressInfo } from 'node:net'
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -723,5 +725,58 @@ test('closing the window leaves Mithril running if the user wants, and starting 
   } finally {
     await app.close()
     rmSync(dataDir, { recursive: true, force: true })
+  }
+})
+
+test('messages about bots reach the user through a web request', async ({ launch }) => {
+  const seen: string[] = []
+  const site = createServer((request, response) => {
+    let body = ''
+    request.on('data', (data) => (body += String(data)))
+    request.on('end', () => {
+      seen.push(body)
+      response.end('ok')
+    })
+  })
+  await new Promise<void>((resolve) => site.listen(0, '127.0.0.1', resolve))
+  const mcp = await startMockMcp()
+  try {
+    const { page, dataDir } = await launch([{ text: 'All done here.' }])
+    await page.getByRole('button', { name: 'Manage workspace' }).click()
+    await page.getByLabel('Send through').selectOption('web')
+    await page.getByLabel('Address').fill(`http://127.0.0.1:${(site.address() as AddressInfo).port}/topic`)
+    await page.getByLabel('Body').fill('{"text": {{message}}}')
+    await page.getByRole('button', { name: 'Save notifications' }).click()
+    await expect(page.getByRole('alert')).toContainText('not valid JSON')
+    await page.getByLabel('Body').fill('{"text": "{{message}}"}')
+    await page.getByLabel('A run finishes').check()
+    await page.getByRole('button', { name: 'Save notifications' }).click()
+    await page.getByRole('button', { name: 'Send a test' }).click()
+    await expect(page.getByText('Test sent')).toBeVisible()
+    await page.getByLabel('Send through').scrollIntoViewIfNeeded()
+    await page.screenshot({ path: 'test-results/notifications.png', fullPage: true })
+    expect(await cliIn(dataDir)('notify', 'show', 'Personal')).toContain('finished')
+
+    await page.getByRole('button', { name: 'Tester' }).click()
+    await page.getByLabel('Task').fill('Work')
+    await page.getByRole('button', { name: 'Start run' }).click()
+    await expect.poll(() => seen.map((body) => (JSON.parse(body) as { text: string }).text)).toEqual(['Test from Mithril\nYour bots can reach you here.', 'Tester finished\nAll done here.'])
+    await expect(page.getByText('Sent you a message through 127.0.0.1')).toBeVisible()
+
+    await cliIn(dataDir)('connection', 'save', 'tracker', mcp.url, '--auth', 'none')
+    await page.getByRole('button', { name: 'Manage workspace' }).click()
+    await page.getByLabel('Send through').selectOption('tool')
+    await page.getByRole('combobox', { name: 'Connection' }).selectOption('tracker')
+    await page.getByRole('combobox', { name: 'Tool' }).selectOption('create_issue')
+    await page.getByRole('textbox', { name: /^title/ }).fill('{{title}}')
+    await page.getByRole('button', { name: 'Save notifications' }).click()
+    await page.getByRole('button', { name: 'Send a test' }).click()
+    await expect(page.getByText('Test sent')).toBeVisible()
+    await page.screenshot({ path: 'test-results/notifications-tool.png' })
+    expect(mcp.calls).toEqual([{ name: 'create_issue', arguments: { title: 'Test from Mithril' } }])
+  } finally {
+    mcp.close()
+    site.closeAllConnections()
+    site.close()
   }
 })

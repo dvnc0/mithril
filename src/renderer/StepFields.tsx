@@ -357,7 +357,7 @@ function TextField(props: { label: string; rows: number; value: string; code?: b
 }
 
 /** Names and values, one pair on each line. */
-function PairsField(props: { label: string; hint: string; separator: string; pairs: Record<string, string>; onChange: (pairs: Record<string, string>) => void }) {
+export function PairsField(props: { label: string; hint: string; separator: string; pairs: Record<string, string>; onChange: (pairs: Record<string, string>) => void }) {
   const { separator } = props
   const split = (line: string) => {
     const at = line.indexOf(separator)

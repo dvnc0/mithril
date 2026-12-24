@@ -4,6 +4,7 @@ import type { McpServer } from '../shared/mcp.ts'
 import type { Secret } from '../shared/secret.ts'
 import { needsUser, type FileState, type FolderFile, type FolderStatus, type ReviewChoice, type Workspace } from '../shared/workspace.ts'
 import { call } from './api.ts'
+import { NoticeFields } from './NoticeFields.tsx'
 import { Diff, ErrorNote, Field, useAction } from './ui.tsx'
 import { ImportReview } from './YamlEditor.tsx'
 
@@ -116,6 +117,7 @@ export function WorkspaceView({ workspace, status, canDelete, onChanged, onCreat
           )}
         </div>
       </form>
+      {workspace && <NoticeFields workspaceId={workspace.id} servers={names.servers} />}
     </>
   )
 }
