@@ -7,6 +7,7 @@ import type { McpServer } from '../shared/mcp.ts'
 import type { Approval } from '../shared/policy.ts'
 import type { Provider } from '../shared/provider.ts'
 import { fromYaml } from '../shared/document.ts'
+import { describeTrigger } from '../shared/trigger.ts'
 import { describeSchedule } from '../shared/schedule.ts'
 import type { Secret } from '../shared/secret.ts'
 import { needsUser, visibleIn, type FolderStatus, type Workspace } from '../shared/workspace.ts'
@@ -164,6 +165,11 @@ export function App() {
             >
               <Icon name={bot.config.kind === 'agent' ? 'agent' : 'condition'} />
               <span className="clip">{bot.config.name}</span>
+              {bot.config.trigger && (
+                <span className="side-icon" title={`Starts when ${describeTrigger(bot.config.trigger)}`}>
+                  <Icon name="mcp" />
+                </span>
+              )}
               {bot.config.schedule && (
                 <span className="side-icon" title={`Runs ${describeSchedule(bot.config.schedule)}`}>
                   <Icon name="wait" />

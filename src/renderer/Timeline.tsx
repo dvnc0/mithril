@@ -230,6 +230,7 @@ function Entry({ record, records, live }: { record: AuditRecord; records: AuditR
       // Most of what programs do is logged right after with their name. These say “you”.
       return event.action === 'runs:stop' || event.action === 'runs:control' ? <Note record={record}>The next step was taken by {SOURCE_NAMES[event.source]}</Note> : null
     case 'schedule.skipped':
+    case 'trigger.failed':
     case 'step.started':
     case 'model.call':
     case 'tool.result':

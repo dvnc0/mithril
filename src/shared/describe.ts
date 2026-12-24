@@ -2,7 +2,7 @@ import type { Source } from './events.ts'
 import type { ApprovalSubject } from './policy.ts'
 
 export const SOURCE_NAMES: Record<Source, string> = {
-  user: 'you', schedule: 'the schedule', handoff: 'another bot', computer: 'you', cli: 'the command line', mcp: 'an AI assistant (MCP)', remote: 'your message',
+  user: 'you', schedule: 'the schedule', handoff: 'another bot', computer: 'you', cli: 'the command line', mcp: 'an AI assistant (MCP)', remote: 'your message', trigger: 'its trigger',
 }
 
 /** One line saying what a tool call does. */

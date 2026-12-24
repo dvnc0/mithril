@@ -191,6 +191,21 @@ function ViaFields({ via, servers, reading = false, like, onChange }: ViaProps) 
       </>
     )
   }
+  return <ToolFields via={via} servers={servers} start={(tool) => (reading ? sameInput(tool, like) : firstInput(tool))} onChange={onChange} />
+}
+
+type ToolVia = Extract<NoticeVia, { type: 'tool' }>
+type ToolProps = {
+  via: ToolVia
+  servers: McpServer[]
+  /** What to fill in when a tool is chosen. */
+  start?: (tool: McpTool) => Record<string, string>
+  onChange: (via: ToolVia) => void
+}
+
+/** Chooses a tool of a connection and what to give it. */
+export function ToolFields({ via: { type, connection, tool: toolName, input }, servers, start, onChange }: ToolProps) {
+  const via = { type, connection, tool: toolName, input }
   const server = servers.find(({ name }) => name === via.connection)
   const tool = server?.tools.find(({ name }) => name === via.tool)
   return (
@@ -211,7 +226,7 @@ function ViaFields({ via, servers, reading = false, like, onChange }: ViaProps) 
             value={via.tool}
             onChange={(event) => {
               const chosen = server?.tools.find(({ name }) => name === event.target.value)
-              onChange({ ...via, tool: event.target.value, input: !chosen ? {} : reading ? sameInput(chosen, like) : firstInput(chosen) })
+              onChange({ ...via, tool: event.target.value, input: chosen && start ? start(chosen) : {} })
             }}
           >
             <option value="">Choose…</option>

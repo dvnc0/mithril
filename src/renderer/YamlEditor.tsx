@@ -3,6 +3,7 @@ import { defaultBot, handoffTargets, type BotConfig } from '../shared/bot.ts'
 import { fromYaml, toYaml } from '../shared/document.ts'
 import { errorMessage } from '../shared/errors.ts'
 import type { Provider } from '../shared/provider.ts'
+import { describeTrigger } from '../shared/trigger.ts'
 import { describeSchedule } from '../shared/schedule.ts'
 import { ErrorNote } from './ui.tsx'
 
@@ -93,6 +94,12 @@ export function ImportReview({ config, missingProvider, secretNames, botNames, s
           <>
             <dt>Runs by itself</dt>
             <dd>{describeSchedule(config.schedule)}</dd>
+          </>
+        )}
+        {config.trigger && (
+          <>
+            <dt>Starts by itself when</dt>
+            <dd>{describeTrigger(config.trigger)}{config.trigger.type === 'folder' && ', which lets it read those files'}</dd>
           </>
         )}
         {handoffTargets(config).length > 0 && (

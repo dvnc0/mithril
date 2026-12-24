@@ -31,6 +31,8 @@ export const IPC_INPUTS = {
   'notices:save': z.strictObject({ workspaceId: Id, settings: NoticeSettings.nullable() }),
   'notices:test': Id,
   'notices:read': Id,
+  /** What a bot's trigger finds now. */
+  'triggers:look': Id,
   'folders:status': Nothing,
   /** Settles a difference between a bot and its file. `hash` is what the user looked at. */
   'folders:resolve': z.strictObject({ workspaceId: Id, path: FileName, hash: Hash.nullable(), use: z.enum(['file', 'app']) }),
@@ -115,6 +117,7 @@ export type IpcOutputs = {
   'notices:test': null
   /** Acts on the answers that are there, and gives the start of what was found. */
   'notices:read': string
+  'triggers:look': string
   'folders:status': FolderStatus[]
   'folders:resolve': null
   'bots:save': Bot

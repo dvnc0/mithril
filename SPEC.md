@@ -443,6 +443,19 @@ Known limits:
 - A bot could still get there in a way Mithril cannot see, such as a website sign-in in its browser, or a public topic whose
   address it was given.
 
+### Triggers
+
+- `trigger` in a bot is a `folder`, a `tool` of a connection, or a `web` address. The main process checks them; no port is opened.
+- **A trigger can use only what its bot may use:** its connections, tools and secrets. It does not ask first, since the user set it
+  up. Any change to a trigger in a bot file waits for review, and an import shows it.
+- **Folders:** only ordinary files directly in it, without following links, hidden files or unfinished downloads. A file counts
+  once it has stopped changing for 5 seconds. It is copied to `/workspace/uploads`; the folder is never mounted.
+- **Web addresses** must be https and on the public internet, since a bot file may have chosen them. The address that was checked
+  is the one connected to. Redirects are not followed.
+- **What was seen is saved**, so a restart neither repeats nor misses anything. The first check only takes note of what is there.
+  An entry leaves the queue once its run has started. At most 20 can wait; more are left out, with a message.
+- What a trigger finds is text from elsewhere and may try to mislead the bot, like anything else it reads. The bot's rules hold.
+
 ## Risks
 
 | Risk | Mitigation |

@@ -1,16 +1,17 @@
 import { useState } from 'react'
-import type { BotConfig } from '../shared/bot.ts'
+import type { Bot, BotConfig } from '../shared/bot.ts'
 import type { BotConnection, McpServer } from '../shared/mcp.ts'
 import type { PolicyChoice } from '../shared/policy.ts'
 import type { Provider } from '../shared/provider.ts'
 import type { Secret } from '../shared/secret.ts'
 import { ModelChoice, RoutingFields } from './ModelFields.tsx'
 import { ScheduleFields } from './ScheduleFields.tsx'
+import { TriggerFields } from './TriggerFields.tsx'
 import { Field, NumberField } from './ui.tsx'
 
-type Props = { config: BotConfig; providers: Provider[]; secrets: Secret[]; servers: McpServer[]; onChange: (config: BotConfig) => void }
+type Props = { config: BotConfig; providers: Provider[]; secrets: Secret[]; servers: McpServer[]; saved: Bot | null; onChange: (config: BotConfig) => void }
 
-export function BotForm({ config, providers, secrets, servers, onChange }: Props) {
+export function BotForm({ config, providers, secrets, servers, saved, onChange }: Props) {
   const update = (patch: Partial<BotConfig>) => onChange({ ...config, ...patch })
   const setPolicy = (patch: Partial<BotConfig['policy']>) => update({ policy: { ...config.policy, ...patch } })
   const setLimit = (patch: Partial<BotConfig['limits']>) => update({ limits: { ...config.limits, ...patch } })
@@ -149,6 +150,10 @@ export function BotForm({ config, providers, secrets, servers, onChange }: Props
       <fieldset className="card">
         <legend>Schedule</legend>
         <ScheduleFields config={config} onChange={(schedule) => update({ schedule })} />
+      </fieldset>
+      <fieldset className="card">
+        <legend>Trigger</legend>
+        <TriggerFields config={config} servers={servers} saved={saved} onChange={(trigger) => update({ trigger })} />
       </fieldset>
     </>
   )

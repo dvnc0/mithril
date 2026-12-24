@@ -88,7 +88,7 @@ export function WorkspaceView({ workspace, status, canDelete, onChanged, onCreat
         </fieldset>
         <label className="check">
           <input type="checkbox" checked={schedulesPaused} onChange={(event) => setSchedulesPaused(event.target.checked)} />
-          Pause the schedules of all bots here
+          Pause the schedules and triggers of all bots here
         </label>
         <ErrorNote message={error} />
         <div className="actions">

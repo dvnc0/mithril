@@ -138,7 +138,7 @@ function Totals({ records }: { records: AuditRecord[] }) {
   return (
     <span className="hint" aria-label="Totals">
       {started?.type === 'run.started' && started.trigger === 'schedule' && 'Scheduled · '}
-      {started?.type === 'run.started' && (started.trigger === 'cli' || started.trigger === 'mcp') && `Started by ${SOURCE_NAMES[started.trigger]} · `}
+      {started?.type === 'run.started' && (started.trigger === 'cli' || started.trigger === 'mcp' || started.trigger === 'trigger') && `Started by ${SOURCE_NAMES[started.trigger]} · `}
       {results.length} model {results.length === 1 ? 'call' : 'calls'} · {tokens.toLocaleString()} tokens
       {tokens > 0 && ` · ${unpriced ? (cost > 0 ? `at least ${formatCost(cost)}` : 'cost unknown') : `about ${formatCost(cost)}`}`}
     </span>

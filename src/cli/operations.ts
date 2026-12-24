@@ -184,13 +184,15 @@ export const OPERATIONS: Operation[] = [
     return bots.filter(({ workspaceId }) => only === null || workspaceId === only).map(({ id, workspaceId, config }) => ({
       name: config.name, id, workspace: workspaces.find((other) => other.id === workspaceId)?.name, kind: config.kind,
       model: `${nameOf(providers, config.model.providerId)}: ${config.model.modelId}`,
-      schedule: config.schedule,
+      schedule: config.schedule, trigger: config.trigger,
       openRun: runs.find((run) => run.botId === id && !isOver(run))?.id ?? null,
     }))
   }),
   operation('bot get', 'Shows a bot as YAML, ready to change and save again.', 'read', { bot: BotRef, workspace: OF_BOT }, ['bot'], async (client, { bot, workspace }) =>
     toYaml((await findBot(client, bot, workspace)).config, await client.call('providers:list')),
   ),
+  operation('bot check-trigger', 'Shows what a bot’s trigger finds right now, without starting the bot. Use it to see whether the trigger works.', 'read', { bot: BotRef, workspace: OF_BOT }, ['bot'], async (client, { bot, workspace }) =>
+    client.call('triggers:look', (await findBot(client, bot, workspace)).id)),
   operation(
     'bot save',
     'Creates a bot from YAML, or replaces an existing one if `bot` is given. The YAML is the whole bot: settings it leaves out get their defaults, so change an existing bot by editing what `bot get` returns.',

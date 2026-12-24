@@ -6,7 +6,7 @@ export const RunStatus = z.enum(['running', 'waiting', 'completed', 'stopped', '
 export type RunStatus = z.infer<typeof RunStatus>
 
 /** Who asked for something: the user in the window or by a message from elsewhere, a schedule, another bot, or a program using the CLI or MCP server. */
-export const Source = z.enum(['user', 'schedule', 'handoff', 'computer', 'cli', 'mcp', 'remote'])
+export const Source = z.enum(['user', 'schedule', 'handoff', 'computer', 'cli', 'mcp', 'remote', 'trigger'])
 export type Source = z.infer<typeof Source>
 
 const Usage = z.object({ inputTokens: z.number(), outputTokens: z.number(), totalTokens: z.number() })
@@ -49,6 +49,7 @@ export const AuditEvent = z.discriminatedUnion('type', [
   /** Written before a message for the user leaves this computer. */
   z.object({ type: z.literal('notice.sent'), workspaceId: z.string(), to: z.string(), text: z.string() }),
   z.object({ type: z.literal('notice.failed'), workspaceId: z.string(), to: z.string(), reason: z.string() }),
+  z.object({ type: z.literal('trigger.failed'), botId: z.string(), reason: z.string() }),
   z.object({ type: z.literal('sandbox.started'), container: z.string(), image: z.string() }),
   z.object({
     type: z.literal('network.request'),

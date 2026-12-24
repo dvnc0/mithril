@@ -24,6 +24,10 @@ import { RunManager, type SpawnWorker } from './runs.ts'
 import { McpHub } from './mcp.ts'
 import { autostartFile, BACKGROUND_FLAG, setStartAtLogin, startsAtLogin } from './autostart.ts'
 import { Planned, Scheduler } from './scheduler.ts'
+import { Triggers, Watched } from './triggers.ts'
+import { filesIn, readNewFile } from './watch.ts'
+import { makeNotice } from '../shared/notice.ts'
+import { newTask } from '../shared/trigger.ts'
 import { rivalOf, RemoteAnswers } from './answers.ts'
 import { Notices } from './notices.ts'
 import { Reach } from './reach.ts'
@@ -205,16 +209,44 @@ async function main(): Promise<void> {
       send('run:update', update)
       notices.update(update)
       if (update.type === 'run' || update.type === 'approval') {
+        if (update.type === 'run' && update.run.status === 'failed' && store.runEvents(update.run.id).some(({ event }) => event.type === 'run.started' && event.trigger === 'trigger')) {
+          notify(`${update.run.botName} failed`, update.run.reason ?? 'See its log for what went wrong')
+        }
         reports.changed()
         updateTray()
       }
     },
   })
-  const scheduler = new Scheduler({
-    bots: () => {
-      const paused = new Set(store.listWorkspaces().filter(({ schedulesPaused }) => schedulesPaused).map(({ id }) => id))
-      return store.listBots().filter(({ workspaceId }) => !paused.has(workspaceId))
+  /** Bots that may start by themselves. */
+  const freeBots = () => {
+    const paused = new Set(store.listWorkspaces().filter(({ schedulesPaused }) => schedulesPaused).map(({ id }) => id))
+    return store.listBots().filter(({ workspaceId }) => !paused.has(workspaceId))
+  }
+  const addUpload = async (botId: string, name: string, data: Uint8Array) => {
+    const fileName = safeFileName(name)
+    store.append(null, { type: 'file.uploaded', botId, name: fileName, size: data.length, hash: blobs.save(data) })
+    await sandbox.upload(botId, fileName, data)
+    return `/workspace/uploads/${fileName}`
+  }
+  const triggers = new Triggers({
+    bots: freeBots,
+    isBusy: (id) => runs.isActive(id),
+    files: filesIn,
+    ask: (bot, via) => reach.use(bot.workspaceId, via, makeNotice('', '', '', ''), { publicOnly: true }),
+    start: async (bot, trigger, { text }) => {
+      const news = trigger.type === 'folder' ? await addUpload(bot.id, text, await readNewFile(trigger.folder, text)) : text
+      runs.start(bot, newTask(trigger.task, trigger.type === 'folder', news), { trigger: 'trigger' })
     },
+    problem: (bot, reason) => {
+      store.append(null, { type: 'trigger.failed', botId: bot.id, reason })
+      notify(`The trigger of ${bot.config.name} has a problem`, reason)
+      notices.tell(bot.id, null, 'failed', `The trigger of ${bot.config.name} has a problem`, reason)
+    },
+    load: () => Watched.array().catch([]).parse(store.getSetting('triggers') ?? []),
+    save: (watched) => store.setSetting('triggers', watched),
+  })
+  const scheduler = new Scheduler({
+    bots: freeBots,
     start: (bot, task) => runs.start(bot, task, { trigger: 'schedule' }).id,
     runOf: (id) => store.getRun(id),
     skipped: (bot, reason) => {
@@ -242,6 +274,7 @@ async function main(): Promise<void> {
     .catch((error: unknown) => console.error('Could not clean up old containers:', errorMessage(error)))
     .then(() => runs.resumeWaiting())
   void cleanup.then(() => scheduler.run())
+  void cleanup.then(() => triggers.run())
   answers.run()
 
   const loginFile = autostartFile()
@@ -272,7 +305,7 @@ async function main(): Promise<void> {
     },
     'workspaces:chooseFolder': async () => {
       if (!window) throw new Error('There is no window')
-      const { canceled, filePaths } = await dialog.showOpenDialog(window, { title: 'Choose a folder for the bots', properties: ['openDirectory', 'createDirectory'] })
+      const { canceled, filePaths } = await dialog.showOpenDialog(window, { title: 'Choose a folder', properties: ['openDirectory', 'createDirectory'] })
       return canceled ? null : (filePaths[0] ?? null)
     },
     'notices:get': (id) => notices.get(id),
@@ -291,6 +324,11 @@ async function main(): Promise<void> {
     'notices:test': async (id) => {
       await notices.test(id)
       return null
+    },
+    'triggers:look': (id) => {
+      const bot = store.getBot(id)
+      if (!bot) throw new Error('That bot no longer exists')
+      return triggers.look(bot)
     },
     'folders:status': () => folders.status(),
     'folders:resolve': async (decision) => {
@@ -464,10 +502,7 @@ async function main(): Promise<void> {
     },
     'files:upload': async ({ botId, name, data }) => {
       if (!store.getBot(botId)) throw new Error('That bot no longer exists')
-      const fileName = safeFileName(name)
-      store.append(null, { type: 'file.uploaded', botId, name: fileName, size: data.length, hash: blobs.save(data) })
-      await sandbox.upload(botId, fileName, data)
-      return `/workspace/uploads/${fileName}`
+      return addUpload(botId, name, data)
     },
     'artifacts:save': async ({ runId, hash }) => {
       const artifact = artifactOf(runId, hash)
@@ -556,7 +591,7 @@ async function main(): Promise<void> {
     event.preventDefault()
     scheduler.stop()
     control?.close()
-    void Promise.allSettled([runs.stopAll(), folders.stop(), notices.stop(), answers.stop()]).finally(() => {
+    void Promise.allSettled([runs.stopAll(), folders.stop(), notices.stop(), answers.stop(), triggers.stop()]).finally(() => {
       readyToQuit = true
       store.close()
       rmSync(egressRoot, { recursive: true, force: true })

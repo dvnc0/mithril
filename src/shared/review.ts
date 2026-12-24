@@ -1,4 +1,5 @@
 import { handoffTargets, modelsOf, type BotConfig } from './bot.ts'
+import { describeTrigger } from './trigger.ts'
 import type { PolicyChoice } from './policy.ts'
 
 const RANK: Record<PolicyChoice, number> = { deny: 0, ask: 1, allow: 2 }
@@ -47,6 +48,7 @@ const CHECKS: Record<keyof BotConfig, Check> = {
     return [...(opened ? ['May run more commands'] : []), ...list('No longer blocks these commands', added(after.never, before.never))]
   },
   schedule: (before, after) => (same(before.schedule, after.schedule) ? [] : ['Changes when it runs by itself']),
+  trigger: (before, after) => (same(before.trigger, after.trigger) ? [] : [after.trigger ? `Starts by itself when ${describeTrigger(after.trigger)}` : 'No longer starts when there is news']),
   workflow: (before, after) => [...list('Hands work to other bots', added(handoffTargets(before), handoffTargets(after))), ...weakenedApprovals(before, after)],
 }
 

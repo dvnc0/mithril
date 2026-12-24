@@ -4,6 +4,7 @@ import { matchesHost } from '../shared/hosts.ts'
 import { buildInput, inputFields, type McpServer, type McpTool } from '../shared/mcp.ts'
 import { fillJson, makeNotice, secretsIn, webRequest, type Notice, type NoticeVia } from '../shared/notice.ts'
 import { visibleIn } from '../shared/workspace.ts'
+import { fetchPublic } from './public.ts'
 import type { McpHub } from './mcp.ts'
 import { redactText } from './redact.ts'
 import type { Store } from './store.ts'
@@ -18,10 +19,10 @@ export class Reach {
   constructor(private readonly deps: Deps) {}
 
   /** Gives what came back. Neither that nor an error holds a secret. */
-  async use(workspaceId: string, via: NoticeVia, notice: Notice): Promise<string> {
+  async use(workspaceId: string, via: NoticeVia, notice: Notice, { publicOnly = false } = {}): Promise<string> {
     const hidden: string[] = []
     try {
-      const text = via.type === 'tool' ? await this.callTool(workspaceId, via, notice, hidden) : await this.request(workspaceId, via, notice, hidden)
+      const text = via.type === 'tool' ? await this.callTool(workspaceId, via, notice, hidden) : await this.request(workspaceId, via, notice, hidden, publicOnly)
       return redactText(text, hidden)
     } catch (error) {
       throw new Error(redactText(errorMessage(error), hidden).slice(0, 500))
@@ -56,7 +57,7 @@ export class Reach {
     }
   }
 
-  private async request(workspaceId: string, via: Extract<NoticeVia, { type: 'web' }>, notice: Notice, hidden: string[]): Promise<string> {
+  private async request(workspaceId: string, via: Extract<NoticeVia, { type: 'web' }>, notice: Notice, hidden: string[], publicOnly: boolean): Promise<string> {
     this.check(workspaceId, via)
     const secrets = new Map<string, string>()
     for (const name of secretsIn(via)) {
@@ -66,12 +67,15 @@ export class Reach {
     hidden.push(...secrets.values())
     const { url, ...request } = webRequest(via, notice, secrets)
     // Following a redirect could take a secret to another site.
-    const response = await fetch(url, { ...request, redirect: 'manual', signal: AbortSignal.timeout(TIMEOUT_MS) }).catch((error: unknown) => {
+    const ordinary = async () => {
+      const response = await fetch(url, { ...request, redirect: 'manual', signal: AbortSignal.timeout(TIMEOUT_MS) })
+      return { status: response.status, text: await readText(response) }
+    }
+    const { status, text } = await (publicOnly ? fetchPublic(url, request.headers, MAX_ANSWER) : ordinary()).catch((error: unknown) => {
       const { cause } = error as { cause?: unknown }
       throw new Error(`Could not reach ${targetOf(via)}: ${errorMessage(cause ?? error)}`)
     })
-    const text = await readText(response)
-    if (!response.ok) throw new Error(`${targetOf(via)} answered with status ${response.status}: ${text.slice(0, 300)}`)
+    if (status < 200 || status > 299) throw new Error(`${targetOf(via)} answered with status ${status}: ${text.slice(0, 300)}`)
     // Slack and others report a refusal in a successful answer.
     if (/^\s*\{\s*"ok"\s*:\s*false/.test(text)) throw new Error(`${targetOf(via)} refused: ${text.slice(0, 300)}`)
     return text
