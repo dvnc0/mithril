@@ -946,6 +946,7 @@ test('see what bots cost, limit it, and go back to a backup', async ({ launch })
   try {
     await cli('provider', 'set-price', 'Mock', 'mock-model', '100000', '100000')
     await cli('run', 'start', 'Tester', 'Write it', '--wait-sec', '30')
+    expect(await cli('spending', 'show')).toContain('costUsd: 3')
     await page.getByRole('button', { name: 'Spending' }).click()
     await expect(page.getByLabel('Total')).toHaveText('$3.00')
     await page.getByLabel('Limit per month ($)').fill('3')

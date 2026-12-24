@@ -29,8 +29,9 @@ export async function startControl({ dataDir, dispatch, store, onRecord, onChang
     const source = Source.extract(['cli', 'mcp']).safeParse(request.headers['x-mithril-client'])
     if (!source.success) return { ok: false, error: 'Unknown client' }
     const body = await readBody(request)
-    // A body of `null` stands for no input.
-    const input = decode(body) ?? undefined
+    // JSON has no `undefined`, so `null` also stands for no input, where a channel takes none.
+    const sent = decode(body)
+    const input = sent === null && IPC_INPUTS[channel].safeParse(undefined).success ? undefined : sent
     if (isRead(channel)) return dispatch(channel, input, source.data)
     // Only names what is acted on. The input itself can hold keys.
     const target = targetOf(input)
