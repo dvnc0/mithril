@@ -19,7 +19,7 @@ import { Store } from './store.ts'
 
 const model = (modelId: string, providerId = 'p') => ({ providerId, modelId })
 const bot = (extra: Partial<BotConfig> = {}): BotConfig => BotConfig.parse({ ...defaultBot('p'), name: 'B', model: model('main'), ...extra })
-const info = (extra: Partial<ModelInfo> = {}): ModelInfo => ({ id: 'x', inputPrice: 1, outputPrice: 2, vision: true, tools: true, maxOutput: null, ...extra })
+const info = (extra: Partial<ModelInfo> = {}): ModelInfo => ({ id: 'x', inputPrice: 1, outputPrice: 2, vision: true, tools: true, maxOutput: null, context: null, ...extra })
 
 test('a bot saved before routing, schedules and cost limits still loads', () => {
   const old = JSON.parse(JSON.stringify(bot())) as Record<string, unknown> & { limits: Record<string, unknown> }
@@ -81,9 +81,9 @@ test('prices and abilities are read when a provider gives them', async () => {
   try {
     const models = await fetchModels(`http://127.0.0.1:${(server.address() as AddressInfo).port}`, null)
     expect(models).toEqual([
-      { id: 'auto', inputPrice: null, outputPrice: null, vision: false, tools: false, maxOutput: 4096 },
-      { id: 'bare', inputPrice: null, outputPrice: null, vision: null, tools: null, maxOutput: null },
-      { id: 'full', inputPrice: 3, outputPrice: 15, vision: true, tools: true, maxOutput: 64_000 },
+      { id: 'auto', inputPrice: null, outputPrice: null, vision: false, tools: false, maxOutput: 4096, context: 8192 },
+      { id: 'bare', inputPrice: null, outputPrice: null, vision: null, tools: null, maxOutput: null, context: null },
+      { id: 'full', inputPrice: 3, outputPrice: 15, vision: true, tools: true, maxOutput: 64_000, context: 200_000 },
     ])
     expect(costOf({ inputTokens: 1_000_000, outputTokens: 100_000 }, models[2] ?? null)).toBeCloseTo(4.5)
     expect(costOf({ inputTokens: 1, outputTokens: 1 }, models[1] ?? null)).toBeNull()
@@ -277,4 +277,21 @@ test('answers through OpenRouter are always limited, and others only if the user
   expect(answerLimit(50_000, router, info({ maxOutput: 4096 }))).toBe(50_000)
   expect(answerLimit(null, 'http://localhost:11434/v1', info({ maxOutput: 4096 }))).toBeNull()
   expect(answerLimit(500, 'http://localhost:11434/v1', null)).toBe(500)
+})
+
+test('a scheduled run that the user continues by hand is not also tried again', () => {
+  const world = schedule({ ...DAILY, retries: 2 })
+  world.restart()
+  world.tick(0, 10)
+  world.status = 'failed'
+  world.tick(11)
+  world.scheduler.continued('another run')
+  world.scheduler.continued('run 1')
+  world.status = 'running'
+  world.tick(12, 13, 30)
+  expect(world.started).toHaveLength(1)
+  // If it fails once more, the remaining attempt still happens.
+  world.status = 'failed'
+  world.tick(31, 40)
+  expect(world.started).toHaveLength(2)
 })

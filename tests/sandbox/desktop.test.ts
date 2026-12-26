@@ -11,6 +11,7 @@ import { codeCommand, httpCommand, readCodeOutput, readHttpOutput, shellCommand 
 import { BROWSER_COMMAND, readBrowserReply } from '../../src/shared/browser.ts'
 import { Step } from '../../src/shared/workflow.ts'
 import { createTools } from '../../src/worker/tools.ts'
+import { NO_SOFTWARE } from '../../src/shared/software.ts'
 import { startUpstream } from '../upstream.ts'
 
 const instance = `d${randomBytes(4).toString('hex')}`
@@ -75,7 +76,7 @@ beforeAll(async () => {
       logSecret: () => {},
     },
   })
-  box = await runtime.start({ botId: 'd', runId: 'd', memoryMb: 2048, cpus: 2, egressDir, env: { API_TOKEN: placeholder } })
+  box = await runtime.start({ botId: 'd', runId: 'd', memoryMb: 2048, cpus: 2, egressDir, env: { API_TOKEN: placeholder }, software: NO_SOFTWARE })
 }, 60_000)
 afterAll(async () => {
   await runtime.removeOrphans()

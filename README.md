@@ -77,7 +77,7 @@ Click a step to add it below the selected one, or drag it onto the canvas. Drag 
 
 | Group | Step | What it does |
 |---|---|---|
-| Bots | Agent | The AI works on a prompt, using the bot's computer. It can have its own model |
+| Bots | Agent | The AI works on a prompt, using the bot's computer. It can have its own model, and hand over named results |
 | | Handoff | Gives work, and files if you like, to another bot and waits for its answer |
 | Actions | Command | Runs a shell command |
 | | TypeScript | Runs your code with Node 24 |
@@ -87,6 +87,7 @@ Click a step to add it below the selected one, or drag it onto the canvas. Drag 
 | | File | Reads or writes a file, or saves it for you to download |
 | Flow | Condition | Goes one of two ways |
 | | Loop | Goes back and repeats until something is true, up to a limit you set |
+| | For each | Does steps for every item of a list, one after another |
 | | Wait | Pauses, for up to a day |
 | You | Approval | Asks you before continuing |
 | | Question | Asks you something and uses your answer |
@@ -94,8 +95,21 @@ Click a step to add it below the selected one, or drag it onto the canvas. Drag 
 | Data | Pick a value | Takes one value out of JSON |
 | | Memory | Keeps a fact for later runs, looks one up, or forgets it |
 
-Steps run one at a time. If a command, code, browser, API or connected tool step fails, the run stops unless you tell
-that step to continue.
+Steps run one at a time. If a step fails, the run stops, unless you do one of these:
+
+- Drag from the yellow dot on its side to another step. The run goes there if the step fails, and `{{fetch.error}}` says why.
+- Turn on **Continue even if this fails**, for command, code, browser, API and connected tool steps.
+
+**For each** takes a JSON list, or text with one item per line. Connect **each item** to the first step to do for every item,
+which finds it in `{{each.item}}` and its number in `{{each.index}}`. Those steps return by themselves when they run out. Then
+**done** goes on, where `{{each.output}}` is a list of what the last step gave for each item. It does up to 50 items unless you
+choose another limit, up to 500.
+
+**Results** of an agent step are values it must hand over, such as a number called `price`. Later steps use them by name,
+like `{{agent.price}}`. A list works well with For each. The step fails if the agent does not give them after two reminders.
+
+**Try this step** does the selected step by itself, saved or not, with examples you can change. They are filled in from the
+latest run. The step really happens, on the bot's own computer.
 
 ### Using earlier results
 
@@ -117,7 +131,8 @@ const items = JSON.parse(steps.fetch.output)
 return items.filter((item: { open: boolean }) => item.open).length
 ```
 
-Types are removed, not checked. Use `await import('node:fs/promises')` for modules.
+Types are removed, not checked. Use `await import('node:fs/promises')` for modules, and the same
+for Node packages you added under **Software**.
 
 ## Bot settings
 
@@ -130,6 +145,7 @@ Types are removed, not checked. Use `await import('node:fs/promises')` for modul
 | Let web pages load content from any public site | Off | For pages that need many other sites. A misled bot could use it to send data anywhere |
 | Shell commands | Allow | Also covers TypeScript steps. They run only in the bot's own computer |
 | Web browser | Allow | |
+| Web search | Ask | Needs a [search service](#web-search) |
 | Mouse and keyboard | Block | Needs a model that can read images |
 | Using a secret | Ask | You also choose which secrets the bot has |
 | Using a connected tool | Ask | You also choose which connections and tools the bot has |
@@ -150,7 +166,26 @@ may run Python can still open a file whose name you banned, so keep files a bot 
 covers a terminal that the bot opens with the mouse and keyboard, and allowing a program allows all it can do: `git`, for
 example, can run other programs through its settings.
 
+**Allowed without asking.** When a bot asks for something, **Always allow** saves it here, so it is not asked again:
+
+| Request | What is saved |
+|---|---|
+| A site | The site, under Allowed sites |
+| A command | That exact command. Other options or files are asked again. In a workflow, the command as you wrote it |
+| A secret | Its name. It still only goes to the sites you set for it |
+| A connected tool | The tool, whatever the bot fills in |
+| Web search | Sets Web search to Allow |
+
+Commands that write to a file, use `$(...)` or are hard to read can only be approved once. So can TypeScript, the browser, the
+mouse and keyboard, and approval steps. What you block stays blocked. Allowing a command that runs a file, such as `npm test`,
+allows whatever the bot puts in that file.
+
 **Computer.** Memory (2048 MB at first), CPUs (2) and disk (20 GB). Disk use is measured once a minute, and a run stops when it is over.
+
+**Software.** Packages from Debian, Python (pip) and Node (npm) that the bot's computer comes with, such as `ffmpeg`, `pandas` or
+`cheerio`. They are installed before the next run, which takes a few minutes the first time. Install scripts of Node packages
+do not run, and Python packages have to be ready-made. A bot can also install things by itself with `pip` or `npm`, if it
+may reach their sites; those stay with its files.
 
 **Limits per run.** A run stops at 40 agent turns, 500,000 tokens or 30 minutes unless you change them. You can add a cost
 limit, which needs a known price for every model the bot uses. Time spent waiting for you does not count. For a limit on all bots
@@ -225,6 +260,12 @@ Connections page, so if the server adds more, reload the list.
 
 Servers that run as a local command are not supported yet. A bot's allowed sites do not limit its connected tools.
 
+### Web search
+
+At the bottom of the Connections page, choose Brave Search or Tavily, which need an API key, or your own SearXNG server with
+JSON answers turned on. Every bot can then search, unless you block it, and asks first unless you allow it. Bots get titles,
+addresses and short texts. Opening a result still follows the bot's list of sites. What a bot searches for goes to the service.
+
 ## Running a bot
 
 ![A finished run](docs/run.png)
@@ -232,10 +273,20 @@ Servers that run as a local command are not supported yet. A bot's allowed sites
 - **Attach files** to a task; the bot finds them in `/workspace/uploads`.
 - **Watch the screen** as it works. **Enlarge** makes it bigger, and **Take control** pauses the bot while you use its
   mouse and keyboard.
-- **Answer requests** as they come up. A run waiting for you survives closing the app.
+- **Answer requests** as they come up. A run waiting for you survives closing the app. **Always allow** also stops the bot from
+  asking for the same thing again.
+- **Tell the bot something** while it works, like "skip that site". It reads this before its next step. In a workflow, this
+  works while an Agent step is running.
+- **Follow up** on a finished run of an agent, like "now make it shorter". This starts a new run that remembers the earlier one, but
+  not its pictures. The last 20 conversations of each bot are kept.
+- **Continue from the step that ended it** when a workflow did not complete. Fix and save the bot first if you need to: the run
+  goes on with the new settings and keeps its earlier results. It gets its full limits again.
 - **Download** files the bot saves for you.
 - **Open computer** uses the bot's computer between runs, to sign in to a site or look around. While you have control you
   can open its browser, its files or a terminal.
+
+When a conversation gets long, the bot sums up its older part, so that each step stays quick and affordable. Your task and your
+messages are kept word for word. The log keeps everything.
 
 ### Testing a bot
 

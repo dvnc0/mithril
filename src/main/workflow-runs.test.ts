@@ -5,7 +5,7 @@ import { join } from 'node:path'
 import { afterEach, beforeEach, expect, test, vi } from 'vitest'
 import type { EgressProxy } from '../egress/proxy.ts'
 import type { SandboxRuntime } from '../sandbox/runtime.ts'
-import { BotConfig, defaultBot, type Bot } from '../shared/bot.ts'
+import { BotConfig, defaultBot, trialConfig, type Bot } from '../shared/bot.ts'
 import type { Run } from '../shared/events.ts'
 import { BotTest, problemsWith, readJudge } from '../shared/test.ts'
 import { answerOf } from '../shared/report.ts'
@@ -50,6 +50,9 @@ beforeEach(() => {
     problem: async () => null,
     imageReady: async () => true,
     buildImage: async () => {},
+    hasSoftware: async () => true,
+    install: async () => {},
+    forgetSoftware: async () => {},
     start: async ({ botId }) => {
       homes.push(botId)
       return `box-${botId}`
@@ -536,12 +539,13 @@ test('a run that fails does not pass, one that is stopped has no verdict, and a 
 test('tests run in turn, and results belong to the version they ran on', async () => {
   const bot = save('W', [{ id: 'say', type: 'message', text: 'one' }], [], tests({ name: 'A', says: ['one'] }, { name: 'B', says: ['two'] }))
   const order: string[] = []
+  const ends: Promise<void>[] = []
   const queue = new TestQueue({
     store, isBusy: (id) => runs.isActive(id), problem: (_bot, reason) => order.push(reason),
     start: (current, name) => {
       order.push(name)
       const run = runs.start(current, '', { test: name })
-      void until(run, 'completed').then(() => queue.ended(run))
+      ends.push(until(run, 'completed').then(() => queue.ended(run)))
     },
   })
   const settled = () => vi.waitFor(() => expect(queue.results(bot.id)).toMatchObject({ queued: [], results: [{ run: { status: 'completed' } }, { run: { status: 'completed' } }] }))
@@ -549,6 +553,7 @@ test('tests run in turn, and results belong to the version they ran on', async (
   queue.add(bot.id, null, 'user')
   expect(queue.results(bot.id).queued).toEqual(['B'])
   await settled()
+  await Promise.all(ends)
   expect(order).toEqual(['A', 'B'])
   expect(queue.results(bot.id).results.map(({ run, current }) => [run.test, run.verdict?.passed, current])).toEqual([['A', true, true], ['B', false, true]])
 
@@ -573,4 +578,133 @@ test('expectations and replies are read strictly', () => {
   expect(problem('agent', { name: 'A', task: 'x' }, { name: 'A', task: 'y' })).toContain('Two tests')
   expect(problem('agent', { name: 'A' })).toContain('a task')
   expect(problem('workflow', { name: 'A' })).toBeUndefined()
+})
+
+const shell = (id: string, command = id, extra: object = {}) => ({ id, type: 'shell', command, ...extra })
+
+test('steps are done for each item, also nested, and the results come out as a list', async () => {
+  respond = (command) => ({ exitCode: 0, output: /say (\S+)/.exec(command)?.[1]?.toUpperCase() ?? '' })
+  const bot = save('W', [
+    { id: 'all', type: 'each', items: '["a b", "c"]' },
+    { id: 'words', type: 'each', items: '{{all.item}}\n\nx' },
+    { id: 'show', type: 'message', text: '{{all.index}}{{words.index}} {{words.item}}' },
+    { id: 'end', type: 'message', text: '{{all.output}}' },
+  ], [{ from: 'all', to: 'words', when: 'item' }, { from: 'words', to: 'show', when: 'item' }, { from: 'all', to: 'end', when: 'done' }])
+  const run = runs.start(bot, '')
+  await until(run, 'completed')
+  expect(finished(run).filter((entry) => entry.startsWith('show'))).toEqual(['show:next:11 a b', 'show:next:12 x', 'show:next:21 c', 'show:next:22 x'])
+  expect(finished(run).at(-1)).toBe(`end:next:${JSON.stringify([JSON.stringify(['11 a b', '12 x']), JSON.stringify(['21 c', '22 x'])])}`)
+})
+
+test('an empty list goes straight on, and a list that is too long or no list fails', async () => {
+  const each = (items: string) => save(`W${items.length}`, [{ id: 'all', type: 'each', items, maxItems: 2 }, shell('do'), shell('after')], [{ from: 'all', to: 'do', when: 'item' }, { from: 'all', to: 'after', when: 'done' }])
+  const empty = runs.start(each('[]'), '')
+  await until(empty, 'completed')
+  expect(commands).toHaveLength(1)
+  const long = runs.start(each('[1,2,3]'), '')
+  await until(long, 'failed')
+  expect(store.getRun(long.id)?.reason).toContain('3 items')
+  const wrong = runs.start(each('{"a":1}'), '')
+  await until(wrong, 'failed')
+  expect(store.getRun(wrong.id)?.reason).toContain('not a list')
+})
+
+test('a step that fails takes its error path, with the reason, and the run goes on', async () => {
+  respond = (command) => ({ exitCode: command.includes('bad') ? 3 : 0, output: 'out' })
+  const bot = save('W', [shell('bad'), { id: 'tell', type: 'message', text: '{{bad.error}} / {{bad.exitCode}}' }, shell('never')], [{ from: 'bad', to: 'tell', when: 'error' }, { from: 'bad', to: 'never' }])
+  const run = runs.start(bot, '')
+  await until(run, 'completed')
+  expect(finished(run)).toEqual(['bad:error:out', 'tell:next:the command failed with exit code 3 / 3'])
+})
+
+test('an agent that fails takes its error path, but a limit still ends the run', async () => {
+  const bot = save('W', [{ id: 'think', type: 'agent', prompt: 'Go' }, { id: 'tell', type: 'message', text: '{{think.error}}' }], [{ from: 'think', to: 'tell', when: 'error' }])
+  const run = runs.start(bot, '')
+  await vi.waitFor(() => expect(workers).toHaveLength(1))
+  workers[0]?.emit({ type: 'done', status: 'failed', reason: 'No answer' })
+  await until(run, 'completed')
+  expect(finished(run).at(-1)).toBe('tell:next:No answer')
+  const limited = runs.start(bot, '')
+  await vi.waitFor(() => expect(workers).toHaveLength(2))
+  workers[1]?.emit({ type: 'done', status: 'limit', reason: 'Reached the step limit' })
+  await until(limited, 'limit')
+})
+
+test('results an agent hands over can be used by name, and a list by a for-each step', async () => {
+  const bot = save('W', [
+    { id: 'find', type: 'agent', prompt: 'Find', fields: [{ name: 'price', type: 'number' }, { name: 'names', type: 'list' }] },
+    { id: 'all', type: 'each', items: '{{find.names}}' },
+    { id: 'show', type: 'message', text: '{{all.item}} {{find.price}}' },
+  ], [line('find', 'all')[0] ?? {}, { from: 'all', to: 'show', when: 'item' }])
+  const run = runs.start(bot, '')
+  await vi.waitFor(() => expect(workers).toHaveLength(1))
+  expect(workers[0]?.sent[0]).toMatchObject({ fields: [{ name: 'price' }, { name: 'names' }] })
+  workers[0]?.emit({ type: 'audit', id: 1, event: { type: 'tool.call', toolUseId: 't', name: 'give_result', input: { price: 5, names: ['Ada', 'Bo'] } } })
+  workers[0]?.emit({ type: 'audit', id: 2, event: { type: 'tool.result', toolUseId: 't', name: 'give_result', status: 'success', output: 'Noted', durationMs: 1 } })
+  agentReplies('Found them')
+  await until(run, 'completed')
+  expect(finished(run).filter((entry) => entry.startsWith('show'))).toEqual(['show:next:Ada 5', 'show:next:Bo 5'])
+})
+
+test('a failed run goes on at the broken step with the fixed bot, keeping earlier results', async () => {
+  respond = (command) => ({ exitCode: command.includes('broken') ? 1 : 0, output: command.includes('fixed') ? 'good' : 'first' })
+  const steps = (command: string) => [shell('one'), shell('two', command), { id: 'end', type: 'message', text: '{{one.output}} {{two.output}}' }]
+  const bot = save('W', steps('broken'), line('one', 'two', 'end'))
+  const run = runs.start(bot, 'x')
+  await until(run, 'failed')
+  store.saveBot(bot.id, { ...bot.config, workflow: Workflow.parse({ steps: steps('fixed'), edges: line('one', 'two', 'end') }) })
+  expect(runs.continueRun(run.id)).toMatchObject({ id: run.id, status: 'running' })
+  await until(run, 'completed')
+  expect(finished(run)).toEqual(['one:next:first', 'two:next:first', 'two:next:good', 'end:next:first good'])
+  expect(commands.filter((command) => command.includes('one'))).toHaveLength(1)
+  expect(() => runs.continueRun(run.id)).toThrow(/without completing/)
+  expect(store.verify()).toMatchObject({ ok: true })
+})
+
+test('a run is not continued if its step is gone', async () => {
+  respond = () => ({ exitCode: 1, output: '' })
+  const bot = save('W', [shell('one')], [])
+  const run = runs.start(bot, '')
+  await until(run, 'failed')
+  store.saveBot(bot.id, { ...bot.config, workflow: Workflow.parse({ steps: [shell('other')], edges: [] }) })
+  expect(() => runs.continueRun(run.id)).toThrow(/no longer has the step one/)
+})
+
+test('continuing inside a for-each goes on with the same item', async () => {
+  let broken = true
+  respond = (command) => ({ exitCode: command.includes('b') && broken ? 1 : 0, output: 'ok' })
+  const bot = save('W', [{ id: 'all', type: 'each', items: 'a\nb\nc' }, { id: 'do', type: 'file', action: 'write', path: '{{all.item}}', content: '' }], [{ from: 'all', to: 'do', when: 'item' }])
+  const run = runs.start(bot, '')
+  respond = (command) => ({ exitCode: command.includes("FILE='b'") && broken ? 1 : 0, output: 'ok' })
+  await until(run, 'failed')
+  broken = false
+  runs.continueRun(run.id)
+  await until(run, 'completed')
+  expect(commands.map((command) => /FILE='(\w)'/.exec(command)?.[1])).toEqual(['a', 'b', 'b', 'c'])
+})
+
+test('one step can be tried with examples, without the rest of the workflow', async () => {
+  const bot = save('W', [shell('one'), { id: 'two', type: 'message', text: '{{one.output}} for {{task}}' }], line('one', 'two'))
+  const step = bot.config.workflow?.steps[1]
+  if (!step) throw new Error('unreachable')
+  const run = runs.start({ ...bot, config: trialConfig(bot.config) }, 'Try two', { trial: { step, values: { 'one.output': '42', task: 'Ada' } } })
+  await until(run, 'completed')
+  expect(finished(run)).toEqual(['two:next:42 for Ada'])
+  expect(commands).toEqual([])
+  expect(store.getRun(run.id)?.hasConversation).toBe(false)
+})
+
+test('the user can talk to the agent of a workflow, but not between steps', async () => {
+  const bot = save('W', [{ id: 'think', type: 'agent', prompt: 'Go' }, { id: 'ask', type: 'approval', message: 'Fine?' }], line('think', 'ask'))
+  const run = runs.start(bot, '')
+  await vi.waitFor(() => expect(workers).toHaveLength(1))
+  runs.say(run.id, 'Hurry')
+  workers[0]?.emit({ type: 'gate', id: 1, request: { kind: 'model' } })
+  expect(workers[0]?.sent.at(-1)).toMatchObject({ verdict: { messages: ['Hurry'] } })
+  agentReplies('Done')
+  await until(run, 'waiting')
+  expect(() => runs.say(run.id, 'Hello?')).toThrow(/nobody would read it/)
+  answer(false)
+  await until(run, 'stopped')
+  expect(() => runs.say(run.id, 'And now?')).toThrow(/Only agents/)
 })

@@ -1,7 +1,13 @@
 import { z } from 'zod'
 import { BotConfig } from './bot.ts'
 import { ApprovalSubject, type Approval } from './policy.ts'
+import { Software } from './software.ts'
 import { Verdict } from './test.ts'
+import { Step } from './workflow.ts'
+
+/** One step tried by itself, with examples in place of what earlier steps would have given. */
+export const Trial = z.object({ step: Step, values: z.record(z.string(), z.string()) })
+export type Trial = z.infer<typeof Trial>
 
 export const RunStatus = z.enum(['running', 'waiting', 'completed', 'stopped', 'limit', 'failed', 'interrupted'])
 export type RunStatus = z.infer<typeof RunStatus>
@@ -26,6 +32,8 @@ export const WorkerEvent = z.discriminatedUnion('type', [
     costUsd: z.number().nullable().default(null),
     durationMs: z.number(),
     error: z.string().nullable(),
+    /** A summary is for the bot itself and never its answer. */
+    purpose: z.enum(['work', 'summary']).default('work'),
   }),
   z.object({ type: z.literal('tool.call'), toolUseId: z.string(), name: z.string(), input: z.unknown() }),
   z.object({
@@ -43,7 +51,16 @@ export type WorkerEvent = z.infer<typeof WorkerEvent>
 
 export const AuditEvent = z.discriminatedUnion('type', [
   ...WorkerEvent.options,
-  z.object({ type: z.literal('run.started'), botId: z.string(), config: BotConfig, task: z.string(), parentRunId: z.string().nullable().default(null), trigger: Source.default('user'), test: z.string().nullable().default(null) }),
+  z.object({ type: z.literal('run.started'), botId: z.string(), config: BotConfig, task: z.string(), parentRunId: z.string().nullable().default(null), trigger: Source.default('user'), test: z.string().nullable().default(null),
+    /** The finished run whose conversation this one goes on with. */
+    continues: z.string().nullable().default(null), trial: Trial.nullable().default(null) }),
+  /** A run that had ended goes on at `stepId`, with the settings the bot has now. */
+  z.object({ type: z.literal('run.reopened'), config: BotConfig, stepId: z.string(), by: Source }),
+  z.object({ type: z.literal('user.message'), text: z.string(), by: Source }),
+  /** The bot got this many more of the user's messages. */
+  z.object({ type: z.literal('messages.read'), count: z.number() }),
+  /** Installing software can take minutes, so it is said before it starts. */
+  z.object({ type: z.literal('software.installing'), software: Software }),
   /** Another program changed something. Comes just before what it did. */
   z.object({ type: z.literal('control.used'), source: Source, action: z.string(), target: z.string().nullable() }),
   z.object({ type: z.literal('schedule.skipped'), botId: z.string(), reason: z.string() }),
@@ -94,7 +111,7 @@ export const AuditEvent = z.discriminatedUnion('type', [
   z.object({ type: z.literal('run.finished'), status: RunStatus, reason: z.string().nullable() }),
   z.object({
     type: z.literal('config.changed'),
-    entity: z.enum(['bot', 'provider', 'computer', 'secret', 'memory', 'price', 'connection', 'workspace', 'settings', 'notifications']),
+    entity: z.enum(['bot', 'provider', 'computer', 'secret', 'memory', 'price', 'connection', 'workspace', 'settings', 'notifications', 'search']),
     entityId: z.string(),
     action: z.enum(['created', 'updated', 'deleted', 'reset', 'moved']),
     detail: z.unknown(),
@@ -118,6 +135,10 @@ export type Run = {
   test: string | null
   /** How that test went. Null until it is over, and if it was cut off. */
   verdict: Verdict | null
+  /** The finished run whose conversation this one goes on with. */
+  continues: string | null
+  /** Whether its conversation is kept, so that the user can go on with it. */
+  hasConversation: boolean
   task: string
   status: RunStatus
   reason: string | null

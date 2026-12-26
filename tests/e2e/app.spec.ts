@@ -982,3 +982,104 @@ test('see what bots cost, limit it, and go back to a backup', async ({ launch })
     rmSync(folder, { recursive: true, force: true })
   }
 })
+
+test('talk to a bot while it works, stop it asking for one command, and follow up afterwards', async ({ launch }) => {
+  const { page, requests } = await launch([{ command: 'echo one' }, { text: 'The long report.' }, { command: 'echo one' }, { text: 'The short report.' }])
+  await page.getByRole('button', { name: 'Settings', exact: true }).click()
+  await page.getByLabel('Shell commands').selectOption('ask')
+  await page.getByRole('button', { name: 'Save changes' }).click()
+  await expect(page.getByText('Saved', { exact: true })).toBeVisible()
+  await page.getByRole('button', { name: 'Run', exact: true }).click()
+  await page.getByLabel('Task').fill('Write a report')
+  await page.getByRole('button', { name: 'Start run' }).click()
+  await expect(page.getByLabel('Approval needed')).toContainText('echo one', { timeout: 20_000 })
+  await page.getByLabel('Message to the bot').fill('Mention the owls')
+  await page.getByRole('button', { name: 'Send' }).click()
+  await expect(page.getByText('The bot reads this before its next step')).toBeVisible()
+  await page.screenshot({ path: 'test-results/talk.png' })
+  await page.getByRole('button', { name: 'Always allow' }).click()
+  await expect(page.locator('.finish')).toContainText('Completed', { timeout: 20_000 })
+  expect(JSON.stringify(requests[1])).toContain('Mention the owls')
+
+  await page.getByLabel('Follow up on this run').fill('Now make it shorter')
+  await page.getByRole('button', { name: 'Follow up' }).click()
+  await expect(page.getByText('The short report.')).toBeVisible({ timeout: 20_000 })
+  await expect(page.getByLabel('Approval needed')).toHaveCount(0)
+  for (const part of ['Write a report', 'The long report.', 'Now make it shorter']) expect(JSON.stringify(requests[2])).toContain(part)
+  await page.screenshot({ path: 'test-results/follow-up.png' })
+  await page.getByRole('button', { name: 'Goes on from an earlier run' }).click()
+  await expect(page.getByText('The long report.')).toBeVisible()
+  await page.getByRole('button', { name: 'Settings', exact: true }).click()
+  await expect(page.getByLabel(/^Commands/)).toHaveValue('echo one')
+})
+
+test('do steps for each item, take the way for failures, try a step, and continue a run after fixing it', async ({ launch }) => {
+  const { page, dataDir } = await launch([{ text: 'ok' }])
+  const cli = cliIn(dataDir)
+  const flow = (last: string) => JSON.stringify({
+    name: 'Lists', kind: 'workflow', model: { provider: 'Mock', modelId: 'mock-model' },
+    workflow: {
+      steps: [
+        { id: 'all', type: 'each', items: '["ant", "bee"]' },
+        { id: 'check', type: 'shell', command: 'echo "saw {{all.item}}"; test "{{all.item}}" = ant' },
+        { id: 'sorry', type: 'message', text: 'No {{all.item}}: {{check.error}}' },
+        { id: 'last', type: 'shell', command: last },
+      ],
+      edges: [{ from: 'all', to: 'check', when: 'item' }, { from: 'check', to: 'sorry', when: 'error' }, { from: 'all', to: 'last', when: 'done' }],
+    },
+  })
+  await cli('bot', 'save', '--yaml', flow('false'))
+  await page.getByRole('button', { name: 'Lists' }).click()
+  await page.getByRole('button', { name: 'Start run' }).click()
+  await expect(page.locator('.finish')).toContainText('Failed', { timeout: 20_000 })
+  await expect(page.getByText('No bee: the command failed')).toBeVisible()
+  await expect(page.getByText('Item 2: bee')).toBeVisible()
+  await page.screenshot({ path: 'test-results/each.png' })
+
+  await cli('bot', 'save', '--bot', 'Lists', '--yaml', flow('echo "fixed {{all.output}}"'))
+  await page.getByRole('button', { name: 'Continue from the step that ended it' }).click()
+  await expect(page.locator('.finish').last()).toContainText('Completed', { timeout: 20_000 })
+  await expect(page.locator('.tool pre').last()).toContainText('fixed ["saw ant')
+
+  await page.getByRole('button', { name: 'Steps', exact: true }).click()
+  await page.locator('.react-flow__node[data-id=check]').click()
+  const inspector = page.locator('.inspector')
+  await inspector.getByText('Try this step').click()
+  await inspector.getByRole('textbox', { name: 'all.item' }).fill('ant')
+  await inspector.getByRole('button', { name: 'Try it' }).click()
+  await expect(inspector.getByText('It worked.')).toBeVisible({ timeout: 20_000 })
+  await expect(inspector.locator('.try-step')).toContainText('saw ant')
+  await page.screenshot({ path: 'test-results/try-step.png' })
+  const tried = JSON.parse(await cli('bot', 'try-step', 'Lists', 'sorry', '--value', 'all.item=cat', '--value', 'check.error=gone', '--json')) as { values: object }
+  expect(tried.values).toEqual({ output: 'No cat: gone' })
+  expect(await cli('log', 'verify')).toContain('ok: true')
+})
+
+test('set up web search, and let a bot use it after asking', async ({ launch }) => {
+  const seen: string[] = []
+  const site = createServer((request, response) => {
+    seen.push(request.url ?? '')
+    response.end(JSON.stringify({ results: [{ title: 'Owls at night', url: 'https://owl.dev', content: 'They fly quietly' }] }))
+  })
+  await new Promise<void>((resolve) => site.listen(0, '127.0.0.1', resolve))
+  try {
+    const { page, requests } = await launch([{ tool: { name: 'web_search', input: { query: 'quiet owls' } } }, { text: 'Owls are quiet.' }])
+    await page.getByRole('button', { name: 'Connections' }).click()
+    await page.getByLabel('Service').selectOption('searxng')
+    await page.getByLabel('Server address').fill(`http://127.0.0.1:${(site.address() as AddressInfo).port}`)
+    await page.getByRole('button', { name: 'Save and test search' }).click()
+    await expect(page.getByText('Web search works')).toBeVisible()
+    await page.screenshot({ path: 'test-results/search.png' })
+    await page.getByRole('button', { name: 'Tester' }).click()
+    await page.getByLabel('Task').fill('Look up owls')
+    await page.getByRole('button', { name: 'Start run' }).click()
+    await expect(page.getByLabel('Approval needed')).toContainText('Search the web: quiet owls', { timeout: 20_000 })
+    expect(seen).toHaveLength(1)
+    await page.getByRole('button', { name: 'Approve' }).click()
+    await expect(page.getByText('Owls are quiet.')).toBeVisible({ timeout: 20_000 })
+    expect(seen[1]).toContain('quiet+owls')
+    expect(JSON.stringify(requests[1])).toContain('They fly quietly')
+  } finally {
+    site.close()
+  }
+})

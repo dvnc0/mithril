@@ -1,4 +1,5 @@
 import { z } from 'zod'
+import { Always, NO_ALWAYS } from './always.ts'
 import { CommandRules, NO_COMMAND_RULES } from './commands.ts'
 import { HostPattern } from './hosts.ts'
 import { costOf, ModelRef, NO_ROUTING, Routing, type ModelInfo } from './model.ts'
@@ -6,9 +7,10 @@ import { BotConnection } from './mcp.ts'
 import { DEFAULT_POLICY, Policy } from './policy.ts'
 import { Schedule } from './schedule.ts'
 import { SecretName } from './secret.ts'
+import { NO_SOFTWARE, Software } from './software.ts'
 import { BotTest } from './test.ts'
 import { Trigger, triggerProblem } from './trigger.ts'
-import { Workflow, workflowProblems, type StepType } from './workflow.ts'
+import { Workflow, workflowProblems, type Step, type StepType } from './workflow.ts'
 
 export const BotConfig = z
   .strictObject({
@@ -24,6 +26,7 @@ export const BotConfig = z
     cpus: z.number().min(0.25).max(64),
     /** For the files in /workspace. Measured while the bot runs, since Docker cannot enforce it. */
     diskGb: z.number().min(0.1).max(10_000).default(20),
+    software: Software.default(NO_SOFTWARE),
   }),
   limits: z.strictObject({
     maxTurns: z.number().int().min(1).max(1000),
@@ -42,6 +45,8 @@ export const BotConfig = z
   policy: Policy.default(DEFAULT_POLICY),
   /** Narrows what the shell policy lets through. */
   commands: CommandRules.default(NO_COMMAND_RULES),
+  /** What needs no approval although the policy says to ask. */
+  always: Always.default(NO_ALWAYS),
   /** Runs by itself while Mithril is open. */
   schedule: Schedule.nullable().default(null),
   /** Starts by itself when something is new. */
@@ -108,6 +113,18 @@ export function modelProblems(config: BotConfig, infoOf: (model: ModelRef) => Mo
   ]
 }
 
+/** The settings for trying one step by itself. What belongs to the rest of the workflow is left out, since it may be unfinished. */
+export function trialConfig(config: BotConfig): BotConfig {
+  const trial: BotConfig = { ...config, kind: 'agent', schedule: null, trigger: null, tests: [] }
+  delete trial.workflow
+  return trial
+}
+
+/** Why a step cannot be tried by itself. The run checks everything else as usual. */
+export function trialProblem(config: BotConfig, step: Step): string | null {
+  return step.type === 'code' && config.commands.only.length > 0 ? 'This bot may only run certain commands, so it cannot run TypeScript' : null
+}
+
 /** Bots that `config` hands work to, by name. */
 export const handoffTargets = (config: BotConfig): string[] =>
   config.kind === 'workflow' ? (config.workflow?.steps ?? []).flatMap((step) => (step.type === 'handoff' ? [step.bot] : [])) : []
@@ -150,13 +167,14 @@ export const defaultBot = (providerId = ''): BotConfig => ({
   instructions: '',
   model: { providerId, modelId: '' },
   routing: NO_ROUTING,
-  sandbox: { memoryMb: 2048, cpus: 2, diskGb: 20 },
+  sandbox: { memoryMb: 2048, cpus: 2, diskGb: 20, software: NO_SOFTWARE },
   limits: { maxTurns: 40, maxTokens: 500_000, maxMinutes: 30, maxCostUsd: null, maxAnswerTokens: null },
   network: { allow: [] },
   secrets: [],
   connections: [],
   policy: DEFAULT_POLICY,
   commands: NO_COMMAND_RULES,
+  always: NO_ALWAYS,
   schedule: null,
   trigger: null,
   tests: [],

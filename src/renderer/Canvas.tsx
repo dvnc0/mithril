@@ -5,18 +5,30 @@ import {
 import '@xyflow/react/dist/style.css'
 import { useEffect, useRef, useState } from 'react'
 import { firstStep, PORTS, workflowProblems, type Port, type Step, type StepType, type Workflow } from '../shared/workflow.ts'
-import type { BotConnection, McpServer } from '../shared/mcp.ts'
+import type { Bot, BotConfig } from '../shared/bot.ts'
+import type { McpServer } from '../shared/mcp.ts'
 import type { Provider } from '../shared/provider.ts'
 import { Icon } from './Icon.tsx'
 import { StepFields } from './StepFields.tsx'
+import { TryStep } from './TryStep.tsx'
 import { addStep, connect, incomplete, layout, removeSteps, STEP_GROUPS, STEP_LABELS, summary, updateStep } from './steps.ts'
 
 type StepNode = Node<{ step: Step; problem: string | undefined; first: boolean }, 'step'>
-type Props = { workflow: Workflow; secrets: string[]; servers: McpServer[]; connections: BotConnection[]; botNames: string[]; providers: Provider[]; onChange: (update: (workflow: Workflow) => Workflow) => void }
+type Props = {
+  config: BotConfig
+  /** The saved bot, if there is one. */
+  bot: Bot | null
+  servers: McpServer[]
+  botNames: string[]
+  providers: Provider[]
+  onChange: (update: (workflow: Workflow) => Workflow) => void
+  onOpenRun: (runId: string) => void
+}
+const NO_WORKFLOW: Workflow = { steps: [], edges: [] }
 
 const DRAG_TYPE = 'application/x-mithril-step'
 const NODE_TYPES = { step: StepCard }
-const PORT_LABELS: Record<Port, string> = { next: '', true: 'yes', false: 'no', again: 'again', done: 'done' }
+const PORT_LABELS: Record<Port, string> = { next: '', true: 'yes', false: 'no', again: 'again', done: 'done', item: 'each item', error: 'if it fails' }
 
 export const Canvas = (props: Props) => (
   <ReactFlowProvider>
@@ -24,7 +36,9 @@ export const Canvas = (props: Props) => (
   </ReactFlowProvider>
 )
 
-function Editor({ workflow, secrets, servers, connections, botNames, providers, onChange }: Props) {
+function Editor({ config, bot, servers, botNames, providers, onChange, onOpenRun }: Props) {
+  const { workflow: saved, secrets, connections } = config
+  const workflow = saved ?? NO_WORKFLOW
   const flow = useReactFlow()
   /** What the canvas tracks about each step that is not part of the workflow, such as its size. */
   const [view, setView] = useState<Record<string, Partial<StepNode>>>({})
@@ -166,6 +180,7 @@ function Editor({ workflow, secrets, servers, connections, botNames, providers, 
                 setSelected(null)
               }}
             />
+            <TryStep key={`try ${step.id}`} step={step} config={config} bot={bot} problem={missing.get(step.id)} onOpenRun={onOpenRun} />
           </aside>
         )}
       </div>
@@ -181,7 +196,7 @@ function Editor({ workflow, secrets, servers, connections, botNames, providers, 
 }
 
 function StepCard({ data: { step, problem, first } }: NodeProps<StepNode>) {
-  const ports = PORTS[step.type]
+  const ports = PORTS[step.type].filter((port) => port !== 'error')
   return (
     <div className={`step-card${problem ? ' step-problem' : ''}`}>
       <Handle type="target" position={Position.Top} />
@@ -195,6 +210,7 @@ function StepCard({ data: { step, problem, first } }: NodeProps<StepNode>) {
       {ports.map((port, index) => (
         <Handle key={port} id={port} type="source" position={Position.Bottom} style={{ left: `${((index + 1) * 100) / (ports.length + 1)}%` }} title={PORT_LABELS[port]} />
       ))}
+      {ports.length < PORTS[step.type].length && <Handle id="error" className="handle-error" type="source" position={Position.Right} title={PORT_LABELS.error} />}
     </div>
   )
 }

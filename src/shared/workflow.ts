@@ -15,6 +15,14 @@ const step = <Type extends string, Shape extends z.ZodRawShape>(type: Type, shap
     position: z.strictObject({ x: z.number(), y: z.number() }).optional(),
   })
 
+/** One thing an agent step has to hand over, for later steps to use by name. */
+export const ResultField = z.strictObject({
+  name: z.string().regex(/^[A-Za-z]\w{0,39}$/, 'Names of results use letters, numbers and _, and start with a letter'),
+  type: z.enum(['text', 'number', 'boolean', 'list']).default('text'),
+  about: z.string().max(500).default(''),
+})
+export type ResultField = z.infer<typeof ResultField>
+
 /** Continue even if the step fails. Later steps can check its exit code or status. */
 const allowFailure = z.boolean().default(false)
 
@@ -23,6 +31,8 @@ export const Step = z.discriminatedUnion('type', [
     prompt: Text.min(1, 'Say what the agent should do'),
     /** Used instead of the bot's own models. */
     model: ModelRef.optional(),
+    /** Values the agent must give besides its answer. */
+    fields: z.array(ResultField).max(20).default([]),
   }),
   step('shell', { command: Text.min(1, 'Enter a command'), allowFailure }),
   step('http', {
@@ -57,6 +67,8 @@ export const Step = z.discriminatedUnion('type', [
   }),
   step('condition', { if: z.string().min(1, 'Enter a condition') }),
   step('loop', { until: z.string().min(1, 'Enter a condition'), maxTimes: z.number().int().min(1).max(100).default(5) }),
+  /** Does the steps after its `item` side once for each entry of a list, then goes on at `done`. */
+  step('each', { items: Text.min(1, 'Choose the list'), maxItems: z.number().int().min(1).max(500).default(50) }),
   step('approval', { message: z.string().min(1, 'Enter a question').max(2000) }),
   step('file', { action: z.enum(['read', 'write', 'save']), path: z.string().min(1, 'Enter a path').max(1000), content: Text.default('') }),
   /** Shown to the user, and the run's answer if nothing follows it. */
@@ -76,13 +88,15 @@ export type StepType = Step['type']
 
 /** The ways out of a step. Most have one, called `next`. */
 export const PORTS: Record<StepType, readonly Port[]> = {
-  agent: ['next'], shell: ['next'], http: ['next'], approval: ['next'], file: ['next'], handoff: ['next'],
-  code: ['next'], browser: ['next'], mcp: ['next'],
-  message: ['next'], question: ['next'], memory: ['next'], wait: ['next'], pick: ['next'],
+  agent: ['next', 'error'], shell: ['next', 'error'], http: ['next', 'error'], approval: ['next'], file: ['next', 'error'], handoff: ['next', 'error'],
+  code: ['next', 'error'], browser: ['next', 'error'], mcp: ['next', 'error'],
+  message: ['next'], question: ['next'], memory: ['next', 'error'], wait: ['next'], pick: ['next', 'error'],
   condition: ['true', 'false'],
   loop: ['again', 'done'],
+  each: ['item', 'done'],
 }
-const Port = z.enum(['next', 'true', 'false', 'again', 'done'])
+/** `error` is taken when a step fails. Without it, a failure ends the run. */
+const Port = z.enum(['next', 'true', 'false', 'again', 'done', 'item', 'error'])
 export type Port = z.infer<typeof Port>
 
 export const Edge = z.strictObject({ from: StepId, to: StepId, when: Port.default('next') })
@@ -93,10 +107,47 @@ export type Workflow = z.infer<typeof Workflow>
 
 /** Named values each kind of step leaves behind for later steps. */
 const VALUES: Record<StepType, readonly string[]> = {
+  each: ['item', 'index', 'output'],
   agent: ['output'], shell: ['output', 'exitCode'], http: ['output', 'status'], condition: ['output'], loop: ['output'],
   code: ['output'], browser: ['output'], mcp: ['output'],
   approval: ['output'], file: ['output'], handoff: ['output'],
   message: ['output'], question: ['output'], memory: ['output'], wait: ['output'], pick: ['output'],
+}
+
+/** Everything later steps can use from a step. Only a failure on its way to an error path leaves an `error`. */
+export function valuesOf(step: Step, { edges }: Workflow): string[] {
+  const failing = edges.some(({ from, when }) => from === step.id && when === 'error')
+  return [...VALUES[step.type], ...(step.type === 'agent' ? step.fields.map(({ name }) => name) : []), ...(failing ? ['error'] : [])]
+}
+
+/** The steps that are done once for each entry of a list, by the `each` step they belong to. */
+export function bodiesOf({ steps, edges }: Workflow): Map<string, Set<string>> {
+  return new Map(
+    steps.filter(({ type }) => type === 'each').map(({ id }) => {
+      const body = new Set(edges.filter(({ from, when }) => from === id && when === 'item').map(({ to }) => to))
+      // A set also visits what is added on the way.
+      for (const member of body) if (member !== id) for (const { from, to } of edges) if (from === member) body.add(to)
+      return [id, body]
+    }),
+  )
+}
+
+/** Where to go when the steps for one entry run out: back to the innermost `each` around `stepId`. */
+export function eachAround(bodies: Map<string, Set<string>>, stepId: string): string | undefined {
+  return [...bodies].filter(([, body]) => body.has(stepId)).toSorted(([, a], [, b]) => a.size - b.size)[0]?.[0]
+}
+
+function eachProblems(workflow: Workflow): string[] {
+  const { steps, edges } = workflow
+  const bodies = bodiesOf(workflow)
+  return steps.flatMap((step) => {
+    const body = bodies.get(step.id)
+    if (step.type !== 'each' || !body) return []
+    if (body.size === 0) return [`Connect the “each item” side of ${step.id} to the first step to do for each item`]
+    if (body.has(step.id)) return [`The steps for each item of ${step.id} lead back to it. They return by themselves, so remove that connection`]
+    const intruder = edges.find(({ from, to, when }) => body.has(to) && !body.has(from) && !(from === step.id && when === 'item'))
+    return intruder ? [`${intruder.to} is done for each item of ${step.id}, so ${intruder.from} cannot lead to it`] : []
+  })
 }
 
 export function firstStep({ steps, edges }: Workflow): Step | undefined {
@@ -129,6 +180,13 @@ export function workflowProblems(workflow: Workflow, secrets: string[] = [], con
       if (!allowed) problems.push(`${item.id} uses ${item.server}, a connection this bot may not use`)
       else if (allowed.tools && !allowed.tools.includes(item.tool)) problems.push(`${item.id} uses ${item.tool}, a tool this bot may not use`)
     }
+    if (item.type === 'agent') {
+      const names = item.fields.map(({ name }) => name)
+      if (new Set(names).size < names.length) problems.push(`${item.id} has two results with the same name`)
+      const reserved = names.find((name) => name === 'output' || name === 'error')
+      if (reserved) problems.push(`${item.id}: A result cannot be called ${reserved}`)
+    }
+    if ('allowFailure' in item && item.allowFailure && used.has(`${item.id} error`)) problems.push(`${item.id} continues when it fails, so its “if it fails” connection is never used. Remove one of them`)
     if (item.type !== 'browser') continue
     if (item.action === 'open' && !item.url) problems.push(`${item.id}: Enter an address`)
     if ((item.action === 'click' || item.action === 'type') && !item.target) problems.push(`${item.id}: Say which element to use`)
@@ -140,14 +198,17 @@ export function workflowProblems(workflow: Workflow, secrets: string[] = [], con
   const starts = steps.filter(({ id }) => !entered.has(id))
   if (starts.length > 1) problems.push(`Only one step can be first. Connect ${starts.map(({ id }) => id).join(' or ')} to another step`)
   if (hasCycle(steps.map(({ id }) => id), forward)) problems.push('Steps go round in a circle. Use a loop step to repeat steps')
+  problems.push(...eachProblems(workflow))
 
   for (const { id, type, ...rest } of steps) {
+    // What code refers to is only known when it runs.
+    if (type === 'code') continue
     if (type === 'loop' && !used.has(`${id} again`)) problems.push(`Connect the “again” side of ${id} to the step to repeat from`)
     try {
       for (const name of referencesOf({ id, type, ...rest } as Step)) {
         const [owner = '', value] = name.split('.')
         const target = byId.get(owner)
-        const known = name === 'task' || (owner === 'secrets' ? secrets.includes(value ?? '') : target && VALUES[target.type].includes(value ?? ''))
+        const known = name === 'task' || (owner === 'secrets' ? secrets.includes(value ?? '') : target && valuesOf(target, workflow).includes(value ?? ''))
         if (!known) problems.push(owner === 'secrets' ? `${id} uses ${value}, a secret this bot may not use` : `${id} uses “${name}”, which does not exist`)
       }
     } catch (error) {
@@ -171,6 +232,8 @@ const texts = (item: Step): string[] => {
       return [item.url, item.target, item.text]
     case 'approval':
       return [item.message]
+    case 'each':
+      return [item.items]
     case 'file':
       return [item.path, item.content]
     case 'handoff':
@@ -188,11 +251,17 @@ const texts = (item: Step): string[] => {
   }
 }
 
-function referencesOf(item: Step): string[] {
+/** The values a step mentions, like `fetch.output`. */
+export function referencesOf(item: Step): string[] {
   if (item.type === 'condition') return expressionReferences(item.if)
   if (item.type === 'loop') return expressionReferences(item.until)
+  if (item.type === 'code') return codeReferences(item.code)
   return texts(item).flatMap(templateReferences)
 }
+
+/** Code is not read like a program, so this can miss some and is only used to ask for examples. */
+const codeReferences = (code: string): string[] =>
+  [...code.matchAll(/\bsteps(?:\.(\w+)|\[(['"])([\w-]+)\2\])\.(\w+)/g)].map(([, plain, , quoted, field]) => `${plain ?? quoted}.${field}`)
 
 function hasCycle(ids: string[], edges: Edge[]): boolean {
   let remaining = ids
@@ -237,6 +306,8 @@ export function renameStep({ steps, edges }: Workflow, from: string, to: string)
         return { ...item, id, if: expression(item.if) }
       case 'loop':
         return { ...item, id, until: expression(item.until) }
+      case 'each':
+        return { ...item, id, items: template(item.items) }
       case 'approval':
         return { ...item, id, message: template(item.message) }
       case 'file':

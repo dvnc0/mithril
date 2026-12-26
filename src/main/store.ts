@@ -41,6 +41,7 @@ const SCHEMA = `
   ) STRICT;
   CREATE INDEX IF NOT EXISTS approvals_run ON approvals (run_id);
   CREATE TABLE IF NOT EXISTS paused_runs (run_id TEXT PRIMARY KEY, state TEXT NOT NULL, active_ms INTEGER NOT NULL) STRICT;
+  CREATE TABLE IF NOT EXISTS conversations (run_id TEXT PRIMARY KEY, bot_id TEXT NOT NULL, conversation TEXT NOT NULL) STRICT;
   ${MCP_SERVERS}
   CREATE TABLE IF NOT EXISTS memories (
     bot_id TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL, updated_at TEXT NOT NULL, PRIMARY KEY (bot_id, key)
@@ -70,6 +71,9 @@ const SCHEMA = `
 const MODEL_CALLS = "event ->> 'type' = 'model.result'"
 const MAX_MEMORIES = 500
 const MAX_VERSIONS = 100
+/** For each bot, so that they do not fill the disk. */
+const MAX_CONVERSATIONS = 20
+const RUNS = 'SELECT *, EXISTS (SELECT 1 FROM conversations WHERE run_id = runs.id) AS has_conversation'
 const FIRST_WORKSPACE = 'personal'
 
 /** Which file belongs to a bot, and what both were when they last agreed. `synced` is YAML, since a file names providers. */
@@ -85,7 +89,7 @@ export class Store {
     this.db = new DatabaseSync(path)
     this.db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;')
     this.db.exec(SCHEMA)
-    for (const column of ['parent_run_id', 'test', 'verdict']) this.addColumn('runs', column)
+    for (const column of ['parent_run_id', 'test', 'verdict', 'continues']) this.addColumn('runs', column)
     this.addColumn('approvals', 'answer')
     this.transaction(() => this.addWorkspaces())
   }
@@ -267,6 +271,7 @@ export class Store {
       this.db.prepare('DELETE FROM bot_files WHERE bot_id = ?').run(id)
       this.db.prepare('DELETE FROM bots WHERE id = ?').run(id)
       this.db.prepare('DELETE FROM memories WHERE bot_id = ?').run(id)
+      this.db.prepare('DELETE FROM conversations WHERE bot_id = ?').run(id)
       this.append(null, change('bot', id, 'deleted', null))
     })
   }
@@ -464,7 +469,7 @@ export class Store {
     const row = this.db.prepare('SELECT info FROM models WHERE provider_id = ? AND model_id = ?').get(providerId, modelId)
     const price = this.db.prepare('SELECT input, output FROM prices WHERE provider_id = ? AND model_id = ?').get(providerId, modelId)
     if (!row && !price) return null
-    const known = row ? ModelInfo.parse(JSON.parse(String(row['info']))) : { id: modelId, inputPrice: null, outputPrice: null, vision: null, tools: null, maxOutput: null }
+    const known = row ? ModelInfo.parse(JSON.parse(String(row['info']))) : { id: modelId, inputPrice: null, outputPrice: null, vision: null, tools: null, maxOutput: null, context: null }
     return price ? { ...known, inputPrice: Number(price['input']), outputPrice: Number(price['output']) } : known
   }
 
@@ -494,7 +499,7 @@ export class Store {
   }
 
   getRun(id: string): Run | null {
-    const row = this.db.prepare('SELECT * FROM runs WHERE id = ?').get(id)
+    const row = this.db.prepare(`${RUNS} FROM runs WHERE id = ?`).get(id)
     return row ? toRun(row) : null
   }
 
@@ -507,7 +512,7 @@ export class Store {
     return this.db.prepare("SELECT 1 FROM runs WHERE bot_id = ? AND status = 'waiting'").get(botId) !== undefined
   }
 
-  createRun(bot: Bot, task: string, parentRunId: string | null = null, test: string | null = null): Run {
+  createRun(bot: Bot, task: string, parentRunId: string | null = null, test: string | null = null, continues: string | null = null): Run {
     const run: Run = {
       id: shortId(),
       botId: bot.id,
@@ -515,6 +520,8 @@ export class Store {
       parentRunId,
       test,
       verdict: null,
+      continues,
+      hasConversation: false,
       task,
       status: 'running',
       reason: null,
@@ -522,8 +529,8 @@ export class Store {
       finishedAt: null,
     }
     this.db
-      .prepare('INSERT INTO runs (id, bot_id, bot_name, parent_run_id, test, task, status, started_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
-      .run(run.id, run.botId, run.botName, parentRunId, test, run.task, run.status, run.startedAt)
+      .prepare('INSERT INTO runs (id, bot_id, bot_name, parent_run_id, test, continues, task, status, started_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)')
+      .run(run.id, run.botId, run.botName, parentRunId, test, continues, run.task, run.status, run.startedAt)
     return run
   }
 
@@ -535,7 +542,7 @@ export class Store {
   testRuns(botId: string): { run: Run; config: BotConfig }[] {
     return this.db
       .prepare(
-        `SELECT *, (SELECT event FROM audit WHERE run_id = runs.id ORDER BY seq LIMIT 1) AS started
+        `${RUNS}, (SELECT event FROM audit WHERE run_id = runs.id ORDER BY seq LIMIT 1) AS started
          FROM runs WHERE bot_id = ? AND test IS NOT NULL ORDER BY rowid DESC LIMIT 300`,
       )
       .all(botId)
@@ -556,6 +563,28 @@ export class Store {
     return this.mustGetRun(id)
   }
 
+  /** Lets a run that had ended go on. What the user refused before is asked again. */
+  reopenRun(id: string): Run {
+    this.db.prepare("UPDATE runs SET status = 'running', reason = NULL, finished_at = NULL WHERE id = ?").run(id)
+    this.db.prepare("UPDATE approvals SET status = 'used' WHERE run_id = ? AND status = 'denied'").run(id)
+    return this.mustGetRun(id)
+  }
+
+  /** Keeps what was said in a run, and forgets the oldest of its bot. */
+  saveConversation({ id, botId }: Run, conversation: unknown): void {
+    this.transaction(() => {
+      this.db.prepare('INSERT OR REPLACE INTO conversations VALUES (?, ?, ?)').run(id, botId, JSON.stringify(conversation))
+      this.db
+        .prepare('DELETE FROM conversations WHERE bot_id = ? AND run_id NOT IN (SELECT run_id FROM conversations WHERE bot_id = ? ORDER BY rowid DESC LIMIT ?)')
+        .run(botId, botId, MAX_CONVERSATIONS)
+    })
+  }
+
+  conversationOf(runId: string): unknown {
+    const row = this.db.prepare('SELECT conversation FROM conversations WHERE run_id = ?').get(runId)
+    return row ? JSON.parse(String(row['conversation'])) : null
+  }
+
   private mustGetRun(id: string): Run {
     const run = this.getRun(id)
     if (!run) throw new Error(`Unknown run ${id}`)
@@ -563,20 +592,20 @@ export class Store {
   }
 
   listRuns(limit = 200): Run[] {
-    return this.db.prepare('SELECT * FROM runs ORDER BY rowid DESC LIMIT ?').all(limit).map(toRun)
+    return this.db.prepare(`${RUNS} FROM runs ORDER BY rowid DESC LIMIT ?`).all(limit).map(toRun)
   }
 
   waitingRuns(): Run[] {
-    return this.db.prepare("SELECT * FROM runs WHERE status = 'waiting'").all().map(toRun)
+    return this.db.prepare(`${RUNS} FROM runs WHERE status = 'waiting'`).all().map(toRun)
   }
 
   /** Runs this one handed off to that have not finished. */
   openChildren(runId: string): Run[] {
-    return this.db.prepare("SELECT * FROM runs WHERE parent_run_id = ? AND status IN ('running', 'waiting')").all(runId).map(toRun)
+    return this.db.prepare(`${RUNS} FROM runs WHERE parent_run_id = ? AND status IN ('running', 'waiting')`).all(runId).map(toRun)
   }
 
   unfinishedRuns(): Run[] {
-    return this.db.prepare("SELECT * FROM runs WHERE status = 'running'").all().map(toRun)
+    return this.db.prepare(`${RUNS} FROM runs WHERE status = 'running'`).all().map(toRun)
   }
 
   append(runId: string | null, event: AuditEvent): AuditRecord {
@@ -739,6 +768,8 @@ const toRun = (row: Row): Run => ({
   botName: String(row['bot_name']),
   parentRunId: row['parent_run_id'] === null ? null : String(row['parent_run_id']),
   test: row['test'] === null ? null : String(row['test']),
+  continues: row['continues'] === null ? null : String(row['continues']),
+  hasConversation: row['has_conversation'] === 1,
   verdict: row['verdict'] === null ? null : Verdict.parse(JSON.parse(String(row['verdict']))),
   task: String(row['task']),
   status: RunStatus.parse(row['status']),

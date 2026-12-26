@@ -3,25 +3,27 @@ import { basename, join } from 'node:path'
 import { EgressProxy, type EgressPolicy } from '../egress/proxy.ts'
 import { withPlaceholders, type GrantedSecret } from '../egress/secrets.ts'
 import type { SandboxRuntime } from '../sandbox/runtime.ts'
+import { NO_ALWAYS, standingFor, withStanding } from '../shared/always.ts'
 import { computerCommand, type ComputerUse } from '../shared/computer.ts'
-import type { Bot, BotConfig } from '../shared/bot.ts'
-import { modelsOf } from '../shared/bot.ts'
+import { BotConfig, modelsOf, type Bot } from '../shared/bot.ts'
 import { errorMessage } from '../shared/errors.ts'
-import { type AuditEvent, type Run, type RunStatus, type RunUpdate, type Source, type WorkerEvent } from '../shared/events.ts'
+import { type AuditEvent, type Trial, type Run, type RunStatus, type RunUpdate, type Source, type WorkerEvent } from '../shared/events.ts'
 import { normalizeHost } from '../shared/hosts.ts'
 import { buildInput, toolsOf, type McpServer } from '../shared/mcp.ts'
 import { visibleIn } from '../shared/workspace.ts'
-import { answerLimit, costOf, type ModelRef } from '../shared/model.ts'
+import { answerLimit, condenseLimit, costOf, type ModelRef } from '../shared/model.ts'
 import { answerOf, withFiles } from '../shared/report.ts'
 import { JUDGE_INSTRUCTIONS, judgeTask, problemsWith, readJudge } from '../shared/test.ts'
 import { TOOL_NAMES } from '../shared/policy.ts'
-import { FromWorker, PausedState, type HostRequest, type ToWorker, type WorkerModel, type WorkerStart } from '../shared/worker.ts'
+import { hasSoftware } from '../shared/software.ts'
+import { type ResultField, type Workflow } from '../shared/workflow.ts'
+import { Conversation, FromWorker, PausedState, type GateVerdict, type HostRequest, type ToWorker, type WorkerModel, type WorkerStart } from '../shared/worker.ts'
 import type { BlobStore } from './blobs.ts'
 import { writeBriefing } from './briefing.ts'
 import { Gatekeeper } from './gatekeeper.ts'
 import { redactDeep, redactText } from './redact.ts'
 import { BROWSER_COMMAND, readBrowserReply, SCREENSHOT_COMMAND } from '../shared/browser.ts'
-import { codeCommand, decide, failed, httpCommand, locate, pick, quote, readCodeOutput, readHttpOutput, render, shellCommand, succeeded, tidy, type ContainerCommand, type Position, type StepResult } from './steps.ts'
+import { codeCommand, decide, endedAt, failed, httpCommand, locate, pick, quote, readCodeOutput, readHttpOutput, render, shellCommand, succeeded, tidy, type ContainerCommand, type Position, type StepResult } from './steps.ts'
 import type { McpHub, McpSession } from './mcp.ts'
 import type { Store } from './store.ts'
 
@@ -44,6 +46,8 @@ type Deps = {
   egressRoot: string
   publish: (update: RunUpdate) => void
   mcp?: Pick<McpHub, 'connect' | 'secretsOf'>
+  /** Null while the user has set up no search service. */
+  search?: ((query: string) => Promise<string>) | null
   notify?: (title: string, body: string, runId: string) => void
   /** Why no bot may start, or null. */
   blocked?: () => string | null
@@ -51,7 +55,7 @@ type Deps = {
   overspent?: () => string | null
 }
 
-type StartOptions = { parentRunId?: string | null; trigger?: Source; /** The name of one of the bot's tests, whose task this is. */ test?: string | null }
+type StartOptions = { parentRunId?: string | null; trigger?: Source; /** The name of one of the bot's tests, whose task this is. */ test?: string | null; /** A finished run to go on with. */ continues?: string | null; trial?: Trial | null }
 
 type StopReason = Extract<AuditEvent, { type: 'run.stop_requested' }>['by']
 
@@ -91,10 +95,20 @@ type ActiveRun = {
   /** True when an earlier part of this run used a different container. */
   newComputer: boolean
   stopping: StopReason | null
+  /** Stops what the computer needs before it can start. */
+  preparing: AbortController
+  /** The agent has read everything and is about to end. */
+  ending: boolean
+  /** Called when the worker has sent what was said in the run. */
+  onConversation: (() => void) | null
+  /** Set when the run only tries one step. */
+  trial: Trial | null
   finished: Promise<void> | null
 }
 
 const MAX_BLOCKED = 20
+/** How long a stopped agent gets to hand over its conversation. */
+const LAST_WORDS_MS = 500
 const STEP_TIMEOUT_SEC = 600
 const MAX_STEP_FILE_BYTES = 100_000
 const MAX_ARTIFACT_BYTES = 200 * 1024 * 1024
@@ -143,23 +157,112 @@ export class RunManager {
     }
   }
 
-  start(bot: Bot, task: string, { parentRunId = null, trigger = 'user', test = null }: StartOptions = {}): Run {
+  start(bot: Bot, task: string, { parentRunId = null, trigger = 'user', test = null, continues = null, trial = null }: StartOptions = {}): Run {
     if (this.isActive(bot.id)) throw new Error('This bot is already running or waiting for you')
-    if (trigger !== 'computer' && modelsOf(bot.config).some(({ providerId }) => !this.deps.store.getProvider(providerId))) {
+    if (trigger !== 'computer' && modelsUsed(bot.config, trial).some(({ providerId }) => !this.deps.store.getProvider(providerId))) {
       throw new Error('A provider this bot uses no longer exists. Choose another in Settings.')
     }
-    const refusal = this.deps.blocked?.() ?? (trigger !== 'computer' && bot.config.kind === 'agent' ? this.deps.overspent?.() : null)
+    const usesModel = trigger !== 'computer' && (trial ? trial.step.type === 'agent' : bot.config.kind === 'agent')
+    const refusal = this.deps.blocked?.() ?? (usesModel ? this.deps.overspent?.() : null)
     if (refusal) throw new Error(refusal)
-    const run = this.deps.store.createRun(bot, task, parentRunId, test)
+    const run = this.deps.store.createRun(bot, task, parentRunId, test, continues)
     this.deps.publish({ type: 'run', run })
-    const active = this.activate(run, bot.config, 0, false)
+    const active = this.activate(run, bot.config, 0, false, trial)
     active.isVisit = trigger === 'computer'
     this.track(active, async () => {
-      this.record(active, { type: 'run.started', botId: bot.id, config: bot.config, task, parentRunId, trigger, test })
+      this.record(active, { type: 'run.started', botId: bot.id, config: bot.config, task, parentRunId, trigger, test, continues, trial })
       if (active.isVisit) return this.visit(active)
       await this.launch(active, null)
     })
     return run
+  }
+
+  /** Tells a bot something: at once if its run is going, or else in a new run that goes on with the conversation. */
+  say(runId: string, text: string, by: Source = 'user'): Run {
+    const { store } = this.deps
+    const run = store.getRun(runId)
+    if (!run) throw new Error('That run no longer exists')
+    if (run.status === 'running' || run.status === 'waiting') return this.tellRunning(run, text, by)
+    const bot = store.getBot(run.botId)
+    if (!bot) throw new Error('That bot no longer exists')
+    if (bot.config.kind !== 'agent') throw new Error('Only agents can go on with a conversation. Start the workflow again instead')
+    if (!run.hasConversation) throw new Error('What was said in that run is not kept, so the bot cannot go on with it. Start a new run instead')
+    return this.start(bot, text, { trigger: by, continues: runId })
+  }
+
+  private tellRunning(run: Run, text: string, by: Source): Run {
+    const active = this.active.get(run.id)
+    if (active?.ending || active?.judging || active?.finished || active?.stopping) throw new Error('This run is just ending. Wait a moment, then send it again')
+    const position = this.positionOf(run)
+    if (active?.isVisit || (position && !(position.started && position.step.type === 'agent'))) throw new Error('No agent is working in this run right now, so nobody would read it')
+    const { store, publish } = this.deps
+    publish({ type: 'record', record: store.append(run.id, { type: 'user.message', text: redactText(text, active?.hidden ?? []), by }) })
+    return run
+  }
+
+  /** Where a workflow is. Null for agents. */
+  private positionOf(run: Run): Position | null {
+    const events = this.deps.store.runEvents(run.id).map(({ event }) => event)
+    const { config, trial } = settingsIn(events)
+    const workflow = workflowFor(config, trial)
+    return workflow && locate(workflow, run.task, events, trial?.values)
+  }
+
+  /** What the user said that the agent has not read yet. Counts as read from here on. */
+  private newMessages(active: ActiveRun): string[] {
+    let read = 0
+    const messages: string[] = []
+    for (const { event } of this.deps.store.runEvents(active.run.id)) {
+      if (event.type === 'user.message') messages.push(event.text)
+      if (event.type === 'messages.read') read += event.count
+    }
+    const unread = messages.slice(read)
+    if (unread.length > 0) this.record(active, { type: 'messages.read', count: unread.length })
+    return unread
+  }
+
+  /** Lets a workflow run that did not complete go on where it ended, with the settings the bot has now. */
+  continueRun(runId: string, by: Source = 'user'): Run {
+    const { store } = this.deps
+    const run = store.getRun(runId)
+    const bot = run && store.getBot(run.botId)
+    if (!run || !bot) throw new Error('That run or its bot no longer exists')
+    const events = store.runEvents(runId).map(({ event }) => event)
+    const { config, trial } = settingsIn(events)
+    if (config.kind !== 'workflow' || !config.workflow || trial) throw new Error('Only workflow runs can go on from a step')
+    if (['running', 'waiting', 'completed'].includes(run.status)) throw new Error('Only a run that ended without completing can go on')
+    if (run.test !== null) throw new Error('Run the test again instead')
+    if (run.parentRunId !== null) throw new Error('Another bot started this run and has its result already. Continue the run of that bot instead')
+    if (this.isActive(bot.id)) throw new Error('This bot is already running or waiting for you')
+    const refusal = this.deps.blocked?.()
+    if (refusal) throw new Error(refusal)
+    const stepId = endedAt(config.workflow, run.task, events)
+    if (stepId === null) throw new Error('Every step of this run is done')
+    if (bot.config.kind !== 'workflow' || !bot.config.workflow?.steps.some(({ id }) => id === stepId)) throw new Error(`The bot no longer has the step ${stepId}. Start a new run instead`)
+    if (modelsOf(bot.config).some(({ providerId }) => !store.getProvider(providerId))) throw new Error('A provider this bot uses no longer exists. Choose another in Settings.')
+    const record = store.transaction(() => {
+      store.reopenRun(runId)
+      return store.append(runId, { type: 'run.reopened', config: bot.config, stepId, by })
+    })
+    const reopened = store.getRun(runId) ?? run
+    this.deps.publish({ type: 'run', run: reopened })
+    this.deps.publish({ type: 'record', record })
+    const active = this.activate(reopened, bot.config, 0, true)
+    this.track(active, () => this.launch(active, null))
+    return reopened
+  }
+
+  /** Stops asking for something like this from now on. Decide the approval itself separately. */
+  allowAlways(approvalId: string): void {
+    const { store } = this.deps
+    const approval = store.getApproval(approvalId)
+    const run = approval && store.getRun(approval.runId)
+    const bot = run && store.getBot(run.botId)
+    if (approval?.status !== 'pending' || !run) throw new Error('This was already decided')
+    if (!bot) throw new Error('That bot no longer exists')
+    const standing = standingFor(approval.subject, this.configOf(run.id))
+    if (!standing) throw new Error('This can only be allowed once')
+    store.saveBot(bot.id, BotConfig.parse(withStanding(bot.config, standing)))
   }
 
   /** Starts a bot's computer for the user. The bot's rules about sites still apply. */
@@ -247,15 +350,24 @@ export class RunManager {
       if (this.deps.store.getRun(runId)?.status === 'waiting') this.finishRecord(runId, 'stopped', stopText(by), true)
       return
     }
-    if (!active.stopping && !active.finished) {
+    const isNew = !active.stopping && !active.finished
+    if (isNew) {
       active.stopping = by
+      active.preparing.abort()
       try {
         this.record(active, { type: 'run.stop_requested', by })
       } catch {
         // Stopping must work even when the audit log cannot be written.
       }
     }
+    // So that the user can go on with the conversation, which only the worker knows.
+    const hasMore = isNew && by === 'user' && active.phase === 'running' && active.worker !== null && this.keepsConversation(active)
+    const lastWords = hasMore && new Promise<void>((resolve) => {
+      active.onConversation = resolve
+      setTimeout(resolve, LAST_WORDS_MS)
+    })
     active.worker?.send({ type: 'stop' })
+    await lastWords
     // While starting, launch() sees `stopping` and finishes the run itself. A wait step has nothing to start.
     if (active.phase !== 'starting' || active.wake) {
       if (active.isVisit && by === 'user') await this.finish(active, 'completed', 'You closed the computer')
@@ -311,10 +423,10 @@ export class RunManager {
     await Promise.all(this.launches)
   }
 
-  private activate(run: Run, config: BotConfig, activeMs: number, newComputer: boolean): ActiveRun {
+  private activate(run: Run, config: BotConfig, activeMs: number, newComputer: boolean, trial: Trial | null = null): ActiveRun {
     const active: ActiveRun = {
       run, config, phase: 'starting', hidden: [], apiKeys: new Map(), secrets: [], placeholders: new Map(), egress: null, container: null, worker: null,
-      timer: null, runningSince: null, activeMs, notes: new Set(), blocked: new Map(), userControl: false, heldSteps: [], wake: null, isVisit: false, sessions: new Map(), judging: false, newComputer, stopping: null, finished: null,
+      timer: null, runningSince: null, activeMs, notes: new Set(), blocked: new Map(), userControl: false, heldSteps: [], wake: null, isVisit: false, sessions: new Map(), judging: false, newComputer, stopping: null, finished: null, preparing: new AbortController(), ending: false, onConversation: null, trial,
       gatekeeper: this.gatekeeperFor(run, config, []),
     }
     this.active.set(run.id, active)
@@ -325,7 +437,7 @@ export class RunManager {
     return new Gatekeeper(this.deps.store, run.id, config, secretHosts, (approval, record) => {
       this.deps.publish({ type: 'record', record })
       this.deps.publish({ type: 'approval', approval })
-    })
+    }, () => this.deps.store.getBot(run.botId)?.config.always ?? NO_ALWAYS)
   }
 
   private track(active: ActiveRun, work: () => Promise<void>): void {
@@ -337,7 +449,10 @@ export class RunManager {
 
   /** Starts or continues a run. */
   private launch(active: ActiveRun, resume: PausedState | null): Promise<void> {
-    return active.config.kind === 'workflow' ? this.advance(active, resume) : this.startAgent(active, active.run.task, resume)
+    if (workflowFor(active.config, active.trial)) return this.advance(active, resume)
+    const { continues } = active.run
+    const earlier = continues === null || resume ? null : Conversation.nullable().parse(this.deps.store.conversationOf(continues))
+    return this.startAgent(active, active.run.task, resume, { earlier })
   }
 
   /** Starts the computer unless it is running. False means the run was stopped meanwhile. */
@@ -356,7 +471,7 @@ export class RunManager {
   /** Takes a workflow's next steps until one has to wait for an agent, the user, or another bot. */
   private async advance(active: ActiveRun, resume: PausedState | null): Promise<void> {
     const { store } = this.deps
-    const { workflow } = active.config
+    const workflow = workflowFor(active.config, active.trial)
     if (!workflow) throw new Error('This workflow has no steps')
     let saved = resume
     while (!active.finished) {
@@ -366,7 +481,7 @@ export class RunManager {
         return void active.heldSteps.push(() => this.track(active, () => this.advance(active, held)))
       }
       if (this.remainingLimits(active).ms <= 0) return this.finish(active, 'limit', 'Reached the time limit')
-      const position = locate(workflow, active.run.task, store.runEvents(active.run.id).map(({ event }) => event))
+      const position = locate(workflow, active.run.task, store.runEvents(active.run.id).map(({ event }) => event), active.trial?.values)
       if (!position) return this.conclude(active)
       const { step } = position
       if (!position.started) this.record(active, { type: 'step.started', stepId: step.id, kind: step.type })
@@ -379,17 +494,25 @@ export class RunManager {
 
   /** Logs how a step ended. False means that ended the run too. */
   private finishStep(active: ActiveRun, stepId: string, { status, port, values, reason }: StepResult): boolean {
+    if (reason !== undefined && this.hasErrorPath(active, stepId)) {
+      this.record(active, { type: 'step.finished', stepId, status: 'error', port: 'error', values: { ...values, error: redactText(reason, active.hidden) } })
+      return true
+    }
     this.record(active, { type: 'step.finished', stepId, status, port, values })
     if (reason === undefined) return true
     void this.finish(active, 'failed', `${stepId}: ${reason}`)
     return false
   }
 
+  private hasErrorPath({ config, trial }: ActiveRun, stepId: string): boolean {
+    return workflowFor(config, trial)?.edges.some(({ from, when }) => from === stepId && when === 'error') ?? false
+  }
+
   /** Does one step. 'later' means something else will continue the workflow. */
   private async perform(active: ActiveRun, position: Position, resume: PausedState | null): Promise<StepResult | 'later'> {
     const { step, scope } = position
     const text = (template: string) => render(template, scope, active.placeholders)
-    if (step.type === 'condition' || step.type === 'loop') return decide(step, position)
+    if (step.type === 'condition' || step.type === 'loop' || step.type === 'each') return decide(step, position)
     if (step.type === 'approval') {
       const { status } = active.gatekeeper.step('step', step.id, text(step.message))
       if (status === 'approved') return succeeded('approved')
@@ -444,7 +567,7 @@ export class RunManager {
     const container = active.container ?? ''
     switch (step.type) {
       case 'agent':
-        await this.startAgent(active, text(step.prompt), resume, step.model)
+        await this.startAgent(active, text(step.prompt), resume, { only: step.model, fields: step.fields })
         return 'later'
       case 'handoff':
         return this.handOff(active, container, step.id, step.bot, text(step.task), step.files.map(text))
@@ -453,7 +576,7 @@ export class RunManager {
         // What the user approves shows the values that will be used.
         const shown = text(step.command)
         // Values cannot run as code, so the rules look at the command as the user wrote it.
-        const verdict = active.gatekeeper.command(step.command) ?? active.gatekeeper.gate({ kind: 'tool', toolUseId: `step:${step.id}`, name: 'shell', input: { command: shown } }, true)
+        const verdict = active.gatekeeper.command(step.command) ?? active.gatekeeper.gate({ kind: 'tool', toolUseId: `step:${step.id}`, name: 'shell', input: { command: shown } }, step.command)
         if (verdict.verdict === 'deny') return failed(verdict.reason)
         if (verdict.verdict === 'pause') return this.pauseStep(active)
         const done = await this.execStep(active, container, 'shell', { command: shown }, work)
@@ -483,7 +606,7 @@ export class RunManager {
       }
       case 'code': {
         // Code can do whatever a command can, so the same permission covers both.
-        const verdict = active.gatekeeper.gate({ kind: 'tool', toolUseId: `step:${step.id}`, name: 'shell', input: { command: step.code } }, true)
+        const verdict = active.gatekeeper.gate({ kind: 'tool', toolUseId: `step:${step.id}`, name: 'shell', input: { command: step.code } }, null)
         if (verdict.verdict === 'deny') return failed(verdict.reason)
         if (verdict.verdict === 'pause') return this.pauseStep(active)
         const done = await this.execStep(active, container, 'code', { code: step.code }, codeCommand(step.code, scope))
@@ -623,7 +746,7 @@ export class RunManager {
   }
 
   /** Starts an agent worker on a task, optionally continuing from a pause. */
-  private async startAgent(active: ActiveRun, task: string, resume: PausedState | null, only?: ModelRef): Promise<void> {
+  private async startAgent(active: ActiveRun, task: string, resume: PausedState | null, { only, fields = [], earlier = null }: { only?: ModelRef | undefined; fields?: ResultField[]; earlier?: Conversation | null } = {}): Promise<void> {
     const { store } = this.deps
     const { config, run } = active
     if (!(await this.ensureComputer(active))) return
@@ -642,6 +765,9 @@ export class RunManager {
       models: this.workerModels(active, only),
       limits: { maxTurns: remaining.turns, maxTokens: remaining.tokens },
       resume,
+      earlier,
+      fields,
+      canSearch: Boolean(this.deps.search) && config.policy['web.search'] !== 'deny',
       tools: TOOL_NAMES.filter((name) => config.policy[name] !== 'deny'),
       connected: this.connectedTools(active).map(({ id, server, tool }) => ({ id, description: `[${server}] ${tool.description}`, inputSchema: tool.inputSchema })),
     })
@@ -664,7 +790,11 @@ export class RunManager {
     const connect = ({ providerId, modelId }: ModelRef, use = ''): WorkerModel => {
       const provider = this.deps.store.getProvider(providerId)
       if (!provider) throw new Error('A provider this bot uses no longer exists')
-      return { baseUrl: provider.baseUrl, api: provider.api, apiKey: apiKeys.get(providerId) ?? null, modelId, use, maxAnswer: answerLimit(config.limits.maxAnswerTokens, provider.baseUrl, this.deps.store.modelInfo({ providerId, modelId })) }
+      const info = this.deps.store.modelInfo({ providerId, modelId })
+      return {
+        baseUrl: provider.baseUrl, api: provider.api, apiKey: apiKeys.get(providerId) ?? null, modelId, use,
+        maxAnswer: answerLimit(config.limits.maxAnswerTokens, provider.baseUrl, info), condenseAt: condenseLimit(info),
+      }
     }
     if (only) return { strategy: 'single', candidates: [connect(only)], classifier: null }
     const { strategy, others, use, classifier } = config.routing
@@ -701,7 +831,7 @@ export class RunManager {
   }
 
   private lastReply(active: ActiveRun): string {
-    const last = this.deps.store.runEvents(active.run.id).findLast(({ event }) => event.type === 'model.result')?.event
+    const last = this.deps.store.runEvents(active.run.id).findLast(({ event }) => event.type === 'model.result' && event.purpose === 'work')?.event
     return last?.type === 'model.result' ? last.text : ''
   }
 
@@ -759,7 +889,7 @@ export class RunManager {
   }
 
   private async loadKeys(active: ActiveRun): Promise<void> {
-    for (const { providerId } of modelsOf(active.config)) active.apiKeys.set(providerId, await this.deps.apiKeyFor(providerId))
+    for (const { providerId } of modelsUsed(active.config, active.trial)) active.apiKeys.set(providerId, await this.deps.apiKeyFor(providerId))
     active.hidden = [...new Set([...active.hidden, ...[...active.apiKeys.values()].filter((key) => key !== null)])]
   }
 
@@ -775,6 +905,14 @@ export class RunManager {
     const dir = join(this.deps.egressRoot, run.id)
     active.placeholders = new Map(placed.map(({ name, placeholder }) => [name, placeholder]))
     active.egress = await startEgress({ dir, secrets: placed, policy: this.egressPolicy(active) })
+    const { software } = config.sandbox
+    if (hasSoftware(software) && !(await sandbox.hasSoftware(software))) {
+      this.record(active, { type: 'software.installing', software })
+      await sandbox.install(software, active.preparing.signal).catch((error: unknown) => {
+        if (!active.stopping) throw error
+      })
+    }
+    if (active.stopping) return
     active.container = await sandbox.start({
       botId: this.homeOf(run),
       runId: run.id,
@@ -823,37 +961,64 @@ export class RunManager {
           return worker.send({ type: 'logged', id: message.id, event })
         }
         case 'gate': {
+          // Nothing new begins once the user has stopped the run.
+          if (active.onConversation) return
           const step = () => {
             if (message.request.kind === 'model' && this.overBudget(active)) return void this.finish(active, 'limit', 'Reached the cost limit')
             const overspent = message.request.kind === 'model' ? this.deps.overspent?.() : null
             if (overspent) return void this.finish(active, 'limit', overspent)
-            const verdict = active.gatekeeper.gate(redactDeep(message.request, active.hidden))
-            worker.send({ type: 'verdict', id: message.id, verdict })
+            worker.send({ type: 'verdict', id: message.id, verdict: this.answerGate(active, message.request) })
           }
           if (active.userControl) active.heldSteps.push(step)
           else step()
           return
         }
         case 'host':
+          if (active.onConversation) return
           return void this.answerHost(active, message.request).catch((error: unknown) => `That did not work. ${errorMessage(error)}`).then((text) => {
             if (active.worker === worker) worker.send({ type: 'host', id: message.id, message: text })
           })
+        case 'conversation':
+          if (this.keepsConversation(active)) this.deps.store.saveConversation(active.run, redactDeep(message.conversation, active.hidden))
+          return active.onConversation?.()
         case 'paused':
           return this.pause(active, message.state)
-        case 'done':
+        case 'done': {
+          // Whoever stopped it is about to say why.
+          if (active.onConversation) return
+          const inWorkflow = workflowFor(active.config, active.trial) !== null
           if (active.judging && message.status === 'completed') return this.settleTest(active, readJudge(this.lastReply(active)))
-          if (active.config.kind === 'workflow' && message.status === 'completed') return this.finishAgentStep(active, worker)
+          if (inWorkflow && message.status === 'completed') return this.finishAgentStep(active, worker)
+          if (inWorkflow && message.status === 'failed' && this.hasErrorPath(active, this.stepInProgress(active))) return this.finishAgentStep(active, worker, message.reason ?? 'the agent failed')
           if (message.status === 'completed') return this.track(active, () => this.conclude(active))
           return void this.finish(active, message.status, message.reason)
+        }
       }
     } catch (error) {
       void this.finish(active, 'failed', `Could not record what the bot was doing: ${errorMessage(error)}`)
     }
   }
 
+  private answerGate(active: ActiveRun, request: Extract<FromWorker, { type: 'gate' }>['request']): GateVerdict {
+    const verdict = active.gatekeeper.gate(redactDeep(request, active.hidden))
+    if (request.kind === 'tool' || verdict.verdict !== 'proceed' || active.judging) return verdict
+    const messages = this.newMessages(active)
+    active.ending = request.kind === 'end' && messages.length === 0
+    return { ...verdict, ...(messages.length > 0 && { messages }) }
+  }
+
+  /** Workflows have no one conversation, and a test starts from nothing each time. */
+  private keepsConversation({ run, config, trial, judging }: ActiveRun): boolean {
+    return config.kind === 'agent' && !trial && !judging && !this.isTest(run)
+  }
+
   private async answerHost(active: ActiveRun, request: HostRequest): Promise<string> {
     if (request.kind === 'artifact') return this.saveArtifact(active, request.path)
     if (request.kind === 'mcp') return this.callConnected(active, request.id, request.input)
+    if (request.kind === 'search') {
+      if (!this.deps.search || active.config.policy['web.search'] === 'deny') throw new Error('This bot may not search the web')
+      return this.deps.search(redactText(request.query, active.hidden))
+    }
     const value = this.memory(active, request.action, request.key, request.value)
     if (request.action === 'remember') return `Remembered ${request.key}`
     return value ?? `There is no memory called ${request.key}`
@@ -907,16 +1072,22 @@ export class RunManager {
     }
   }
 
+  /** What happened since the run began or was last continued, which is what its limits are about. */
+  private recentEvents(run: Run): AuditEvent[] {
+    const events = this.deps.store.runEvents(run.id).map(({ event }) => event)
+    return events.slice(events.findLastIndex(({ type }) => type === 'run.reopened') + 1)
+  }
+
   private overBudget({ run, config }: ActiveRun): boolean {
     const { maxCostUsd } = config.limits
     if (maxCostUsd === null) return false
-    const spent = this.deps.store.runEvents(run.id).reduce((sum, { event }) => sum + (event.type === 'model.result' ? (event.costUsd ?? 0) : 0), 0)
+    const spent = this.recentEvents(run).reduce((sum, event) => sum + (event.type === 'model.result' ? (event.costUsd ?? 0) : 0), 0)
     return spent >= maxCostUsd
   }
 
   /** The same model name can come from two providers, so the higher price counts. */
-  private priceOf(config: BotConfig, modelId: string, usage: { inputTokens: number; outputTokens: number }): number | null {
-    const costs = modelsOf(config)
+  private priceOf({ config, trial }: ActiveRun, modelId: string, usage: { inputTokens: number; outputTokens: number }): number | null {
+    const costs = modelsUsed(config, trial)
       .filter((model) => model.modelId === modelId)
       .flatMap((model) => costOf(usage, this.deps.store.modelInfo(model)) ?? [])
     return costs.length > 0 ? Math.max(...costs) : null
@@ -924,7 +1095,7 @@ export class RunManager {
 
   /** Fills in what only the main process knows: the cost, the stored screenshot, and notes for the model. */
   private complete(active: ActiveRun, event: WorkerEvent, image: string | undefined): WorkerEvent {
-    if (event.type === 'model.result') return { ...event, costUsd: event.usage && this.priceOf(active.config, event.modelId, event.usage) }
+    if (event.type === 'model.result') return { ...event, costUsd: event.usage && this.priceOf(active, event.modelId, event.usage) }
     if (event.type !== 'tool.result') return event
     const reasons = Map.groupBy(active.blocked, ([, reason]) => reason)
     const blocked = [...reasons].map(([reason, sites]) => `Blocked ${sites.map(([host]) => host).join(', ')}: ${reason}`)
@@ -948,15 +1119,24 @@ export class RunManager {
     return `Saved ${name} (${data.length} bytes). The user can now download it.`
   }
 
-  private finishAgentStep(active: ActiveRun, worker: WorkerHandle): void {
-    active.worker = null
-    worker.kill()
-    const events = this.deps.store.runEvents(active.run.id).map(({ event }) => event)
-    const started = events.findLast((event) => event.type === 'step.started')
+  private stepInProgress({ run }: ActiveRun): string {
+    const started = this.deps.store.runEvents(run.id).findLast(({ event }) => event.type === 'step.started')?.event
     if (started?.type !== 'step.started') throw new Error('No step was in progress')
-    const answer = events.slice(events.lastIndexOf(started)).findLast((event) => event.type === 'model.result' && event.text !== '')
-    const output = answer?.type === 'model.result' ? answer.text : ''
-    if (this.finishStep(active, started.stepId, succeeded(output))) this.track(active, () => this.advance(active, null))
+    return started.stepId
+  }
+
+  private finishAgentStep(active: ActiveRun, worker: WorkerHandle, failure?: string): void {
+    active.worker = null
+    active.ending = false
+    worker.kill()
+    const stepId = this.stepInProgress(active)
+    const events = this.deps.store.runEvents(active.run.id).map(({ event }) => event)
+    const during = events.slice(events.findLastIndex(({ type }) => type === 'step.started'))
+    const answer = during.findLast((event) => event.type === 'model.result' && event.purpose === 'work' && event.text !== '')
+    const given = resultsIn(during)
+    const output = answer?.type === 'model.result' ? answer.text : given ? JSON.stringify(given) : ''
+    const result = failure === undefined ? succeeded(output) : failed(failure)
+    if (this.finishStep(active, stepId, { ...result, values: { ...given, ...result.values } })) this.track(active, () => this.advance(active, null))
   }
 
   /**
@@ -987,8 +1167,8 @@ export class RunManager {
     const paused = store.getPausedRun(runId)
     const existing = this.active.get(runId)
     if (existing?.finished || existing?.stopping) return
-    const config = existing?.config ?? this.configOf(runId)
-    const active = existing ?? this.activate(run, config, paused?.activeMs ?? 0, true)
+    const { config, trial } = settingsIn(store.runEvents(runId).map(({ event }) => event))
+    const active = existing ?? this.activate(run, config, paused?.activeMs ?? 0, true, trial)
     active.phase = 'starting'
     active.run = store.setRunStatus(runId, 'running')
     this.deps.publish({ type: 'run', run: active.run })
@@ -998,19 +1178,18 @@ export class RunManager {
     })
   }
 
-  /** A run keeps the settings it started with, even if the bot has been edited since. */
+  /** A run keeps the settings it started or was last continued with, even if the bot has been edited since. */
   private configOf(runId: string): BotConfig {
-    for (const { event } of this.deps.store.runEvents(runId)) if (event.type === 'run.started') return event.config
-    throw new Error('This run has no saved settings')
+    return settingsIn(this.deps.store.runEvents(runId).map(({ event }) => event)).config
   }
 
   private remainingLimits(active: ActiveRun): { ms: number; turns: number; tokens: number } {
     const { limits } = active.config
     let turns = limits.maxTurns
     let tokens = limits.maxTokens
-    for (const { event } of this.deps.store.runEvents(active.run.id)) {
+    for (const event of this.recentEvents(active.run)) {
       if (event.type !== 'model.result' || event.error) continue
-      turns -= 1
+      if (event.purpose === 'work') turns -= 1
       tokens -= event.usage?.totalTokens ?? 0
     }
     return { ms: limits.maxMinutes * 60_000 - active.activeMs, turns, tokens }
@@ -1088,6 +1267,30 @@ export class RunManager {
     const record = this.deps.store.append(active.run.id, redactDeep(event, active.hidden))
     this.deps.publish({ type: 'record', record })
   }
+}
+
+/** What a run works with. */
+function settingsIn(events: AuditEvent[]): { config: BotConfig; trial: Trial | null } {
+  const started = events.find((event) => event.type === 'run.started')
+  if (started?.type !== 'run.started') throw new Error('This run has no saved settings')
+  const reopened = events.findLast((event) => event.type === 'run.reopened')
+  return { config: reopened?.type === 'run.reopened' ? reopened.config : started.config, trial: started.trial }
+}
+
+/** The steps a run follows, or null for an agent. */
+function workflowFor(config: BotConfig, trial: Trial | null): Workflow | null {
+  if (trial) return { steps: [trial.step], edges: [] }
+  return config.kind === 'workflow' ? (config.workflow ?? { steps: [], edges: [] }) : null
+}
+
+const modelsUsed = (config: BotConfig, trial: Trial | null): ModelRef[] => [...modelsOf(config), ...(trial?.step.type === 'agent' && trial.step.model ? [trial.step.model] : [])]
+
+/** The results an agent gave last, as text for later steps. Null if it gave none. */
+function resultsIn(events: AuditEvent[]): Record<string, string> | null {
+  const done = new Set(events.flatMap((event) => (event.type === 'tool.result' && event.status === 'success' ? [event.toolUseId] : [])))
+  const call = events.findLast((event) => event.type === 'tool.call' && event.name === 'give_result' && done.has(event.toolUseId))
+  if (call?.type !== 'tool.call' || typeof call.input !== 'object' || call.input === null) return null
+  return Object.fromEntries(Object.entries(call.input).map(([name, value]) => [name, typeof value === 'string' ? value : JSON.stringify(value)]))
 }
 
 function stopText(by: StopReason): string {

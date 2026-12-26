@@ -1,6 +1,6 @@
 import type { AuditEvent } from '../shared/events.ts'
 import { evaluate, fill, type Scope } from '../shared/expression.ts'
-import { firstStep, type Step, type Workflow } from '../shared/workflow.ts'
+import { bodiesOf, eachAround, firstStep, type Step, type Workflow } from '../shared/workflow.ts'
 
 export type Position = {
   step: Step
@@ -10,6 +10,8 @@ export type Position = {
   childRunId: string | null
   /** How often a loop step has already sent the workflow back. */
   repeats: number
+  /** For an `each` step: how many entries are done, and what came of them. */
+  done: string[]
   scope: Map<string, string>
 }
 
@@ -17,9 +19,13 @@ export type Position = {
  * Finds where a workflow is from what its run has logged, so there is no other state to save or to
  * disagree with the log. Null means every step is done.
  */
-export function locate(workflow: Workflow, task: string, events: AuditEvent[]): Position | null {
-  const scope = new Map([['task', task]])
+export function locate(workflow: Workflow, task: string, events: AuditEvent[], examples: Record<string, string> = {}): Position | null {
+  const scope = new Map([['task', task], ...Object.entries(examples)])
+  const bodies = bodiesOf(workflow)
+  const results = new Map<string, string[]>()
   const repeats = new Map<string, number>()
+  /** How things were before the last step, in case the run ended there and has to do it again. */
+  let before = { stepId: '', results: new Map(results), repeats: 0 }
   let step = firstStep(workflow)
   let started = false
   let childRunId: string | null = null
@@ -29,14 +35,49 @@ export function locate(workflow: Workflow, task: string, events: AuditEvent[]): 
     else if (event.type === 'step.finished') {
       const { stepId, port, values } = event
       for (const [name, value] of Object.entries(values)) scope.set(`${stepId}.${name}`, value)
+      before = { stepId, results: new Map(results), repeats: repeats.get(stepId) ?? 0 }
       repeats.set(stepId, port === 'again' ? (repeats.get(stepId) ?? 0) + 1 : 0)
       const edge = workflow.edges.find(({ from, when }) => from === stepId && when === port)
-      step = workflow.steps.find(({ id }) => id === edge?.to)
+      let next = edge?.to
+      if (bodies.has(stepId) && port === 'item') results.set(stepId, results.get(stepId) ?? [])
+      else {
+        if (bodies.has(stepId)) results.delete(stepId)
+        const around = edge ? undefined : eachAround(bodies, stepId)
+        if (around !== undefined) {
+          results.set(around, [...(results.get(around) ?? []), values['output'] ?? ''])
+          next = around
+        }
+      }
+      step = workflow.steps.find(({ id }) => id === next)
+      started = false
+      childRunId = null
+    } else if (event.type === 'run.reopened') {
+      const { stepId } = event
+      if (before.stepId === stepId) {
+        results.clear()
+        for (const [id, done] of before.results) results.set(id, done)
+        repeats.set(stepId, before.repeats)
+      }
+      step = workflow.steps.find(({ id }) => id === stepId)
       started = false
       childRunId = null
     }
   }
-  return step ? { step, started, childRunId, repeats: repeats.get(step.id) ?? 0, scope } : null
+  return step ? { step, started, childRunId, repeats: repeats.get(step.id) ?? 0, done: results.get(step.id) ?? [], scope } : null
+}
+
+/** Where a run that ended has to go on: at the step that failed or was cut off, or at the one after the last that worked. */
+export function endedAt(workflow: Workflow, task: string, events: AuditEvent[]): string | null {
+  const begun = events.findLastIndex(({ type }) => type === 'step.started' || type === 'run.reopened')
+  const last = events[begun]
+  const finish = events.slice(begun + 1).find(({ type }) => type === 'step.finished')
+  if (last?.type === 'run.reopened') return last.stepId
+  if (last?.type === 'step.started') {
+    const step = workflow.steps.find(({ id }) => id === last.stepId)
+    const mayFail = step !== undefined && 'allowFailure' in step && step.allowFailure
+    if (finish?.type !== 'step.finished' || (finish.status === 'error' && finish.port === 'next' && !mayFail)) return last.stepId
+  }
+  return locate(workflow, task, events)?.step.id ?? null
 }
 
 export type StepResult = { status: 'success' | 'error'; port: string; values: Record<string, string>; reason?: string }
@@ -45,7 +86,8 @@ export const succeeded = (output: string, port = 'next'): StepResult => ({ statu
 export const failed = (reason: string): StepResult => ({ status: 'error', port: 'next', values: { output: reason }, reason })
 
 /** Steps that only decide where to go next. */
-export function decide(step: Extract<Step, { type: 'condition' | 'loop' }>, { scope, repeats }: Position): StepResult {
+export function decide(step: Extract<Step, { type: 'condition' | 'loop' | 'each' }>, { scope, repeats, done }: Position): StepResult {
+  if (step.type === 'each') return nextItem(step, scope, done)
   if (step.type === 'condition') {
     const answer = String(evaluate(step.if, scope))
     return succeeded(answer, answer)
@@ -53,6 +95,29 @@ export function decide(step: Extract<Step, { type: 'condition' | 'loop' }>, { sc
   if (evaluate(step.until, scope)) return succeeded('The condition was met', 'done')
   if (repeats >= step.maxTimes) return succeeded(`Stopped after repeating ${step.maxTimes} times`, 'done')
   return succeeded(`Repeat ${repeats + 1} of up to ${step.maxTimes}`, 'again')
+}
+
+function nextItem({ items: template, maxItems }: Extract<Step, { type: 'each' }>, scope: Scope, done: string[]): StepResult {
+  const items = listIn(render(template, scope, new Map()))
+  if (!items) return failed('this is JSON, but not a list')
+  if (items.length > maxItems) return failed(`the list has ${items.length} items, and the most it may have is ${maxItems}`)
+  const item = items[done.length]
+  if (item === undefined) return succeeded(JSON.stringify(done), 'done')
+  return { status: 'success', port: 'item', values: { item, index: String(done.length + 1), output: '' } }
+}
+
+/** The entries of a JSON list, or else the lines of a text. */
+function listIn(text: string): string[] | null {
+  let value: unknown
+  try {
+    value = JSON.parse(text)
+  } catch {
+    return text.split('\n').map((line) => line.trim()).filter(Boolean)
+  }
+  if (value === null) return []
+  // A single line such as 42 is JSON too, but nobody would call it that.
+  if (typeof value !== 'object') return [String(value)]
+  return Array.isArray(value) ? value.map((item) => (typeof item === 'string' ? item : JSON.stringify(item))) : null
 }
 
 /** `secrets` maps names to the stand-ins the proxy recognises, never to real values. */
@@ -111,10 +176,12 @@ const RESULT_MARK = '\nmithril-result:'
  * errors give the right line numbers. Code with its own `export default` is used as it is.
  */
 const CODE_RUNNER = `
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 const { code, input } = JSON.parse(readFileSync(0, 'utf8'))
 const dir = mkdtempSync('/tmp/step-')
 const file = dir + '/step.ts'
+const installed = ['/opt/software/node_modules', '/workspace/node_modules'].find((path) => existsSync(path))
+if (installed) symlinkSync(installed, dir + '/node_modules')
 const open = 'export default async ({ task, steps }: { task: string; steps: Record<string, Record<string, string>> }) => { '
 writeFileSync(file, /^\\s*export\\s+default\\b/m.test(code) ? code : open + code + '\\n}')
 process.on('exit', () => rmSync(dir, { recursive: true, force: true }))

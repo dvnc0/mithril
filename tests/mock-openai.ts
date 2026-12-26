@@ -1,7 +1,7 @@
 import { createServer, type Server } from 'node:http'
 import type { AddressInfo } from 'node:net'
 
-export type Reply = { text?: string; command?: string; tool?: { name: string; input: object }; status?: number; body?: string; delayMs?: number; finish?: string }
+export type Reply = { text?: string; command?: string; tool?: { name: string; input: object }; status?: number; body?: string; delayMs?: number; finish?: string; /** Tokens the conversation is said to have. */ inputTokens?: number }
 export type SeenRequest = { authorization: string | undefined; body: Record<string, unknown> }
 
 /** A Chat Completions endpoint that plays back scripted replies in order, repeating the last one. */
@@ -33,7 +33,7 @@ export async function startMockOpenAI(replies: Reply[], models = ['mock-model'])
         }
         response.write(chunk({}, reply.finish ?? (tool ? 'tool_calls' : 'stop')))
         response.write(
-          `data: ${JSON.stringify({ id: 'c', object: 'chat.completion.chunk', created: 1, model: 'mock-model', choices: [], usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 } })}\n\n`,
+          `data: ${JSON.stringify({ id: 'c', object: 'chat.completion.chunk', created: 1, model: 'mock-model', choices: [], usage: { prompt_tokens: reply.inputTokens ?? 10, completion_tokens: 5, total_tokens: (reply.inputTokens ?? 10) + 5 } })}\n\n`,
         )
         response.end('data: [DONE]\n\n')
       }, reply.delayMs ?? 0)

@@ -21,6 +21,8 @@ export const Planned = z.object({
   /** How often the last run was tried again. */
   retries: z.number(),
   retryAt: z.number().nullable(),
+  /** The run that `retryAt` is for. */
+  failedRunId: z.string().nullable().default(null),
 })
 export type Planned = z.infer<typeof Planned>
 
@@ -71,6 +73,11 @@ export class Scheduler {
     return (status === 'failed' || status === 'interrupted') && plan !== undefined && plan.retries < (bot?.config.schedule?.retries ?? 0)
   }
 
+  /** Call when the user continues a run by hand, so that it is not tried again as well. */
+  continued(runId: string): void {
+    for (const plan of this.plans.values()) if (plan.retryAt !== null && plan.failedRunId === runId) Object.assign(plan, { runId, retryAt: null, failedRunId: null })
+  }
+
   tick(now = new Date()): void {
     const plans = new Map<string, Planned>()
     for (const bot of this.deps.bots()) {
@@ -79,7 +86,7 @@ export class Scheduler {
       const key = JSON.stringify(schedule)
       const before = this.plans.get(bot.id)
       const next = () => nextTime(schedule, now).getTime()
-      const plan: Planned = before?.key === key ? { ...before } : { botId: bot.id, key, due: next(), runId: before?.runId ?? null, retries: before?.retries ?? 0, retryAt: null }
+      const plan: Planned = before?.key === key ? { ...before } : { botId: bot.id, key, due: next(), runId: before?.runId ?? null, retries: before?.retries ?? 0, retryAt: null, failedRunId: null }
       plans.set(bot.id, plan)
       this.settle(bot, plan, schedule.retries, now)
       if (plan.due <= now.getTime()) {
@@ -110,6 +117,7 @@ export class Scheduler {
     if (plan.retries < maxRetries) {
       plan.retryAt = now.getTime() + (RETRY_MS[plan.retries] ?? RETRY_MS[RETRY_MS.length - 1] ?? 0)
       plan.retries += 1
+      plan.failedRunId = run.id
     } else this.deps.failed(bot, run)
   }
 

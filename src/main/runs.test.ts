@@ -46,6 +46,9 @@ beforeEach(() => {
     problem: async () => null,
     imageReady: async () => true,
     buildImage: async () => {},
+    hasSoftware: async () => true,
+    install: async () => {},
+    forgetSoftware: async () => {},
     start: vi.fn(async () => 'box'),
     exec: async () => ({ exitCode: 0, output: '', timedOut: false }),
     stop: vi.fn(async () => {}),
@@ -465,4 +468,101 @@ test('a run stops when its computer holds too much', async () => {
   await runs.checkDisks()
   await vi.waitFor(() => expect(statusOf(run)).toBe('limit'))
   expect(store.getRun(run.id)?.reason).toContain('21.0 GB')
+})
+
+const typesOf = (run: Run) => store.runEvents(run.id).map(({ event }) => event.type)
+
+test('a message to a running bot is logged, delivered once, and refused once the bot is ending', async () => {
+  const run = await started()
+  expect(runs.say(run.id, 'Skip that site').id).toBe(run.id)
+  emit({ type: 'gate', id: 1, request: { kind: 'model' } })
+  expect(sent.at(-1)).toMatchObject({ type: 'verdict', verdict: { verdict: 'proceed', messages: ['Skip that site'] } })
+  emit({ type: 'gate', id: 2, request: { kind: 'model' } })
+  expect(sent.at(-1)).toEqual({ type: 'verdict', id: 2, verdict: { verdict: 'proceed' } })
+  expect(typesOf(run).filter((type) => type === 'user.message' || type === 'messages.read')).toEqual(['user.message', 'messages.read'])
+  emit({ type: 'gate', id: 3, request: { kind: 'end' } })
+  expect(() => runs.say(run.id, 'Too late')).toThrow(/just ending/)
+})
+
+test('a message with a key in it is not logged with the key', async () => {
+  const run = await started()
+  runs.say(run.id, `Use ${KEY}`)
+  expect(JSON.stringify([store.runEvents(run.id), published])).not.toContain(KEY)
+})
+
+test('a follow-up starts a new run from the conversation of the finished one', async () => {
+  const run = await started()
+  emit({ type: 'conversation', conversation: { data: { messages: [`secret ${KEY}`] } } })
+  emit({ type: 'done', status: 'completed', reason: null })
+  await vi.waitFor(() => expect(statusOf(run)).toBe('completed'))
+  expect(store.getRun(run.id)?.hasConversation).toBe(true)
+  expect(JSON.stringify(store.conversationOf(run.id))).not.toContain(KEY)
+  sent = []
+  const next = runs.say(run.id, 'Make it shorter')
+  expect(next).toMatchObject({ continues: run.id, task: 'Make it shorter' })
+  await vi.waitFor(() => expect(sent).toHaveLength(1))
+  expect(sent[0]).toMatchObject({ type: 'start', task: 'Make it shorter', earlier: { data: { messages: ['secret [redacted]'] } } })
+})
+
+test('stopping a run waits a moment for its conversation, and nothing new begins meanwhile', async () => {
+  const run = await started()
+  const stopping = runs.stop(run.id)
+  await vi.waitFor(() => expect(sent.at(-1)).toEqual({ type: 'stop' }))
+  emit({ type: 'gate', id: 5, request: { kind: 'model' } })
+  expect(sent.at(-1)).toEqual({ type: 'stop' })
+  emit({ type: 'conversation', conversation: { data: {} } })
+  emit({ type: 'done', status: 'stopped', reason: null })
+  await stopping
+  expect(store.getRun(run.id)).toMatchObject({ status: 'stopped', reason: 'Stopped by you', hasConversation: true })
+})
+
+test('only the latest conversations are kept, and they go with the bot', () => {
+  const made = Array.from({ length: 22 }, () => store.createRun(bot, 'x'))
+  for (const run of made) store.saveConversation(run, {})
+  expect(made.filter((run) => store.getRun(run.id)?.hasConversation)).toHaveLength(20)
+  store.deleteBot(bot.id)
+  expect(made.some((run) => store.getRun(run.id)?.hasConversation)).toBe(false)
+})
+
+test('“always allow” saves a narrow rule that counts right away, and never opens what is blocked', async () => {
+  bot = store.saveBot(bot.id, { ...bot.config, policy: { ...DEFAULT_POLICY, shell: 'ask' } })
+  const run = await started()
+  const ask = (command: string, id: string) => {
+    emit({ type: 'gate', id: 1, request: { kind: 'tool', toolUseId: id, name: 'shell', input: { command } } })
+    return sent.at(-1)
+  }
+  expect(ask('git status', 'a')).toMatchObject({ verdict: { verdict: 'pause' } })
+  const [approval] = store.pendingApprovals()
+  runs.allowAlways(approval?.id ?? '')
+  runs.decide(approval?.id ?? '', true)
+  expect(store.getBot(bot.id)?.config.always.commands).toEqual(['git status'])
+  expect(ask('git status', 'b')).toMatchObject({ verdict: { verdict: 'proceed' } })
+  expect(ask('git status && rm -rf x', 'c')).toMatchObject({ verdict: { verdict: 'pause' } })
+  expect(ask('git status > notes', 'd')).toMatchObject({ verdict: { verdict: 'pause' } })
+  await runs.stop(run.id)
+  bot = store.saveBot(bot.id, { ...bot.config, always: { commands: ['git status'], secrets: [], tools: [] }, policy: { ...DEFAULT_POLICY, shell: 'deny' } })
+  sent = []
+  await started()
+  expect(ask('git status', 'e')).toMatchObject({ verdict: { verdict: 'deny' } })
+})
+
+test('software is installed before the computer starts, and stopping gives it up', async () => {
+  const software = { apt: ['ffmpeg'], pip: [], npm: [] }
+  bot = store.saveBot(bot.id, { ...bot.config, sandbox: { ...bot.config.sandbox, software } })
+  sandbox.hasSoftware = async () => false
+  let aborted = false
+  sandbox.install = (_software, signal) =>
+    new Promise((_resolve, reject) => signal?.addEventListener('abort', () => {
+      aborted = true
+      reject(new Error('aborted'))
+    }))
+  const run = runs.start(bot, 'task')
+  await vi.waitFor(() => expect(typesOf(run)).toContain('software.installing'))
+  await runs.stop(run.id)
+  await vi.waitFor(() => expect(store.getRun(run.id)).toMatchObject({ status: 'stopped', reason: 'Stopped by you' }))
+  expect(aborted).toBe(true)
+  expect(sandbox.start).not.toHaveBeenCalled()
+  sandbox.install = async () => Promise.reject(new Error('Unable to locate package ffmpeg'))
+  const failing = runs.start(bot, 'task')
+  await vi.waitFor(() => expect(store.getRun(failing.id)).toMatchObject({ status: 'failed', reason: 'Unable to locate package ffmpeg' }))
 })

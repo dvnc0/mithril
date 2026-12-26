@@ -39,6 +39,10 @@ async function start(message: WorkerStart): Promise<void> {
       signal: abort.signal,
       exec: (command, options) => sandbox.exec(message.container, command, options),
       onDelta: queueDelta,
+      keep: (conversation) => {
+        flush()
+        send({ type: 'conversation', conversation })
+      },
       audit: (event, image) =>
         new Promise((resolve) => {
           flush()

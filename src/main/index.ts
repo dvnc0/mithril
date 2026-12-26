@@ -11,7 +11,7 @@ import { DockerRuntime } from '../sandbox/docker.ts'
 import { errorMessage } from '../shared/errors.ts'
 import { BlobStore } from './blobs.ts'
 import { DesktopViews } from './desktop.ts'
-import { handoffTargets, modelsOf, type BotConfig } from '../shared/bot.ts'
+import { handoffTargets, modelsOf, trialConfig, trialProblem, type BotConfig } from '../shared/bot.ts'
 import { botsToMove, checkBot, checkFolder, checkUnused, placeFor } from './checks.ts'
 import { isRead } from '../shared/control.ts'
 import { startControl } from './control.ts'
@@ -22,6 +22,7 @@ import { RunReports } from './reports.ts'
 import { fetchModels } from './models.ts'
 import { RunManager, type SpawnWorker } from './runs.ts'
 import { McpHub } from './mcp.ts'
+import { Search } from './search.ts'
 import { autostartFile, BACKGROUND_FLAG, setStartAtLogin, startsAtLogin } from './autostart.ts'
 import { applyRestore, createBackup, restoreComputers, stageRestore } from './backup.ts'
 import { Planned, Scheduler } from './scheduler.ts'
@@ -167,6 +168,7 @@ async function main(): Promise<void> {
   /** Set if the bots' files from a backup could not be put back. */
   let restoreProblem: string | null = null
   const mcp = new McpHub({ store, vault: { encrypt: encryptSecret, decrypt: decryptSecret }, openBrowser: (url) => shell.openExternal(url) })
+  const search = new Search(store, { encrypt: encryptSecret, decrypt: decryptSecret })
   const secretsFor = (names: string[], workspaceId: string) =>
     Promise.all(
       names.map(async (name) => {
@@ -207,6 +209,10 @@ async function main(): Promise<void> {
     secretsFor,
     egressRoot,
     mcp,
+    // Looked up each time, since the user can set it up while a bot works.
+    get search() {
+      return search.settings() ? (query: string) => search.find(query) : null
+    },
     blocked: () => restoreProblem,
     overspent: () => spending.reached(),
     notify: (title, body, runId) => {
@@ -306,7 +312,12 @@ async function main(): Promise<void> {
     await cleanup
     if (restoreProblem) throw new Error(restoreProblem)
   }
-  const clean = () => void storage.clean().catch((error: unknown) => console.error('Could not delete old files:', errorMessage(error)))
+  const clean = () => {
+    void storage.clean().catch((error: unknown) => console.error('Could not delete old files:', errorMessage(error)))
+    void sandbox
+      .forgetSoftware(store.listBots().map(({ config }) => config.sandbox.software))
+      .catch((error: unknown) => console.error('Could not delete unused software:', errorMessage(error)))
+  }
   void cleanup.then(clean)
   const cleaning = setInterval(clean, 6 * 60 * 60_000)
   let isMeasuring = false
@@ -491,6 +502,9 @@ async function main(): Promise<void> {
     'mcp:loadTools': (id) => mcp.loadTools(id),
     'mcp:signIn': (id) => mcp.signIn(id),
     'mcp:signOut': (id) => mcp.signOut(id),
+    'search:get': () => search.settings(),
+    'search:save': (input) => search.save(input),
+    'search:test': () => search.find('Mithril'),
     'secrets:list': () => store.listSecrets(),
     'secrets:save': async ({ id, name, workspaceId: wanted, hosts, value }) => {
       const existing = id ? store.getSecret(id) : null
@@ -506,9 +520,14 @@ async function main(): Promise<void> {
       return null
     },
     'approvals:pending': () => store.pendingApprovals(),
-    'approvals:decide': async ({ id, approved, answer }, source) => {
+    'approvals:decide': async ({ id, approved, answer, always }, source) => {
       await ready()
+      if (approved && always) runs.allowAlways(id)
       runs.decide(id, approved, answer, source)
+      if (approved && always) {
+        await folders.sync()
+        send('data:changed')
+      }
       return null
     },
     'runs:list': () => store.listRuns(),
@@ -522,6 +541,26 @@ async function main(): Promise<void> {
       // Without this, runs of bots saved before prices were known would show no cost.
       void learnModels(bot.config)
       return runs.start(bot, task, { trigger: source })
+    },
+    'runs:say': async ({ runId, text }, source) => {
+      await ready()
+      return runs.say(runId, text, source)
+    },
+    'runs:continue': async (id, source) => {
+      await ready()
+      const run = runs.continueRun(id, source)
+      scheduler.continued(id)
+      return run
+    },
+    'runs:tryStep': async ({ botId, config: draft, step, values }, source) => {
+      await ready()
+      const bot = store.getBot(botId)
+      if (!bot) throw new Error('Save the bot first')
+      const problem = trialProblem(draft, step)
+      if (problem) throw new Error(problem)
+      const config = trialConfig(draft)
+      await check(botId, bot.workspaceId, config)
+      return runs.start({ ...bot, config }, `Try the step ${step.id}`, { trigger: source, trial: { step, values: { task: '', ...values } } })
     },
     'runs:stop': async (id) => {
       const run = store.getRun(id)

@@ -41,6 +41,7 @@ export async function fetchModels(baseUrl: string, apiKey: string | null): Promi
       vision: architecture ? architecture.input_modalities.includes('image') : null,
       tools: parameters ? parameters.includes('tools') : null,
       maxOutput: largestAnswer(provider?.max_completion_tokens, context),
+      context: context ?? null,
     }))
     .sort((a, b) => (a.id < b.id ? -1 : 1))
 }

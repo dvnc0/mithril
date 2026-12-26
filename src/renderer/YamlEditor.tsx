@@ -5,6 +5,7 @@ import { errorMessage } from '../shared/errors.ts'
 import type { Provider } from '../shared/provider.ts'
 import { describeTrigger } from '../shared/trigger.ts'
 import { describeSchedule } from '../shared/schedule.ts'
+import { hasSoftware, softwareList } from '../shared/software.ts'
 import { ErrorNote } from './ui.tsx'
 
 type Props = { config: BotConfig; providers: Provider[]; onChange: (config: BotConfig) => void; onValid: (valid: boolean) => void }
@@ -52,7 +53,7 @@ export function YamlEditor({ config, providers, onChange, onValid }: Props) {
 export function ImportReview({ config, missingProvider, secretNames, botNames, serverNames }: {
   config: BotConfig; missingProvider: string | null; secretNames: string[]; botNames: string[]; serverNames: string[]
 }) {
-  const { policy, network, secrets, commands } = config
+  const { policy, network, secrets, commands, always } = config
   const safest = defaultBot().policy
   const open = [
     policy.shell === 'allow' && (commands.only.length > 0 ? `Run ${commands.only.join(', ')} on its own computer without asking` : 'Run commands on its own computer without asking'),
@@ -61,8 +62,12 @@ export function ImportReview({ config, missingProvider, secretNames, botNames, s
     policy['network.pageContent'] === 'allow' && policy['network.newDomain'] === 'ask' && 'Load page content from any public website without asking',
     policy['secrets.use'] === 'allow' && secrets.length > 0 && 'Use its secrets without asking',
     policy['mcp.use'] === 'allow' && config.connections.length > 0 && 'Use its connected tools without asking',
+    policy['web.search'] === 'allow' && 'Search the web without asking',
+    policy.shell === 'ask' && always.commands.length > 0 && `Run ${always.commands.join(', ')} without asking`,
+    policy['secrets.use'] === 'ask' && always.secrets.length > 0 && `Use ${always.secrets.join(', ')} without asking`,
+    policy['mcp.use'] === 'ask' && always.tools.length > 0 && `Use ${always.tools.join(', ')} without asking`,
   ].filter((line) => line !== false)
-  const risky = policy['network.newDomain'] === 'allow' || policy['network.pageContent'] !== safest['network.pageContent'] || policy['secrets.use'] === 'allow' || (policy['mcp.use'] === 'allow' && config.connections.length > 0)
+  const risky = policy['network.newDomain'] === 'allow' || policy['network.pageContent'] !== safest['network.pageContent'] || policy['secrets.use'] === 'allow' || (policy['mcp.use'] === 'allow' && config.connections.length > 0) || Object.values(always).some((list) => list.length > 0)
   const missingSecrets = secrets.filter((name) => !secretNames.includes(name))
   const missingServers = config.connections.map(({ server }) => server).filter((name) => !serverNames.includes(name))
   const missingBots = [...new Set(handoffTargets(config))].filter((name) => !botNames.includes(name))
@@ -80,6 +85,12 @@ export function ImportReview({ config, missingProvider, secretNames, botNames, s
           <>
             <dt>Connections it may use</dt>
             <dd>{config.connections.map(({ server, tools }) => (tools ? `${server} (${tools.join(', ')})` : `${server} (all tools)`)).join(', ')}</dd>
+          </>
+        )}
+        {hasSoftware(config.sandbox.software) && (
+          <>
+            <dt>Software it installs</dt>
+            <dd>{softwareList(config.sandbox.software).join(', ')}</dd>
           </>
         )}
         {commands.never.length > 0 && (

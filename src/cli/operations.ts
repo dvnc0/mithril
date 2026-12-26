@@ -8,6 +8,7 @@ import { diffLines } from '../shared/diff.ts'
 import { needsUser, type Workspace } from '../shared/workspace.ts'
 import { NOTICE_KINDS, NoticeKind, type NoticeSettings } from '../shared/notice.ts'
 import type { Provider } from '../shared/provider.ts'
+import { SearchService } from '../shared/search.ts'
 import { isOver, withFiles, type RunReport } from '../shared/report.ts'
 import { ROOT, startApp, type Client } from './client.ts'
 
@@ -256,6 +257,26 @@ export const OPERATIONS: Operation[] = [
   ),
   operation('bot test-results', 'Shows how each test of a bot went last time, and whether the bot has changed since.', 'read', { bot: BotRef, workspace: OF_BOT }, ['bot'], async (client, { bot, workspace }) =>
     testStatus(client, (await findBot(client, bot, workspace)).id)),
+  operation(
+    'bot try-step',
+    'Does one step of a saved workflow by itself, with examples in place of earlier results. The step really happens, on the bot’s own computer.',
+    'write',
+    {
+      bot: BotRef, step: z.string().describe('The id of the step'), workspace: OF_BOT,
+      value: z.array(z.string()).default([]).describe('Examples for what the step uses, like task=Hello or fetch.output=42'),
+      waitSec: Wait.default(120).describe('Seconds to wait for it'),
+    },
+    ['bot', 'step'],
+    async (client, { bot, step: stepId, workspace, value, waitSec }) => {
+      const { id, config } = await findBot(client, bot, workspace)
+      const step = config.workflow?.steps.find((other) => other.id === stepId)
+      if (config.kind !== 'workflow' || !step) throw new Error(`${config.name} has no step called ${stepId}`)
+      const run = await client.call('runs:tryStep', { botId: id, config, step, values: readPairs(value, '=') })
+      const report = await client.call('runs:report', { runId: run.id, waitSec })
+      const finish = (await client.call('runs:events', run.id)).findLast(({ event }) => event.type === 'step.finished')?.event
+      return { ...summary(report), ...(finish?.type === 'step.finished' && { values: finish.values }) }
+    },
+  ),
   operation('bot delete', 'Deletes a bot and all files on its computer. Its run history is kept.', 'destroy', { bot: BotRef, workspace: OF_BOT }, ['bot'], async (client, { bot, workspace }) => {
     const { id, config } = await findBot(client, bot, workspace)
     await client.call('bots:delete', id)
@@ -351,7 +372,29 @@ export const OPERATIONS: Operation[] = [
       return records
         .filter(({ event }) => event.type.startsWith(type))
         .slice(-last)
-        .map(({ seq, ts, event }) => (event.type === 'run.started' ? { seq, ts, type: event.type, task: event.task, trigger: event.trigger } : { seq, ts, ...event }))
+        .map(({ seq, ts, event }) => (event.type === 'run.started' ? { seq, ts, type: event.type, task: event.task, trigger: event.trigger } : event.type === 'run.reopened' ? { seq, ts, type: event.type, stepId: event.stepId, by: event.by } : { seq, ts, ...event }))
+    },
+  ),
+  operation(
+    'run say',
+    'Tells a bot something. If the run is going, the bot reads it before its next step. If an agent’s run is over, the bot goes on with the conversation in a new run, whose id is returned.',
+    'write',
+    { run: RunRef, text: z.string(), waitSec: Wait.default(0).describe('Seconds to wait for the run to end or need a decision') },
+    ['run', 'text'],
+    async (client, { run, text, waitSec }) => {
+      const { id } = await client.call('runs:say', { runId: run, text })
+      return summary(await client.call('runs:report', { runId: id, waitSec }))
+    },
+  ),
+  operation(
+    'run continue',
+    'Goes on with a workflow run that did not complete, at the step where it ended. Earlier results are kept, and the bot’s current settings are used, so a broken step can be fixed first.',
+    'write',
+    { run: RunRef, waitSec: Wait.default(0).describe('Seconds to wait for the run to end or need a decision') },
+    ['run'],
+    async (client, { run, waitSec }) => {
+      await client.call('runs:continue', run)
+      return summary(await client.call('runs:report', { runId: run, waitSec }))
     },
   ),
   operation('run stop', 'Stops a run, and any run it is waiting on. Also closes a computer opened with `computer open`.', 'write', { run: RunRef }, ['run'], async (client, { run }) => {
@@ -389,13 +432,15 @@ export const OPERATIONS: Operation[] = [
       approval: z.string().describe('The id of the approval'),
       decision: z.enum(['approve', 'deny']).describe('Denying a question or an approval step stops the run'),
       answer: z.string().optional().describe('The answer, when approving a question'),
+      always: z.boolean().default(false).describe('Also stop asking for exactly this, by adding it to the bot’s settings. Only if the user said so'),
     },
     ['approval', 'decision'],
-    async (client, { approval: id, decision, answer }) => {
+    async (client, { approval: id, decision, answer, always }) => {
+      if (always && decision === 'deny') throw new Error('Only something you approve can be allowed for good')
       const approval = (await client.call('approvals:pending')).find((other) => other.id === id)
       if (!approval) throw new Error('That is not waiting for a decision. See `approval list`')
       if (approval.subject.kind === 'question' && decision === 'approve' && !answer?.trim()) throw new Error('This is a question, so give an answer')
-      await client.call('approvals:decide', { id, approved: decision === 'approve', ...(answer !== undefined && { answer }) })
+      await client.call('approvals:decide', { id, approved: decision === 'approve', always, ...(answer !== undefined && { answer }) })
       return `${decision === 'approve' ? 'Approved' : 'Denied'}. Use \`run wait ${approval.runId}\` to see what happens next`
     },
   ),
@@ -583,6 +628,19 @@ export const OPERATIONS: Operation[] = [
   operation('connection delete', 'Deletes a connection and its key or sign-in.', 'destroy', { name: z.string(), workspace: OF_THING }, ['name'], async (client, { name, workspace }) => {
     await client.call('mcp:delete', findScoped(await client.call('mcp:list'), name, 'connection', await scopeOf(client, workspace)).id)
     return `Deleted ${name}`
+  }),
+
+  operation('search show', 'Shows which service bots search the web with.', 'read', {}, [], async (client) => (await client.call('search:get')) ?? 'Off'),
+  operation('search set', 'Lets bots search the web, with a service the user has an account for or runs themselves. What bots search for goes to that service.', 'write', {
+    service: SearchService.describe('brave and tavily need an API key. searxng is a server of the user’s own'),
+    url: z.string().optional().describe('For searxng: its address. It has to allow JSON answers'),
+    keyFile: z.string().optional().describe(`The API key. ${SECRET_FILE}. Can be left out to keep the stored one`),
+  }, ['service'], (client, { service, url, keyFile }) =>
+    client.call('search:save', { service, url: url ?? null, ...(keyFile !== undefined && { key: client.readSecret(keyFile) }) })),
+  operation('search test', 'Searches for something, to see whether web search works.', 'read', {}, [], (client) => client.call('search:test')),
+  operation('search off', 'Stops bots from searching the web, and forgets the key.', 'write', {}, [], async (client) => {
+    await client.call('search:save', null)
+    return 'Off'
   }),
 
   operation('log verify', 'Checks that no entry in the log has been changed or removed.', 'read', {}, [], (client) => client.call('audit:verify')),

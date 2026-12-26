@@ -5,7 +5,7 @@ import type { ExecResult } from '../sandbox/runtime.ts'
 import type { Delta, WorkerEvent } from '../shared/events.ts'
 import type { Routing } from '../shared/model.ts'
 import type { ToolName } from '../shared/policy.ts'
-import type { GateRequest, GateVerdict, PausedState, WorkerStart } from '../shared/worker.ts'
+import type { Conversation, GateRequest, GateVerdict, PausedState, WorkerStart } from '../shared/worker.ts'
 import { runAgent, type EngineDeps } from './engine.ts'
 import { createModel } from './routing.ts'
 import { xdotool } from '../shared/computer.ts'
@@ -13,19 +13,22 @@ import { xdotool } from '../shared/computer.ts'
 let close = () => {}
 afterEach(() => close())
 
-async function run(replies: Reply[], options: Partial<EngineDeps> & { maxTurns?: number; resume?: PausedState; plain?: boolean; tools?: ToolName[]; strategy?: Routing['strategy']; others?: string[]; connected?: WorkerStart['connected']; maxAnswer?: number } = {}) {
+async function run(replies: Reply[], options: Partial<EngineDeps> & { maxTurns?: number; resume?: PausedState; plain?: boolean; tools?: ToolName[]; strategy?: Routing['strategy']; others?: string[]; connected?: WorkerStart['connected']; maxAnswer?: number; condenseAt?: number; fields?: WorkerStart['fields']; canSearch?: boolean; earlier?: Conversation; task?: string } = {}) {
   const mock = await startMockOpenAI(replies)
   close = mock.close
   const events: WorkerEvent[] = []
   const deltas: Delta[] = []
   const commands: string[] = []
-  const { maxTurns = 10, resume = null, plain = false, tools = ['shell'], strategy = 'single', others = [], connected = [], maxAnswer = null, ...deps } = options
-  const connection = { baseUrl: mock.baseUrl, api: 'chat', apiKey: 'sk-test-key', maxAnswer } as const
+  const { maxTurns = 10, resume = null, plain = false, tools = ['shell'], strategy = 'single', others = [], connected = [], maxAnswer = null, condenseAt = 50_000, fields = [], canSearch = false, earlier = null, task = 'Do it', ...deps } = options
+  const connection = { baseUrl: mock.baseUrl, api: 'chat', apiKey: 'sk-test-key', maxAnswer, condenseAt } as const
   const outcome = await runAgent(
     {
       type: 'start',
       container: 'box',
-      task: 'Do it',
+      task,
+      fields,
+      canSearch,
+      earlier,
       instructions: 'Be brief',
       models: {
         strategy,
@@ -239,7 +242,7 @@ test('a model is not called until the call is logged', async () => {
   const mock = await startMockOpenAI([{ text: 'ok' }])
   let confirm = () => {}
   const { model } = createModel(
-    { strategy: 'single', candidates: [{ baseUrl: mock.baseUrl, api: 'chat', apiKey: null, modelId: 'm', use: '', maxAnswer: null }], classifier: null },
+    { strategy: 'single', candidates: [{ baseUrl: mock.baseUrl, api: 'chat', apiKey: null, modelId: 'm', use: '', maxAnswer: null, condenseAt: 50_000 }], classifier: null },
     (event) => (event.type === 'model.call' ? new Promise((resolve) => (confirm = () => resolve(event))) : Promise.resolve(event)),
   )
   close = mock.close
@@ -269,4 +272,121 @@ test('an answer limit is sent only if there is one, and a cut-off answer says wh
   expect(requests[0]?.body).toMatchObject({ max_completion_tokens: 500 })
   expect(events.at(-1)).toMatchObject({ type: 'model.result', text: 'Half an ans', stopReason: 'maxTokens' })
   expect(outcome).toMatchObject({ status: 'limit', reason: expect.stringContaining('Longest answer') })
+})
+
+/** What a model was sent, as role and text. */
+const sentTo = (request: { body: Record<string, unknown> } | undefined) =>
+  (request?.body['messages'] as { role: string; content: unknown }[]).map(({ role, content }) => `${role}: ${typeof content === 'string' ? content : JSON.stringify(content)}`)
+
+test('what the user says meanwhile reaches the model as a message of its own, not in a tool’s result', async () => {
+  let calls = 0
+  const { outcome, requests } = await run([{ command: 'ls' }, { text: 'Skipped it' }], {
+    gate: async ({ kind }) => ({ verdict: 'proceed', ...(kind === 'model' && ++calls === 2 && { messages: ['Skip that site'] }) }),
+  })
+  expect(outcome).toMatchObject({ status: 'completed' })
+  const sent = sentTo(requests[1])
+  expect(sent.at(-1)).toMatch(/^user: .*Skip that site/)
+  expect(sent.filter((line) => line.startsWith('tool'))).toHaveLength(1)
+  expect(sent.find((line) => line.startsWith('tool'))).not.toContain('Skip that site')
+})
+
+test('a message that arrives as the agent finishes is still answered, within the same limits', async () => {
+  const late = (messages: string[][]) => async ({ kind }: GateRequest): Promise<GateVerdict> => {
+    const next = kind === 'end' ? messages.shift() : undefined
+    return { verdict: 'proceed', ...(next && { messages: next }) }
+  }
+  const { outcome, requests } = await run([{ text: 'Done' }, { text: 'Shorter' }], { gate: late([['Make it shorter']]) })
+  expect(outcome).toMatchObject({ status: 'completed' })
+  expect(sentTo(requests[1]).at(-1)).toContain('Make it shorter')
+  close()
+  const limited = await run([{ text: 'Done' }], { gate: late([['a'], ['b'], ['c']]), maxTurns: 2 })
+  expect(limited.outcome).toMatchObject({ status: 'limit', reason: 'Reached the step limit' })
+  expect(limited.requests).toHaveLength(2)
+})
+
+test('a conversation is kept and a new run goes on with it', async () => {
+  let kept: Conversation | undefined
+  await run([{ command: 'ls' }, { text: 'Report ready' }], { task: 'Write a report', keep: (conversation) => (kept = conversation) })
+  close()
+  const saved = JSON.parse(JSON.stringify(kept)) as Conversation
+  const { outcome, requests } = await run([{ text: 'Short report' }], { earlier: saved, task: 'Now make it shorter' })
+  expect(outcome).toMatchObject({ status: 'completed' })
+  const sent = sentTo(requests[0]).join('\n')
+  for (const part of ['Write a report', 'Report ready', 'Now make it shorter']) expect(sent).toContain(part)
+})
+
+test('a conversation cut off during a tool call can still be continued', async () => {
+  let kept: Conversation | undefined
+  await run([{ command: 'one' }, { command: 'two' }], { maxTurns: 1, keep: (conversation) => (kept = conversation), gate: async ({ kind }) => ({ verdict: kind === 'tool' ? 'pause' : 'proceed' }) })
+  close()
+  if (!kept) throw new Error('Nothing was kept')
+  const { requests } = await run([{ text: 'ok' }], { earlier: JSON.parse(JSON.stringify(kept)) as Conversation, task: 'Go on' })
+  expect(JSON.stringify(requests[0]?.body['messages'])).not.toContain('tool_calls')
+})
+
+test('an agent hands over its results, and is reminded if it forgets', async () => {
+  const fields: WorkerStart['fields'] = [{ name: 'price', type: 'number', about: 'In dollars' }, { name: 'tags', type: 'list', about: '' }]
+  const good = await run([{ text: 'It costs 5' }, { tool: { name: 'give_result', input: { price: 5, tags: ['a'] } } }, { text: 'Done' }], { fields })
+  expect(good.outcome).toMatchObject({ status: 'completed' })
+  expect(sentTo(good.requests[1]).at(-1)).toContain('give_result')
+  expect(good.events).toContainEqual({ type: 'tool.call', toolUseId: 'call_2', name: 'give_result', input: { price: 5, tags: ['a'] } })
+  close()
+  const wrong = await run([{ tool: { name: 'give_result', input: { price: 'five', tags: [] } } }, { text: 'Done' }], { fields })
+  expect(wrong.outcome).toMatchObject({ status: 'failed', reason: 'The agent did not give the results this step asks for' })
+  // The first attempt, its answer, and two reminders.
+  expect(wrong.requests).toHaveLength(4)
+})
+
+test('searching is offered only if it is set up, and done outside the worker', async () => {
+  const asked: unknown[] = []
+  const { requests } = await run([{ tool: { name: 'web_search', input: { query: 'owls' } } }, { text: 'ok' }], {
+    canSearch: true,
+    host: async (request) => {
+      asked.push(request)
+      return '1. Owls'
+    },
+  })
+  expect(asked).toEqual([{ kind: 'search', query: 'owls' }])
+  expect(JSON.stringify(requests[1]?.body)).toContain('1. Owls')
+  close()
+  const without = await run([{ text: 'ok' }])
+  expect(JSON.stringify(without.requests[0]?.body['tools'])).not.toContain('web_search')
+})
+
+const LONG = Array.from({ length: 9 }, (_, index): Reply => ({ command: `step ${index}`, inputTokens: 100 }))
+
+test('a long conversation is summed up, keeping the task and what the user said', async () => {
+  let calls = 0
+  const { outcome, requests, events } = await run([...LONG.slice(0, 5), { text: 'NOTES: step 0 is done', inputTokens: 200 }, ...LONG.slice(0, 3), { text: 'Finished', inputTokens: 50 }], {
+    condenseAt: 90, maxTurns: 30, task: 'Count the owls',
+    gate: async ({ kind }) => ({ verdict: 'proceed', ...(kind === 'model' && ++calls === 2 && { messages: ['Use metric units'] }) }),
+  })
+  expect(outcome).toMatchObject({ status: 'completed' })
+  const summary = events.find((event) => event.type === 'model.result' && event.purpose === 'summary')
+  expect(summary).toBeDefined()
+  const position = events.filter(({ type }) => type === 'model.result').indexOf(summary as WorkerEvent)
+  // The transcript goes out as plain text, without tools.
+  expect(requests[position]?.body['tools'] ?? []).toEqual([])
+  // Not again before every call, although the latest messages alone are over the limit.
+  expect(events.filter((event) => event.type === 'model.result' && event.purpose === 'summary')).toHaveLength(1)
+  expect(JSON.stringify(requests[position - 1]?.body['messages'])).toContain('step 0')
+  const after = sentTo(requests[position + 1])
+  expect(JSON.stringify(requests[position + 1]?.body['messages']).replace('step 0 is done', '')).not.toContain('step 0')
+  expect(after.join()).toContain('NOTES: step 0 is done')
+  const all = after.join('\n')
+  expect(all).toContain('Count the owls')
+  expect(all).toContain('Use metric units')
+})
+
+test('a summary that fails does not stop the run', async () => {
+  let sums = 0
+  const { outcome } = await run([...LONG.slice(0, 7), { status: 400, body: '{"error":{"message":"no"}}' }, { text: 'Finished' }], {
+    condenseAt: 90, maxTurns: 30,
+    audit: async (event) => {
+      if (event.type === 'model.result' && event.purpose === 'summary') sums += 1
+      return event
+    },
+  })
+  expect(sums).toBe(1)
+  expect(outcome).toMatchObject({ status: 'completed' })
 })

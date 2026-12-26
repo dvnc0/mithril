@@ -1,4 +1,6 @@
 import { useContext, useEffect, useState } from 'react'
+import { describeStanding, standingFor } from '../shared/always.ts'
+import type { BotConfig } from '../shared/bot.ts'
 import type { AuditRecord, Run } from '../shared/events.ts'
 import { formatCost } from '../shared/model.ts'
 import type { Approval } from '../shared/policy.ts'
@@ -11,7 +13,7 @@ import { Markdown } from './Markdown.tsx'
 import { NO_LIVE_TEXT, Timeline, type LiveText } from './Timeline.tsx'
 import { ErrorNote, OpenRun, StatusBadge, useAction } from './ui.tsx'
 
-export function RunView({ run, approvals, onRepeat, onTest }: { run: Run; approvals: Approval[]; onRepeat?: (task: string) => void; onTest?: (task: string) => void }) {
+export function RunView({ run, approvals, onRepeat, onTest, onFollow }: { run: Run; approvals: Approval[]; /** Shows another run in place of this one. */ onFollow?: (runId: string) => void; onRepeat?: (task: string) => void; onTest?: (task: string) => void }) {
   const [expanded, setExpanded] = useState(false)
   const [records, setRecords] = useState<AuditRecord[]>([])
   const [live, setLive] = useState<LiveText>(NO_LIVE_TEXT)
@@ -80,6 +82,16 @@ export function RunView({ run, approvals, onRepeat, onTest }: { run: Run; approv
 
   const isVisit = records.some(({ event }) => event.type === 'run.started' && event.trigger === 'computer')
   const isOver = run.status !== 'running' && run.status !== 'waiting'
+  const events = records.map(({ event }) => event)
+  const settings = events.findLast((event) => event.type === 'run.started' || event.type === 'run.reopened')
+  const config = settings?.type === 'run.started' || settings?.type === 'run.reopened' ? settings.config : null
+  const isTrial = events.some((event) => event.type === 'run.started' && event.trial !== null)
+  const lastStep = events.findLast((event) => event.type === 'step.started' || event.type === 'step.finished')
+  const isWorkflow = config?.kind === 'workflow'
+  const isAgentWorking = !isOver && (isWorkflow || isTrial ? lastStep?.type === 'step.started' && lastStep.kind === 'agent' : config !== null)
+  const canTalk = !isVisit && (isAgentWorking || (isOver && run.hasConversation && !isWorkflow))
+  const canContinue = isOver && isWorkflow && !isTrial && run.status !== 'completed' && run.test === null && !parent
+  const follow = onFollow ?? openRun
 
   return (
     <div className="run">
@@ -94,12 +106,22 @@ export function RunView({ run, approvals, onRepeat, onTest }: { run: Run; approv
         {run.test !== null && <span className="hint">{describeVerdict(run)}</span>}
         <Totals records={records} />
         <span className="spacer" />
-        {isOver && !isVisit && onRepeat && run.task && (
+        {run.continues !== null && (
+          <button type="button" className="link" onClick={() => follow(run.continues ?? '')}>
+            Goes on from an earlier run
+          </button>
+        )}
+        {canContinue && (
+          <button disabled={busy} title="Keeps the earlier results and uses the bot’s saved settings, so you can fix the step first" onClick={() => void act(async () => void (await call('runs:continue', run.id)))}>
+            Continue from the step that ended it
+          </button>
+        )}
+        {isOver && !isVisit && !isTrial && onRepeat && run.task && (
           <button className="quiet" onClick={() => onRepeat(run.task)}>
             Use this task again
           </button>
         )}
-        {isOver && !isVisit && onTest && run.test === null && !parent && (
+        {isOver && !isVisit && !isTrial && onTest && run.test === null && !parent && (
           <button className="quiet" onClick={() => onTest(run.task)}>
             Make a test of it
           </button>
@@ -129,9 +151,10 @@ export function RunView({ run, approvals, onRepeat, onTest }: { run: Run; approv
           approval.subject.kind === 'question' ? (
             <QuestionCard key={approval.id} approval={approval} />
           ) : (
-            <ApprovalCard key={approval.id} approval={approval} />
+            <ApprovalCard key={approval.id} approval={approval} config={config} />
           ),
         )}
+      {canTalk && <TalkForm run={run} isOver={isOver} onSent={(sent) => sent !== run.id && follow(sent)} />}
     </div>
   )
 }
@@ -252,6 +275,38 @@ function SitesCard({ approvals }: { approvals: Approval[] }) {
   )
 }
 
+function TalkForm({ run, isOver, onSent }: { run: Run; isOver: boolean; onSent: (runId: string) => void }) {
+  const { busy, error, run: act } = useAction()
+  const [text, setText] = useState('')
+  return (
+    <form
+      className="composer talk"
+      aria-label={isOver ? 'Follow up' : 'Message the bot'}
+      onSubmit={(event) => {
+        event.preventDefault()
+        void act(async () => {
+          const { id } = await call('runs:say', { runId: run.id, text })
+          setText('')
+          onSent(id)
+        })
+      }}
+    >
+      <textarea
+        aria-label={isOver ? 'Follow up on this run' : 'Message to the bot'}
+        rows={1}
+        placeholder={isOver ? 'Follow up. The bot remembers this run' : 'Tell the bot something while it works'}
+        value={text}
+        onChange={(event) => setText(event.target.value)}
+        onKeyDown={(event) => {
+          if (event.key === 'Enter' && (event.ctrlKey || event.metaKey)) event.currentTarget.form?.requestSubmit()
+        }}
+      />
+      <button disabled={busy || !text.trim()}>{isOver ? 'Follow up' : 'Send'}</button>
+      <ErrorNote message={error} />
+    </form>
+  )
+}
+
 function QuestionCard({ approval }: { approval: Approval }) {
   const { busy, error, run: act } = useAction()
   const [answer, setAnswer] = useState('')
@@ -281,10 +336,11 @@ function QuestionCard({ approval }: { approval: Approval }) {
   )
 }
 
-function ApprovalCard({ approval }: { approval: Approval }) {
+function ApprovalCard({ approval, config }: { approval: Approval; config: BotConfig | null }) {
   const { busy, error, run: act } = useAction()
   const { subject } = approval
-  const decide = (approved: boolean) => act(async () => void (await call('approvals:decide', { id: approval.id, approved })))
+  const standing = config && standingFor(subject, config)
+  const decide = (approved: boolean, always = false) => act(async () => void (await call('approvals:decide', { id: approval.id, approved, always })))
   return (
     <section className="approval" aria-label="Approval needed">
       <div className="approval-text">
@@ -314,6 +370,11 @@ function ApprovalCard({ approval }: { approval: Approval }) {
       <button disabled={busy} onClick={() => void decide(false)}>
         Deny
       </button>
+      {standing && (
+        <button disabled={busy} title={`${describeStanding(standing)} You can take this back in the bot’s settings.`} onClick={() => void decide(true, true)}>
+          Always allow
+        </button>
+      )}
       <button className="primary" disabled={busy} onClick={() => void decide(true)}>
         Approve
       </button>

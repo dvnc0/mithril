@@ -4,6 +4,7 @@ import type { BotConnection, McpServer } from '../shared/mcp.ts'
 import type { PolicyChoice } from '../shared/policy.ts'
 import type { Provider } from '../shared/provider.ts'
 import type { Secret } from '../shared/secret.ts'
+import { hasSoftware } from '../shared/software.ts'
 import { ModelChoice, RoutingFields } from './ModelFields.tsx'
 import { ScheduleFields } from './ScheduleFields.tsx'
 import { TriggerFields } from './TriggerFields.tsx'
@@ -16,6 +17,9 @@ export function BotForm({ config, providers, secrets, servers, saved, onChange }
   const setPolicy = (patch: Partial<BotConfig['policy']>) => update({ policy: { ...config.policy, ...patch } })
   const setLimit = (patch: Partial<BotConfig['limits']>) => update({ limits: { ...config.limits, ...patch } })
   const setSandbox = (patch: Partial<BotConfig['sandbox']>) => update({ sandbox: { ...config.sandbox, ...patch } })
+
+  const { software } = config.sandbox
+  const setAlways = (patch: Partial<BotConfig['always']>) => update({ always: { ...config.always, ...patch } })
 
   return (
     <>
@@ -54,6 +58,21 @@ export function BotForm({ config, providers, secrets, servers, saved, onChange }
           <NumberField label="CPUs" value={config.sandbox.cpus} step={0.25} onChange={(cpus) => setSandbox({ cpus })} />
           <NumberField label="Disk (GB)" value={config.sandbox.diskGb} step={1} onChange={(diskGb) => setSandbox({ diskGb })} />
         </div>
+        <details className="nested" open={hasSoftware(software) || undefined}>
+          <summary>Software</summary>
+          <div className="stack">
+            <p className="hint">Installed before the bot’s next run, which takes a few minutes the first time. One package per line.</p>
+            <Field label="Debian packages">
+              <LinesInput value={software.apt} separator={/[\s,]+/} placeholder={'ffmpeg\nimagemagick'} onChange={(apt) => setSandbox({ software: { ...software, apt } })} />
+            </Field>
+            <Field label="Python packages">
+              <LinesInput value={software.pip} separator={/[\s,]+/} placeholder={'pandas\nopenpyxl==3.1.5'} onChange={(pip) => setSandbox({ software: { ...software, pip } })} />
+            </Field>
+            <Field label="Node packages" hint="In TypeScript steps: await import('cheerio')">
+              <LinesInput value={software.npm} separator={/[\s,]+/} placeholder={'cheerio'} onChange={(npm) => setSandbox({ software: { ...software, npm } })} />
+            </Field>
+          </div>
+        </details>
       </fieldset>
       <fieldset className="card">
         <legend>Access</legend>
@@ -92,6 +111,7 @@ export function BotForm({ config, providers, secrets, servers, saved, onChange }
             </details>
           )}
           <PolicyField label="Web browser" value={config.policy.browser} onChange={(browser) => setPolicy({ browser })} />
+          <PolicyField label="Web search" hint="Set up a search service on the Connections page first" value={config.policy['web.search']} onChange={(choice) => setPolicy({ 'web.search': choice })} />
           <PolicyField
             label="Mouse and keyboard"
             hint="Needs a model that can read images"
@@ -115,6 +135,21 @@ export function BotForm({ config, providers, secrets, servers, saved, onChange }
               </label>
             ))}
           </div>
+          <details className="nested" open={Object.values(config.always).some((list) => list.length > 0) || undefined}>
+            <summary>Allowed without asking</summary>
+            <div className="stack">
+              <p className="hint">“Always allow” adds to these lists. They only count where the bot has to ask first, and never open what you block.</p>
+              <Field label="Commands" hint="One per line. Each covers only that exact command. * stands for any text.">
+                <LinesInput value={config.always.commands} separator={/\n/} placeholder="git status" onChange={(commands) => setAlways({ commands })} />
+              </Field>
+              <Field label="Secrets" hint="One per line">
+                <LinesInput value={config.always.secrets} separator={/[\s,]+/} onChange={(names) => setAlways({ secrets: names })} />
+              </Field>
+              <Field label="Connected tools" hint="One per line, like github__list_issues">
+                <LinesInput value={config.always.tools} separator={/[\s,]+/} onChange={(tools) => setAlways({ tools })} />
+              </Field>
+            </div>
+          </details>
         </div>
       </fieldset>
       <fieldset className="card">

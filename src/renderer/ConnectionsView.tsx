@@ -2,6 +2,7 @@ import { useState } from 'react'
 import type { McpAuth, McpServer } from '../shared/mcp.ts'
 import { call } from './api.ts'
 import { visibleIn, type Workspace } from '../shared/workspace.ts'
+import { SearchCard } from './SearchCard.tsx'
 import { ErrorNote, Field, ScopeField, ScopeTag, useAction } from './ui.tsx'
 
 type Props = { servers: McpServer[]; workspace: Workspace; onChanged: () => Promise<void> }
@@ -35,6 +36,7 @@ export function ConnectionsView({ servers: all, workspace, onChanged }: Props) {
           ))}
         </ul>
       )}
+      {editing === null && <SearchCard />}
     </>
   )
 }

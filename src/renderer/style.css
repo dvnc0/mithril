@@ -265,3 +265,11 @@ select.move { width: auto; }
 progress { accent-color: var(--accent); vertical-align: middle; }
 .spending-limit { display: flex; flex-direction: column; gap: 12px; }
 .spending-limit p { margin: 0; }
+.react-flow__handle.handle-error { background: var(--warn); }
+.talk { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding-right: 8px; }
+.talk textarea { flex: 1; min-width: 0; }
+.talk .error { flex-basis: 100%; margin: 0; padding: 0 12px 8px; }
+.result-field { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; gap: 4px; }
+.result-field > :last-child { grid-column: 1 / -1; }
+.try-step pre { margin: 2px 0 0; font: 12px/1.5 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; max-height: 200px; overflow-y: auto; }
+.search-card { margin-top: 24px; max-width: 560px; display: flex; flex-direction: column; gap: 12px; }

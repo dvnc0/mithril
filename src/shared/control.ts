@@ -11,7 +11,7 @@ export const isControlChannel = (channel: Channel): channel is ControlChannel =>
 
 /** Everything else changes something, so it is logged with where it came from. */
 const READS = [
-  'settings:get', 'spending:get', 'storage:get', 'notices:get', 'triggers:look', 'tests:results', 'bots:list', 'bots:versions', 'workspaces:list', 'folders:status', 'providers:list', 'providers:models', 'models:info', 'memory:list', 'mcp:list', 'secrets:list', 'approvals:pending',
+  'settings:get', 'spending:get', 'storage:get', 'notices:get', 'triggers:look', 'tests:results', 'bots:list', 'bots:versions', 'workspaces:list', 'folders:status', 'providers:list', 'providers:models', 'models:info', 'memory:list', 'mcp:list', 'search:get', 'search:test', 'secrets:list', 'approvals:pending',
   'runs:list', 'runs:events', 'runs:report', 'blobs:image', 'audit:verify', 'system:status',
 ] as const satisfies Channel[]
 export const isRead = (channel: Channel) => READS.some((other) => other === channel)
