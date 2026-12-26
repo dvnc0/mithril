@@ -6,10 +6,11 @@ import { pathToFileURL } from 'node:url'
 import { app, BrowserWindow, clipboard, dialog, Menu, nativeImage, Notification, session, shell, Tray, utilityProcess } from 'electron'
 import icon from '../../resources/icon.png?asset'
 import { describeOperation } from '../cli/arguments.ts'
-import { OPERATIONS } from '../cli/operations.ts'
+import { guide, OPERATIONS } from '../cli/operations.ts'
 import { DockerRuntime } from '../sandbox/docker.ts'
 import { errorMessage } from '../shared/errors.ts'
 import { BlobStore } from './blobs.ts'
+import { Builder } from './builder.ts'
 import { DesktopViews } from './desktop.ts'
 import { handoffTargets, modelsOf, trialConfig, trialProblem, type BotConfig } from '../shared/bot.ts'
 import { botsToMove, checkBot, checkFolder, checkUnused, placeFor } from './checks.ts'
@@ -237,6 +238,20 @@ async function main(): Promise<void> {
       }
     },
   })
+  const builder = new Builder({
+    store,
+    spawnWorker,
+    apiKeyFor,
+    check,
+    modelsOf: refreshModels,
+    guide: () => guide(app.getAppPath()),
+    canSearch: () => search.settings() !== null,
+    overspent: () => spending.reached(),
+    publish: (update) => {
+      send('run:update', update)
+      if (update.type === 'record' && update.record.event.type === 'model.result') spending.check()
+    },
+  })
   const tests = new TestQueue({
     store,
     isBusy: (id) => runs.isActive(id),
@@ -289,6 +304,7 @@ async function main(): Promise<void> {
   })
   // Ends runs that were cut off, which may be worth a message or another try.
   runs.recover()
+  builder.recover()
   const folders = new FolderSync({ store, check, changed: () => send('data:changed') })
   const artifactOf = (runId: string, hash: string) => {
     const artifact = store.runEvents(runId).map(({ event }) => event).find((event) => event.type === 'artifact.saved' && event.hash === hash)
@@ -373,6 +389,7 @@ async function main(): Promise<void> {
       if (store.listWorkspaces().length === 1) throw new Error('There has to be at least one workspace')
       if (store.botsIn(id).length > 0) throw new Error('Move or delete the bots in this workspace first')
       if ([...store.listSecrets(), ...store.listMcpServers()].some(({ workspaceId }) => workspaceId === id)) throw new Error('Delete or share the secrets and connections of this workspace first')
+      if (store.listChats(id).some(({ busy }) => busy)) throw new Error('Wait for the build chat in this workspace, or stop it first')
       store.deleteWorkspace(id)
       return null
     },
@@ -530,6 +547,19 @@ async function main(): Promise<void> {
       }
       return null
     },
+    'chats:list': (id) => store.listChats(id),
+    'chats:events': (id) => store.runEvents(id),
+    'chats:say': ({ chatId, workspaceId, text, model }, source) => builder.say(chatId, workspaceId, text, model, source),
+    'chats:approve': ({ chatId, plan }) => builder.approve(chatId, plan),
+    'chats:save': ({ chatId, draft }) => builder.save(chatId, draft),
+    'chats:stop': (id) => {
+      builder.stop(id)
+      return null
+    },
+    'chats:delete': (id) => {
+      builder.delete(id)
+      return null
+    },
     'runs:list': () => store.listRuns(),
     'runs:events': (id) => store.runEvents(id),
     'runs:report': ({ runId, waitSec }) => reports.report(runId, waitSec),
@@ -670,7 +700,7 @@ async function main(): Promise<void> {
   /** Files follow what was changed here, and a change that waited for a secret or connection may now go ahead. */
   const dispatch: Dispatch = async (channel, raw, source) => {
     const result = await answer(channel, raw, source)
-    if (result.ok && !isRead(channel) && /^(workspaces|bots|providers|secrets|mcp):/.test(channel)) await folders.sync()
+    if (result.ok && !isRead(channel) && /^((workspaces|bots|providers|secrets|mcp):|chats:save$)/.test(channel)) await folders.sync()
     return result
   }
   registerIpc(dispatch, ({ senderFrame }) => {
@@ -706,6 +736,7 @@ async function main(): Promise<void> {
     clearInterval(cleaning)
     clearInterval(measuring)
     tests.close()
+    builder.close()
     control?.close()
     void Promise.allSettled([runs.stopAll(), folders.stop(), notices.stop(), answers.stop(), triggers.stop()]).finally(() => {
       readyToQuit = true

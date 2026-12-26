@@ -1013,6 +1013,7 @@ export class RunManager {
   }
 
   private async answerHost(active: ActiveRun, request: HostRequest): Promise<string> {
+    if (request.kind === 'build') throw new Error('Bots cannot build bots')
     if (request.kind === 'artifact') return this.saveArtifact(active, request.path)
     if (request.kind === 'mcp') return this.callConnected(active, request.id, request.input)
     if (request.kind === 'search') {

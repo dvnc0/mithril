@@ -4,57 +4,21 @@ import type { BotConfig } from '../shared/bot.ts'
 import type { AuditRecord, Run } from '../shared/events.ts'
 import { formatCost } from '../shared/model.ts'
 import type { Approval } from '../shared/policy.ts'
-import { call, onRunUpdate } from './api.ts'
+import { call } from './api.ts'
 import { describeVerdict } from '../shared/test.ts'
 import { describeCall, SOURCE_NAMES } from '../shared/describe.ts'
 import { Desktop } from './Desktop.tsx'
 import { Icon } from './Icon.tsx'
 import { Markdown } from './Markdown.tsx'
-import { NO_LIVE_TEXT, Timeline, type LiveText } from './Timeline.tsx'
+import { Timeline } from './Timeline.tsx'
 import { ErrorNote, OpenRun, StatusBadge, useAction } from './ui.tsx'
+import { useLog } from './useLog.ts'
 
 export function RunView({ run, approvals, onRepeat, onTest, onFollow }: { run: Run; approvals: Approval[]; /** Shows another run in place of this one. */ onFollow?: (runId: string) => void; onRepeat?: (task: string) => void; onTest?: (task: string) => void }) {
   const [expanded, setExpanded] = useState(false)
-  const [records, setRecords] = useState<AuditRecord[]>([])
-  const [live, setLive] = useState<LiveText>(NO_LIVE_TEXT)
   const { busy, error, run: act } = useAction()
 
-  useEffect(() => {
-    let current = true
-    const add = (incoming: AuditRecord[]) =>
-      setRecords((existing) => {
-        const bySeq = new Map([...existing, ...incoming].map((record) => [record.seq, record]))
-        return [...bySeq.values()].sort((a, b) => a.seq - b.seq)
-      })
-    const unsubscribe = onRunUpdate((update) => {
-      if (update.type === 'record' && update.record.runId === run.id) {
-        add([update.record])
-        if (update.record.event.type === 'model.result') setLive((previous) => ({ ...previous, text: '' }))
-      } else if (update.type === 'delta' && update.runId === run.id) {
-        const { delta } = update
-        setLive((previous) =>
-          delta.kind === 'text'
-            ? { ...previous, text: previous.text + delta.text }
-            : {
-                ...previous,
-                output: {
-                  ...previous.output,
-                  [delta.toolUseId]: ((previous.output[delta.toolUseId] ?? '') + delta.text).slice(-20_000),
-                },
-              },
-        )
-      }
-    })
-    void act(async () => {
-      const stored = await call('runs:events', run.id)
-      if (current) add(stored)
-    })
-    return () => {
-      current = false
-      unsubscribe()
-    }
-    // The parent remounts this component for each run.
-  }, [run.id])
+  const { records, live } = useLog(run.id, () => call('runs:events', run.id), act)
 
   // A run waiting since before the app restarted has no computer until it resumes.
   const [computerAlive, setComputerAlive] = useState(false)

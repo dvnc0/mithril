@@ -8,7 +8,7 @@ const FLUSH_MS = 40
 
 const abort = new AbortController()
 const pendingLogs = new Map<number, (event: WorkerEvent) => void>()
-const pendingRequests = new Map<number, (message: string) => void>()
+const pendingRequests = new Map<number, { resolve: (message: string) => void; reject: (error: Error) => void }>()
 const pendingGates = new Map<number, (verdict: GateVerdict) => void>()
 let nextId = 1
 let buffered: Delta[] = []
@@ -51,9 +51,9 @@ async function start(message: WorkerStart): Promise<void> {
           send({ type: 'audit', id, event, ...(image !== undefined && { image }) })
         }),
       host: (request) =>
-        new Promise((resolve) => {
+        new Promise((resolve, reject) => {
           const id = nextId++
-          pendingRequests.set(id, resolve)
+          pendingRequests.set(id, { resolve, reject })
           send({ type: 'host', id, request })
         }),
       gate: (request) =>
@@ -77,7 +77,9 @@ process.parentPort.on('message', ({ data }: { data: ToWorker }) => {
     pendingLogs.get(data.id)?.(data.event)
     pendingLogs.delete(data.id)
   } else if (data.type === 'host') {
-    pendingRequests.get(data.id)?.(data.message)
+    const request = pendingRequests.get(data.id)
+    if (data.failed) request?.reject(new Error(data.message))
+    else request?.resolve(data.message)
     pendingRequests.delete(data.id)
   } else {
     pendingGates.get(data.id)?.(data.verdict)

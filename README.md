@@ -12,6 +12,7 @@ further, and everything it does is logged.
 
 - [Getting started](#getting-started)
 - [Workspaces](#workspaces)
+- [Building with chat](#building-with-chat)
 - [Agents and workflows](#agents-and-workflows)
 - [Workflow steps](#workflow-steps)
 - [Bot settings](#bot-settings)
@@ -47,6 +48,7 @@ Then, in the app:
 
 1. **Add a provider** on the Providers page, with its API key.
 2. **Create a bot** with **New**. Give it a name, choose a model, and write its instructions.
+   Or describe what you want under [**Build with chat**](#building-with-chat).
 3. **Give it a task** on the Run tab and press **Start run**, or Ctrl+Enter.
 
 ## Workspaces
@@ -59,6 +61,21 @@ A workspace holds the bots of one project. Switch between them at the top of the
 
 Providers are shared by all workspaces. To move a bot, use **Move to…** in its settings. Bots that hand work to each other
 move together.
+
+## Building with chat
+
+Describe what you want, and an assistant plans and drafts the bot or workflow with you:
+
+1. **It asks** what it needs to know, and shows a **plan**.
+2. **You approve the plan**, or write what should be different. A new bot is only drafted after you approve.
+3. **You review the draft**: what the bot may reach and do, and all its settings. Then create it, or edit it first.
+
+It can also change a bot you have, like "make the digest shorter" or "find out why the last run failed". You see every changed
+line, and a warning if the bot gets more access.
+
+The assistant sees your bots, their latest runs, and the names of your secrets and connections, but never a secret's value. It
+cannot save, run or delete anything. Do not write passwords in the chat; add them on the Secrets page. Choose its model under the
+message box. It needs one that can use tools, and capable models plan better. What chats cost counts towards your monthly limit.
 
 ## Agents and workflows
 

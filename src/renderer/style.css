@@ -158,9 +158,9 @@ summary { cursor: pointer; }
 .yaml { display: flex; flex-direction: column; gap: 10px; flex: 1; min-height: 420px; }
 .yaml textarea { flex: 1; font: 13px/1.5 var(--mono); resize: none; }
 .yaml .error { white-space: pre-wrap; }
-.notice dl { display: grid; grid-template-columns: auto 1fr; gap: 4px 16px; margin: 0; }
-.notice dt { color: var(--muted); }
-.notice dd { margin: 0; overflow-wrap: anywhere; }
+.notice dl, .proposal dl { display: grid; grid-template-columns: auto 1fr; gap: 4px 16px; margin: 0; }
+.notice dt, .proposal dt { color: var(--muted); }
+.notice dd, .proposal dd { margin: 0; overflow-wrap: anywhere; }
 .stack-tight { display: flex; flex-direction: column; gap: 6px; }
 .other-model { border-left: 2px solid var(--line); padding-left: 12px; align-items: stretch; }
 .other-model > .link { align-self: flex-start; }
@@ -273,3 +273,12 @@ progress { accent-color: var(--accent); vertical-align: middle; }
 .result-field > :last-child { grid-column: 1 / -1; }
 .try-step pre { margin: 2px 0 0; font: 12px/1.5 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; max-height: 200px; overflow-y: auto; }
 .search-card { margin-top: 24px; max-width: 560px; display: flex; flex-direction: column; gap: 12px; }
+.build { display: flex; flex-direction: column; gap: 12px; flex: 1; min-height: 0; }
+.build > .timeline { gap: 14px; }
+.build > .timeline > .entry { margin: 0; }
+.proposal { display: flex; flex-direction: column; gap: 12px; border-color: var(--accent); background: var(--bg); }
+.proposal h2, .proposal p { margin: 0; }
+.proposal h2 { color: var(--text); font-size: 15px; }
+.chat-choice { max-width: 280px; }
+.chat-model { max-width: 720px; padding-top: 10px; }
+.example { white-space: normal; text-align: left; }

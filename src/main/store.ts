@@ -1,11 +1,12 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { backup, DatabaseSync } from 'node:sqlite'
 import { BotConfig, type Bot } from '../shared/bot.ts'
+import type { Chat } from '../shared/chat.ts'
 import { AuditEvent, RunStatus, type AuditRecord, type Memory, type Run, type VerifyResult } from '../shared/events.ts'
 import { ApprovalStatus, ApprovalSubject, type Approval } from '../shared/policy.ts'
 import { McpAuth, McpTool, type McpServer } from '../shared/mcp.ts'
 import { Verdict } from '../shared/test.ts'
-import { ModelInfo, type ModelRef } from '../shared/model.ts'
+import { ModelInfo, ModelRef } from '../shared/model.ts'
 import type { Provider } from '../shared/provider.ts'
 import type { Secret } from '../shared/secret.ts'
 import { ReviewChoice, visibleIn, type BotVersion, type Workspace } from '../shared/workspace.ts'
@@ -42,6 +43,10 @@ const SCHEMA = `
   CREATE INDEX IF NOT EXISTS approvals_run ON approvals (run_id);
   CREATE TABLE IF NOT EXISTS paused_runs (run_id TEXT PRIMARY KEY, state TEXT NOT NULL, active_ms INTEGER NOT NULL) STRICT;
   CREATE TABLE IF NOT EXISTS conversations (run_id TEXT PRIMARY KEY, bot_id TEXT NOT NULL, conversation TEXT NOT NULL) STRICT;
+  CREATE TABLE IF NOT EXISTS chats (
+    id TEXT PRIMARY KEY, workspace_id TEXT NOT NULL, title TEXT NOT NULL, model TEXT NOT NULL, started_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+    busy INTEGER NOT NULL, conversation TEXT, heard INTEGER NOT NULL
+  ) STRICT;
   ${MCP_SERVERS}
   CREATE TABLE IF NOT EXISTS memories (
     bot_id TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL, updated_at TEXT NOT NULL, PRIMARY KEY (bot_id, key)
@@ -247,6 +252,7 @@ export class Store {
   deleteWorkspace(id: string): void {
     this.transaction(() => {
       this.db.prepare('DELETE FROM workspaces WHERE id = ?').run(id)
+      this.db.prepare('DELETE FROM chats WHERE workspace_id = ?').run(id)
       this.db.prepare('DELETE FROM settings WHERE key = ?').run(`notices:${id}`)
       this.append(null, change('workspace', id, 'deleted', null))
     })
@@ -585,6 +591,46 @@ export class Store {
     return row ? JSON.parse(String(row['conversation'])) : null
   }
 
+  /** Newest first. Null means all of them. */
+  listChats(workspaceId: string | null): Chat[] {
+    return this.db.prepare('SELECT * FROM chats WHERE workspace_id = coalesce(?, workspace_id) ORDER BY updated_at DESC, rowid DESC').all(workspaceId).map(toChat)
+  }
+
+  getChat(id: string): Chat | null {
+    const row = this.db.prepare('SELECT * FROM chats WHERE id = ?').get(id)
+    return row ? toChat(row) : null
+  }
+
+  createChat(workspaceId: string, title: string, model: ModelRef): Chat {
+    if (!this.getWorkspace(workspaceId)) throw new Error('That workspace no longer exists')
+    const id = randomUUID()
+    const now = new Date().toISOString()
+    this.db.prepare('INSERT INTO chats VALUES (?, ?, ?, ?, ?, ?, 0, NULL, 0)').run(id, workspaceId, title, JSON.stringify(model), now, now)
+    return { id, workspaceId, title, model, startedAt: now, updatedAt: now, busy: false }
+  }
+
+  updateChat(id: string, { model, busy }: Pick<Chat, 'model' | 'busy'>): void {
+    this.db.prepare('UPDATE chats SET model = ?, busy = ?, updated_at = ? WHERE id = ?').run(JSON.stringify(model), busy ? 1 : 0, new Date().toISOString(), id)
+  }
+
+  /** The assistant's side of a chat, and the last log entry of the user that is part of it. */
+  chatMemory(id: string): { conversation: unknown; heard: number } {
+    const row = this.db.prepare('SELECT conversation, heard FROM chats WHERE id = ?').get(id)
+    return { conversation: row?.['conversation'] == null ? null : JSON.parse(String(row['conversation'])), heard: Number(row?.['heard'] ?? 0) }
+  }
+
+  saveChatMemory(id: string, conversation: unknown, heard: number): void {
+    this.db.prepare('UPDATE chats SET conversation = ?, heard = ? WHERE id = ?').run(JSON.stringify(conversation), heard, id)
+  }
+
+  /** The log keeps what was said. */
+  deleteChat(id: string): void {
+    this.transaction(() => {
+      this.db.prepare('DELETE FROM chats WHERE id = ?').run(id)
+      this.append(id, { type: 'chat.deleted' })
+    })
+  }
+
   private mustGetRun(id: string): Run {
     const run = this.getRun(id)
     if (!run) throw new Error(`Unknown run ${id}`)
@@ -628,11 +674,11 @@ export class Store {
     return Number(row?.['cost'])
   }
 
-  /** The same for each bot and model. */
+  /** The same for each bot and model. Build chats have no bot. */
   spending(from: Date, to: Date): { botId: string; botName: string; modelId: string; costUsd: number; tokens: number; calls: number; unpriced: number }[] {
     return this.db
       .prepare(
-        `SELECT runs.bot_id AS bot_id, max(runs.bot_name) AS bot_name, event ->> 'modelId' AS model_id, count(*) AS calls,
+        `SELECT coalesce(runs.bot_id, '') AS bot_id, coalesce(max(runs.bot_name), '') AS bot_name, event ->> 'modelId' AS model_id, count(*) AS calls,
            total(event ->> 'costUsd') AS cost, total(event ->> '$.usage.totalTokens') AS tokens,
            sum(event ->> '$.usage.totalTokens' IS NOT NULL AND event ->> 'costUsd' IS NULL) AS unpriced
          FROM audit LEFT JOIN runs ON runs.id = audit.run_id WHERE ${MODEL_CALLS} AND ts >= ? AND ts < ? GROUP BY runs.bot_id, model_id`,
@@ -722,6 +768,16 @@ function change(entity: ConfigChange['entity'], entityId: string, action: Config
 }
 
 const shortId = () => randomUUID().replaceAll('-', '').slice(0, 16)
+
+const toChat = (row: Row): Chat => ({
+  id: String(row['id']),
+  workspaceId: String(row['workspace_id']),
+  title: String(row['title']),
+  model: ModelRef.parse(JSON.parse(String(row['model']))),
+  startedAt: String(row['started_at']),
+  updatedAt: String(row['updated_at']),
+  busy: Boolean(row['busy']),
+})
 
 const toBot = (row: Row): Bot => ({
   id: String(row['id']),

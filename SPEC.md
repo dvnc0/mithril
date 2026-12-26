@@ -509,6 +509,18 @@ Known limits:
 - **Results of agents** are read from the log of the `give_result` call, not from the text of the answer.
 - **A tried step** runs as a workflow of one step, with examples as its scope. The stored settings leave out the unfinished workflow.
 
+### Build chat
+
+- **The assistant only proposes.** It runs in the same kind of worker process as a bot, but with no container and five tools of its own: propose a
+  plan, propose a bot, read a bot, read its latest run, and list models. Saving is a separate request that only the window can make.
+- **The plan step is enforced by the main process**, not just asked for in the prompt. A new bot is refused until the latest plan is approved. Changes to an
+  existing bot skip it, since the user sees a diff and the same reasons for review as with linked folders.
+- **Drafts are checked like any save**, and the assistant is told what is wrong. What gets saved is read back from the log, so it is what the user saw.
+- **Chats are in the audit log**, with the chat's id in place of a run's. Plans, approvals and drafts are known by the number of their log entry, because
+  some models use tool call ids twice. The `chats` table holds only the assistant's side of the conversation and how much of the log it has heard.
+- **It reads the same guide as other assistants** (`bot guide`), which comes from the README, so there is one text to keep right.
+- **The CLI and MCP server have no chat.** Assistants there use `bot save`.
+
 ## Risks
 
 | Risk | Mitigation |
@@ -520,6 +532,7 @@ Known limits:
 | A connected tool's description or answer can mislead a bot | Calls ask first by default; tools are chosen per bot; other policies still apply |
 | A bot can leak data to a domain it is allowed to use | Narrow allowlists and audit; cannot be fully prevented |
 | Someone who can change a linked folder can change its bots | Added access waits for review; a workspace can review everything |
+| A run's log or a bot's text can mislead the build chat | It cannot save anything; the user reviews access and changes first |
 | An allowed command can run a file the bot changed | Said in the README; commands ask again unless they are exactly the same |
 | Clients that pin certificates or need UDP will fail | Documented; such hosts work only without secret injection, and UDP is unsupported |
 | Strands API changes | Exact pin, and all use confined to `src/worker` |

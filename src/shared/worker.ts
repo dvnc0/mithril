@@ -1,4 +1,5 @@
 import { z } from 'zod'
+import { isBuilderTool, type BuilderTool } from './chat.ts'
 import { WorkerEvent } from './events.ts'
 import type { Routing } from './model.ts'
 import type { ToolName } from './policy.ts'
@@ -16,6 +17,7 @@ export type WorkerModel = { baseUrl: string; api: 'chat' | 'responses'; apiKey: 
 
 /** Things an agent asks the main process to do, answered with text for the model. */
 export const HostRequest = z.discriminatedUnion('kind', [
+  z.object({ kind: z.literal('build'), tool: z.custom<BuilderTool>((name) => typeof name === 'string' && isBuilderTool(name)), input: z.unknown() }),
   z.object({ kind: z.literal('artifact'), path: z.string() }),
   z.object({ kind: z.literal('search'), query: z.string().min(1).max(400) }),
   z.object({ kind: z.literal('mcp'), id: z.string(), input: z.record(z.string(), z.unknown()) }),
@@ -40,6 +42,8 @@ export type WorkerStart = {
   canSearch?: boolean
   /** Only answers: no tools, and no word about a computer. */
   plain?: boolean
+  /** Helps the user build bots: has the tools for that and no computer. */
+  builder?: boolean
   tools: ToolName[]
   /** Tools of connected servers. The main process makes the calls. */
   connected: { id: string; description: string; inputSchema: Record<string, unknown> }[]
@@ -60,7 +64,8 @@ export type ToWorker =
   /** The event as it was logged: secrets removed, and any notes about blocked requests added. */
   | { type: 'logged'; id: number; event: WorkerEvent }
   | { type: 'verdict'; id: number; verdict: GateVerdict }
-  | { type: 'host'; id: number; message: string }
+  /** With `failed`, the message says what went wrong. */
+  | { type: 'host'; id: number; message: string; failed?: boolean }
 
 export const FromWorker = z.discriminatedUnion('type', [
   z.object({ type: z.literal('audit'), id: z.number(), event: WorkerEvent, image: z.base64().optional() }),

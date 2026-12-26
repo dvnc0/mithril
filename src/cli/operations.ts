@@ -734,8 +734,8 @@ function summary({ run, answer, approvals, files, blockedSites, tokens, costUsd 
 }
 
 /** Parts of the README, so that people and programs read the same thing. */
-function guide(): string {
-  const sections = readFileSync(join(ROOT, 'README.md'), 'utf8').split(/^(?=## )/m)
+export function guide(root = ROOT): string {
+  const sections = readFileSync(join(root, 'README.md'), 'utf8').split(/^(?=## )/m)
   const wanted = ['Agents and workflows', 'Workflow steps', 'Bot settings', 'Bots as YAML']
   const text = wanted.map((title) => sections.find((section) => section.startsWith(`## ${title}\n`)) ?? '').join('')
   const schema = z.toJSONSchema(BotConfig, { io: 'input', unrepresentable: 'any' })

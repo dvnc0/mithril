@@ -13,13 +13,13 @@ import { xdotool } from '../shared/computer.ts'
 let close = () => {}
 afterEach(() => close())
 
-async function run(replies: Reply[], options: Partial<EngineDeps> & { maxTurns?: number; resume?: PausedState; plain?: boolean; tools?: ToolName[]; strategy?: Routing['strategy']; others?: string[]; connected?: WorkerStart['connected']; maxAnswer?: number; condenseAt?: number; fields?: WorkerStart['fields']; canSearch?: boolean; earlier?: Conversation; task?: string } = {}) {
+async function run(replies: Reply[], options: Partial<EngineDeps> & { maxTurns?: number; resume?: PausedState; plain?: boolean; builder?: boolean; tools?: ToolName[]; strategy?: Routing['strategy']; others?: string[]; connected?: WorkerStart['connected']; maxAnswer?: number; condenseAt?: number; fields?: WorkerStart['fields']; canSearch?: boolean; earlier?: Conversation; task?: string } = {}) {
   const mock = await startMockOpenAI(replies)
   close = mock.close
   const events: WorkerEvent[] = []
   const deltas: Delta[] = []
   const commands: string[] = []
-  const { maxTurns = 10, resume = null, plain = false, tools = ['shell'], strategy = 'single', others = [], connected = [], maxAnswer = null, condenseAt = 50_000, fields = [], canSearch = false, earlier = null, task = 'Do it', ...deps } = options
+  const { maxTurns = 10, resume = null, plain = false, builder = false, tools = ['shell'], strategy = 'single', others = [], connected = [], maxAnswer = null, condenseAt = 50_000, fields = [], canSearch = false, earlier = null, task = 'Do it', ...deps } = options
   const connection = { baseUrl: mock.baseUrl, api: 'chat', apiKey: 'sk-test-key', maxAnswer, condenseAt } as const
   const outcome = await runAgent(
     {
@@ -39,6 +39,7 @@ async function run(replies: Reply[], options: Partial<EngineDeps> & { maxTurns?:
       briefing: resume ? '- The user approved it.' : '- Nothing yet.',
       resume,
       plain,
+      builder,
       tools,
       connected,
     },
@@ -389,4 +390,21 @@ test('a summary that fails does not stop the run', async () => {
   })
   expect(sums).toBe(1)
   expect(outcome).toMatchObject({ status: 'completed' })
+})
+
+test('the assistant that builds bots has only its own tools, and hears why one failed', async () => {
+  const asked: unknown[] = []
+  const { outcome, events, requests } = await run([{ tool: { name: 'read_bot', input: { bot: 'Digest' } } }, { text: 'It is gone.' }], {
+    builder: true,
+    host: async (request) => {
+      asked.push(request)
+      throw new Error('There is no bot called Digest')
+    },
+  })
+  expect(outcome).toMatchObject({ status: 'completed' })
+  expect(asked).toEqual([{ kind: 'build', tool: 'read_bot', input: { bot: 'Digest' } }])
+  expect(events.find(({ type }) => type === 'tool.result')).toMatchObject({ status: 'error', output: expect.stringContaining('no bot called Digest') as string })
+  const { tools, messages } = requests[0]?.body as { tools: { function: { name: string } }[]; messages: { content: unknown }[] }
+  expect(tools.map(({ function: { name } }) => name).toSorted()).toEqual(['list_models', 'propose_bot', 'propose_plan', 'read_bot', 'read_last_run'])
+  expect(JSON.stringify(messages[0])).not.toContain('Linux computer')
 })

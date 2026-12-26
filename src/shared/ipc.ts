@@ -1,5 +1,6 @@
 import { z } from 'zod'
 import { BotConfig, type Bot } from './bot.ts'
+import type { Chat } from './chat.ts'
 import { ComputerUse } from './computer.ts'
 import type { AuditRecord, Memory, Run, RunUpdate, VerifyResult } from './events.ts'
 import { ModelRef, type ModelInfo } from './model.ts'
@@ -83,6 +84,15 @@ export const IPC_INPUTS = {
   'secrets:delete': Id,
   'approvals:pending': Nothing,
   'approvals:decide': z.strictObject({ id: Id, approved: z.boolean(), answer: z.string().max(50_000).optional(), /** Also stops asking for this from now on. */ always: z.boolean().default(false) }),
+  /** Those of a workspace, newest first. */
+  'chats:list': Id,
+  'chats:events': Id,
+  /** Without a chat, starts one. */
+  'chats:say': z.strictObject({ chatId: Id.nullable(), workspaceId: Id, text: z.string().trim().min(1).max(100_000), model: ModelRef }),
+  'chats:approve': z.strictObject({ chatId: Id, plan: z.number().int().positive() }),
+  'chats:save': z.strictObject({ chatId: Id, draft: z.number().int().positive() }),
+  'chats:stop': Id,
+  'chats:delete': Id,
   'runs:list': Nothing,
   'runs:events': Id,
   'runs:report': z.strictObject({ runId: Id, waitSec: z.number().min(0).max(600).default(0) }),
@@ -184,6 +194,13 @@ export type IpcOutputs = {
   'secrets:delete': null
   'approvals:pending': Approval[]
   'approvals:decide': null
+  'chats:list': Chat[]
+  'chats:events': AuditRecord[]
+  'chats:say': Chat
+  'chats:approve': Chat
+  'chats:save': Bot
+  'chats:stop': null
+  'chats:delete': null
   'runs:list': Run[]
   'runs:events': AuditRecord[]
   'runs:report': RunReport

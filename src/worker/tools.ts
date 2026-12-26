@@ -1,5 +1,6 @@
 import { ImageBlock, TextBlock, tool, type JSONSchema, type Tool } from '@strands-agents/sdk'
 import { z } from 'zod'
+import { BUILDER_TOOLS, type BuilderTool } from '../shared/chat.ts'
 import { BROWSER_COMMAND, readBrowserReply } from '../shared/browser.ts'
 import { BrowserInput, computerCommand, ComputerInput } from '../shared/computer.ts'
 import type { ToolName } from '../shared/policy.ts'
@@ -21,6 +22,12 @@ export function createTools(enabled: ToolName[], deps: ToolDeps, gateNotes: Map<
   }
   return [...enabled.map((name) => optional[name]()), requestSitesTool(gateNotes), saveArtifactTool(deps), memoryTool(deps), ...(canSearch ? [searchTool(deps)] : []), ...(fields.length > 0 ? [resultTool(fields)] : []), ...connected.map((item) => connectedTool(item, deps))]
 }
+
+/** For the assistant that helps to build bots. The main process does all of it. */
+export const createBuilderTools = ({ host }: Pick<EngineDeps, 'host'>): Tool[] =>
+  (Object.keys(BUILDER_TOOLS) as BuilderTool[]).map((name) =>
+    tool({ name, description: BUILDER_TOOLS[name].about, inputSchema: BUILDER_TOOLS[name].input as z.ZodObject, callback: (input) => host({ kind: 'build', tool: name, input }) }),
+  )
 
 function shellTool({ exec, onDelta, signal }: ToolDeps): Tool {
   return tool({

@@ -1083,3 +1083,68 @@ test('set up web search, and let a bot use it after asking', async ({ launch }) 
     site.close()
   }
 })
+
+test('plan a bot in the chat, approve it, create it, and have it changed', async ({ launch }) => {
+  const yaml = (instructions: string) => `name: Owl digest\nmodel: { provider: Mock, modelId: mock-model }\ninstructions: ${instructions}\nnetwork: { allow: [owl.dev] }\n`
+  const { page, restart, requests } = await launch([
+    { text: 'Which **site** should it read?' },
+    { tool: { name: 'propose_plan', input: { title: 'Owl digest', plan: '1. Open owl.dev\n2. Sum it up' } } },
+    { text: 'Have a look at the plan.' },
+    { tool: { name: 'propose_bot', input: { yaml: `${yaml('Sum up')}secrets: [MISSING]\n` } } },
+    { tool: { name: 'propose_bot', input: { yaml: yaml('Sum up the news about owls') } } },
+    { text: 'Create it, then start a run.' },
+    { tool: { name: 'read_bot', input: { bot: 'Owl digest' } } },
+    { tool: { name: 'propose_bot', input: { bot: 'Owl digest', yaml: `${yaml('Be brief')}policy: { network.newDomain: allow }\n` } } },
+    { text: 'It is briefer now.' },
+  ])
+  const message = page.getByLabel('Message', { exact: true })
+  await page.getByRole('button', { name: 'Build with chat' }).click()
+  await page.screenshot({ path: 'test-results/build-new.png' })
+  await message.fill('I want news about owls')
+  await page.getByRole('button', { name: 'Send' }).click()
+  await expect(page.locator('strong', { hasText: 'site' })).toBeVisible({ timeout: 20_000 })
+  await message.fill('owl.dev')
+  await message.press('Control+Enter')
+  const plan = page.getByLabel('Plan')
+  await expect(plan).toContainText('Open owl.dev', { timeout: 20_000 })
+  await plan.getByRole('button', { name: 'Approve and build' }).click()
+  await expect(plan).toContainText('You approved this plan')
+
+  const draft = page.getByLabel('Draft')
+  await expect(draft).toContainText('New bot: Owl digest', { timeout: 20_000 })
+  await expect(draft).toContainText('owl.dev')
+  await expect(page.getByText('A draft had a problem')).toBeVisible()
+  expect(JSON.stringify(requests[5])).toContain('There is no secret named MISSING')
+  const side = page.locator('aside')
+  await expect(side.getByRole('button', { name: 'Owl digest' })).toHaveCount(0)
+  await expect(page.getByText('Create it, then start a run.')).toBeVisible()
+  await page.screenshot({ path: 'test-results/build-draft.png' })
+  await draft.getByRole('button', { name: 'Edit it first' }).click()
+  await expect(page.getByLabel('Name', { exact: true })).toHaveValue('Owl digest')
+  page.once('dialog', (dialog) => void dialog.accept())
+  await page.getByRole('button', { name: 'Build with chat' }).click()
+  await draft.getByRole('button', { name: 'Create bot' }).click()
+  await expect(draft.getByRole('button', { name: 'Open Owl digest' })).toBeVisible()
+  await expect(side.getByRole('button', { name: 'Owl digest' })).toBeVisible()
+
+  await message.fill('Make it brief')
+  await page.getByRole('button', { name: 'Send' }).click()
+  const change = page.getByLabel('Draft').last()
+  await expect(change).toContainText('Change to Owl digest', { timeout: 20_000 })
+  await expect(change).toContainText('Loosens a rule')
+  await expect(change.locator('.diff-added').first()).toContainText('Be brief')
+  await expect(page.getByText('It is briefer now.')).toBeVisible()
+  await page.screenshot({ path: 'test-results/build-change.png' })
+  await change.getByRole('button', { name: 'Save changes' }).click()
+  await expect(change).toContainText('Saved')
+
+  const again = await restart()
+  await again.getByRole('button', { name: 'Build with chat' }).click()
+  await expect(again.getByText('It is briefer now.')).toBeVisible()
+  await again.getByLabel('Draft').last().getByRole('button', { name: 'Open Owl digest' }).click()
+  await again.getByRole('button', { name: 'Settings' }).click()
+  await expect(again.getByText('Be brief')).toBeVisible()
+  await again.getByRole('button', { name: 'Run history' }).click()
+  await again.getByRole('button', { name: 'Verify log' }).click()
+  await expect(again.getByRole('status')).toContainText('intact')
+})

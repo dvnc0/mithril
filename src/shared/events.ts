@@ -1,5 +1,6 @@
 import { z } from 'zod'
 import { BotConfig } from './bot.ts'
+import type { Chat } from './chat.ts'
 import { ApprovalSubject, type Approval } from './policy.ts'
 import { Software } from './software.ts'
 import { Verdict } from './test.ts'
@@ -59,6 +60,14 @@ export const AuditEvent = z.discriminatedUnion('type', [
   z.object({ type: z.literal('user.message'), text: z.string(), by: Source }),
   /** The bot got this many more of the user's messages. */
   z.object({ type: z.literal('messages.read'), count: z.number() }),
+  /** Entries of a build chat have the chat's id in place of a run's. */
+  z.object({ type: z.literal('chat.started'), workspaceId: z.string() }),
+  /** The user wants this plan to be built. `plan` and `draft` are the numbers of the log entries that proposed them. */
+  z.object({ type: z.literal('chat.approved'), plan: z.number() }),
+  z.object({ type: z.literal('chat.saved'), draft: z.number(), botId: z.string(), botName: z.string() }),
+  /** The assistant's turn is over, and the user can write again. */
+  z.object({ type: z.literal('chat.finished'), status: z.enum(['completed', 'stopped', 'limit', 'failed', 'interrupted']), reason: z.string().nullable() }),
+  z.object({ type: z.literal('chat.deleted') }),
   /** Installing software can take minutes, so it is said before it starts. */
   z.object({ type: z.literal('software.installing'), software: Software }),
   /** Another program changed something. Comes just before what it did. */
@@ -158,4 +167,5 @@ export type RunUpdate =
   | { type: 'record'; record: AuditRecord }
   | { type: 'delta'; runId: string; delta: Delta }
   | { type: 'run'; run: Run }
+  | { type: 'chat'; chat: Chat }
   | { type: 'approval'; approval: Approval }

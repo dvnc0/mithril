@@ -10,9 +10,7 @@ import { Markdown } from './Markdown.tsx'
 import { STEP_LABELS } from './steps.ts'
 import type { StepType } from '../shared/workflow.ts'
 import { formatDuration, formatSize, OpenRun, StatusBadge } from './ui.tsx'
-
-export type LiveText = { text: string; output: Record<string, string> }
-export const NO_LIVE_TEXT: LiveText = { text: '', output: {} }
+import type { LiveText } from './useLog.ts'
 
 const FILTERS = {
   all: { label: 'Everything', shows: () => true },

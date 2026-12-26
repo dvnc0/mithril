@@ -43,7 +43,7 @@ export class Spending {
     return {
       month,
       total: add(rows),
-      bots: grouped(rows, ({ botId }) => botId, (row) => names.get(row.botId) ?? `${row.botName} (deleted)`),
+      bots: grouped(rows, ({ botId }) => botId, (row) => (row.botId === '' ? 'Build chats' : (names.get(row.botId) ?? `${row.botName} (deleted)`))),
       models: grouped(rows, ({ modelId }) => modelId, ({ modelId }) => modelId || 'Unknown model'),
       months: months.some((other) => other.month === current) ? months : [{ month: current, costUsd: 0 }, ...months],
       now: { costUsd: this.spent(now), capUsd: upkeepOf(this.store).monthlyCapUsd },
