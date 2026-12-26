@@ -234,7 +234,7 @@ function RunTab({ bot, runs, approvals, ready, shown, onTest }: RunTabProps) {
         </select>
       )}
       {selected ? (
-        <RunView key={selected.id} run={selected} approvals={approvals} onRepeat={setTask} onTest={onTest} />
+        <RunView key={selected.id} run={selected} approvals={approvals} onRepeat={setTask} onTest={onTest} onFollow={setSelectedId} />
       ) : (
         <p className="empty">No runs yet. Describe a task above and the bot will work on it in its own computer.</p>
       )}
@@ -270,10 +270,10 @@ function EditorTabs({ tab, draft, onDraft, dirty, onDiscard, bot, workspace, wor
       {tab === 'settings' && <BotForm saved={bot} config={draft} providers={providers} secrets={secrets} servers={servers} onChange={change} />}
       {tab === 'steps' && (
         <Canvas
-          workflow={draft.workflow ?? { steps: [], edges: [] }}
-          secrets={draft.secrets}
+          config={draft}
+          bot={bot}
           servers={servers}
-          connections={draft.connections}
+          onOpenRun={onOpenRun}
           botNames={botNames}
           providers={providers}
           onChange={(edit) => change((current) => ({ ...current, workflow: edit(current.workflow ?? { steps: [], edges: [] }) }))}

@@ -1,9 +1,11 @@
 import { ImageBlock, TextBlock, tool, type JSONSchema, type Tool } from '@strands-agents/sdk'
 import { z } from 'zod'
+import { BUILDER_TOOLS, type BuilderTool } from '../shared/chat.ts'
 import { BROWSER_COMMAND, readBrowserReply } from '../shared/browser.ts'
 import { BrowserInput, computerCommand, ComputerInput } from '../shared/computer.ts'
 import type { ToolName } from '../shared/policy.ts'
 import type { WorkerStart } from '../shared/worker.ts'
+import type { ResultField } from '../shared/workflow.ts'
 import type { EngineDeps } from './engine.ts'
 
 const DEFAULT_TIMEOUT_SEC = 120
@@ -12,14 +14,20 @@ const MAX_TIMEOUT_SEC = 600
 type ToolDeps = Pick<EngineDeps, 'exec' | 'host' | 'onDelta' | 'signal'>
 
 /** Every tool acts through `exec`, inside the bot's container, or through the main process. */
-export function createTools(enabled: ToolName[], deps: ToolDeps, gateNotes: Map<string, string>, connected: WorkerStart['connected'] = []): Tool[] {
+export function createTools(enabled: ToolName[], deps: ToolDeps, gateNotes: Map<string, string>, { connected = [], fields = [], canSearch = false }: Partial<Pick<WorkerStart, 'connected' | 'fields' | 'canSearch'>> = {}): Tool[] {
   const optional: Record<ToolName, () => Tool> = {
     shell: () => shellTool(deps),
     browser: () => browserTool(deps),
     computer: () => computerTool(deps),
   }
-  return [...enabled.map((name) => optional[name]()), requestSitesTool(gateNotes), saveArtifactTool(deps), memoryTool(deps), ...connected.map((item) => connectedTool(item, deps))]
+  return [...enabled.map((name) => optional[name]()), requestSitesTool(gateNotes), saveArtifactTool(deps), memoryTool(deps), ...(canSearch ? [searchTool(deps)] : []), ...(fields.length > 0 ? [resultTool(fields)] : []), ...connected.map((item) => connectedTool(item, deps))]
 }
+
+/** For the assistant that helps to build bots. The main process does all of it. */
+export const createBuilderTools = ({ host }: Pick<EngineDeps, 'host'>): Tool[] =>
+  (Object.keys(BUILDER_TOOLS) as BuilderTool[]).map((name) =>
+    tool({ name, description: BUILDER_TOOLS[name].about, inputSchema: BUILDER_TOOLS[name].input as z.ZodObject, callback: (input) => host({ kind: 'build', tool: name, input }) }),
+  )
 
 function shellTool({ exec, onDelta, signal }: ToolDeps): Tool {
   return tool({
@@ -96,6 +104,28 @@ function connectedTool({ id, description, inputSchema }: WorkerStart['connected'
     description: description || id,
     inputSchema: inputSchema as JSONSchema,
     callback: (input) => host({ kind: 'mcp', id, input: (input ?? {}) as Record<string, unknown> }),
+  })
+}
+
+function searchTool({ host }: ToolDeps): Tool {
+  return tool({
+    name: 'web_search',
+    description: 'Search the web. Returns titles, addresses and short texts of the best results. Open a page to read more.',
+    inputSchema: z.object({ query: z.string().min(1).max(400) }),
+    callback: ({ query }) => host({ kind: 'search', query }),
+  })
+}
+
+export const RESULT_TOOL = 'give_result'
+
+/** Mithril reads the values from the log, so there is nothing to do here but check them. */
+function resultTool(fields: ResultField[]): Tool {
+  const types = { text: z.string(), number: z.number(), boolean: z.boolean(), list: z.array(z.string()) }
+  return tool({
+    name: RESULT_TOOL,
+    description: 'Hand over the results of your task, which later steps need. Call this once, when you have them all, and before you finish.',
+    inputSchema: z.object(Object.fromEntries(fields.map(({ name, type, about }) => [name, about ? types[type].describe(about) : types[type]]))),
+    callback: () => 'Noted. Finish with a short answer.',
   })
 }
 

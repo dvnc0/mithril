@@ -1,11 +1,12 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { backup, DatabaseSync } from 'node:sqlite'
 import { BotConfig, type Bot } from '../shared/bot.ts'
+import type { Chat } from '../shared/chat.ts'
 import { AuditEvent, RunStatus, type AuditRecord, type Memory, type Run, type VerifyResult } from '../shared/events.ts'
 import { ApprovalStatus, ApprovalSubject, type Approval } from '../shared/policy.ts'
 import { McpAuth, McpTool, type McpServer } from '../shared/mcp.ts'
 import { Verdict } from '../shared/test.ts'
-import { ModelInfo, type ModelRef } from '../shared/model.ts'
+import { ModelInfo, ModelRef } from '../shared/model.ts'
 import type { Provider } from '../shared/provider.ts'
 import type { Secret } from '../shared/secret.ts'
 import { ReviewChoice, visibleIn, type BotVersion, type Workspace } from '../shared/workspace.ts'
@@ -41,6 +42,11 @@ const SCHEMA = `
   ) STRICT;
   CREATE INDEX IF NOT EXISTS approvals_run ON approvals (run_id);
   CREATE TABLE IF NOT EXISTS paused_runs (run_id TEXT PRIMARY KEY, state TEXT NOT NULL, active_ms INTEGER NOT NULL) STRICT;
+  CREATE TABLE IF NOT EXISTS conversations (run_id TEXT PRIMARY KEY, bot_id TEXT NOT NULL, conversation TEXT NOT NULL) STRICT;
+  CREATE TABLE IF NOT EXISTS chats (
+    id TEXT PRIMARY KEY, workspace_id TEXT NOT NULL, title TEXT NOT NULL, model TEXT NOT NULL, started_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+    busy INTEGER NOT NULL, conversation TEXT, heard INTEGER NOT NULL
+  ) STRICT;
   ${MCP_SERVERS}
   CREATE TABLE IF NOT EXISTS memories (
     bot_id TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL, updated_at TEXT NOT NULL, PRIMARY KEY (bot_id, key)
@@ -70,6 +76,9 @@ const SCHEMA = `
 const MODEL_CALLS = "event ->> 'type' = 'model.result'"
 const MAX_MEMORIES = 500
 const MAX_VERSIONS = 100
+/** For each bot, so that they do not fill the disk. */
+const MAX_CONVERSATIONS = 20
+const RUNS = 'SELECT *, EXISTS (SELECT 1 FROM conversations WHERE run_id = runs.id) AS has_conversation'
 const FIRST_WORKSPACE = 'personal'
 
 /** Which file belongs to a bot, and what both were when they last agreed. `synced` is YAML, since a file names providers. */
@@ -85,7 +94,7 @@ export class Store {
     this.db = new DatabaseSync(path)
     this.db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;')
     this.db.exec(SCHEMA)
-    for (const column of ['parent_run_id', 'test', 'verdict']) this.addColumn('runs', column)
+    for (const column of ['parent_run_id', 'test', 'verdict', 'continues']) this.addColumn('runs', column)
     this.addColumn('approvals', 'answer')
     this.transaction(() => this.addWorkspaces())
   }
@@ -243,6 +252,7 @@ export class Store {
   deleteWorkspace(id: string): void {
     this.transaction(() => {
       this.db.prepare('DELETE FROM workspaces WHERE id = ?').run(id)
+      this.db.prepare('DELETE FROM chats WHERE workspace_id = ?').run(id)
       this.db.prepare('DELETE FROM settings WHERE key = ?').run(`notices:${id}`)
       this.append(null, change('workspace', id, 'deleted', null))
     })
@@ -267,6 +277,7 @@ export class Store {
       this.db.prepare('DELETE FROM bot_files WHERE bot_id = ?').run(id)
       this.db.prepare('DELETE FROM bots WHERE id = ?').run(id)
       this.db.prepare('DELETE FROM memories WHERE bot_id = ?').run(id)
+      this.db.prepare('DELETE FROM conversations WHERE bot_id = ?').run(id)
       this.append(null, change('bot', id, 'deleted', null))
     })
   }
@@ -464,7 +475,7 @@ export class Store {
     const row = this.db.prepare('SELECT info FROM models WHERE provider_id = ? AND model_id = ?').get(providerId, modelId)
     const price = this.db.prepare('SELECT input, output FROM prices WHERE provider_id = ? AND model_id = ?').get(providerId, modelId)
     if (!row && !price) return null
-    const known = row ? ModelInfo.parse(JSON.parse(String(row['info']))) : { id: modelId, inputPrice: null, outputPrice: null, vision: null, tools: null, maxOutput: null }
+    const known = row ? ModelInfo.parse(JSON.parse(String(row['info']))) : { id: modelId, inputPrice: null, outputPrice: null, vision: null, tools: null, maxOutput: null, context: null }
     return price ? { ...known, inputPrice: Number(price['input']), outputPrice: Number(price['output']) } : known
   }
 
@@ -494,7 +505,7 @@ export class Store {
   }
 
   getRun(id: string): Run | null {
-    const row = this.db.prepare('SELECT * FROM runs WHERE id = ?').get(id)
+    const row = this.db.prepare(`${RUNS} FROM runs WHERE id = ?`).get(id)
     return row ? toRun(row) : null
   }
 
@@ -507,7 +518,7 @@ export class Store {
     return this.db.prepare("SELECT 1 FROM runs WHERE bot_id = ? AND status = 'waiting'").get(botId) !== undefined
   }
 
-  createRun(bot: Bot, task: string, parentRunId: string | null = null, test: string | null = null): Run {
+  createRun(bot: Bot, task: string, parentRunId: string | null = null, test: string | null = null, continues: string | null = null): Run {
     const run: Run = {
       id: shortId(),
       botId: bot.id,
@@ -515,6 +526,8 @@ export class Store {
       parentRunId,
       test,
       verdict: null,
+      continues,
+      hasConversation: false,
       task,
       status: 'running',
       reason: null,
@@ -522,8 +535,8 @@ export class Store {
       finishedAt: null,
     }
     this.db
-      .prepare('INSERT INTO runs (id, bot_id, bot_name, parent_run_id, test, task, status, started_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
-      .run(run.id, run.botId, run.botName, parentRunId, test, run.task, run.status, run.startedAt)
+      .prepare('INSERT INTO runs (id, bot_id, bot_name, parent_run_id, test, continues, task, status, started_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)')
+      .run(run.id, run.botId, run.botName, parentRunId, test, continues, run.task, run.status, run.startedAt)
     return run
   }
 
@@ -535,7 +548,7 @@ export class Store {
   testRuns(botId: string): { run: Run; config: BotConfig }[] {
     return this.db
       .prepare(
-        `SELECT *, (SELECT event FROM audit WHERE run_id = runs.id ORDER BY seq LIMIT 1) AS started
+        `${RUNS}, (SELECT event FROM audit WHERE run_id = runs.id ORDER BY seq LIMIT 1) AS started
          FROM runs WHERE bot_id = ? AND test IS NOT NULL ORDER BY rowid DESC LIMIT 300`,
       )
       .all(botId)
@@ -556,6 +569,68 @@ export class Store {
     return this.mustGetRun(id)
   }
 
+  /** Lets a run that had ended go on. What the user refused before is asked again. */
+  reopenRun(id: string): Run {
+    this.db.prepare("UPDATE runs SET status = 'running', reason = NULL, finished_at = NULL WHERE id = ?").run(id)
+    this.db.prepare("UPDATE approvals SET status = 'used' WHERE run_id = ? AND status = 'denied'").run(id)
+    return this.mustGetRun(id)
+  }
+
+  /** Keeps what was said in a run, and forgets the oldest of its bot. */
+  saveConversation({ id, botId }: Run, conversation: unknown): void {
+    this.transaction(() => {
+      this.db.prepare('INSERT OR REPLACE INTO conversations VALUES (?, ?, ?)').run(id, botId, JSON.stringify(conversation))
+      this.db
+        .prepare('DELETE FROM conversations WHERE bot_id = ? AND run_id NOT IN (SELECT run_id FROM conversations WHERE bot_id = ? ORDER BY rowid DESC LIMIT ?)')
+        .run(botId, botId, MAX_CONVERSATIONS)
+    })
+  }
+
+  conversationOf(runId: string): unknown {
+    const row = this.db.prepare('SELECT conversation FROM conversations WHERE run_id = ?').get(runId)
+    return row ? JSON.parse(String(row['conversation'])) : null
+  }
+
+  /** Newest first. Null means all of them. */
+  listChats(workspaceId: string | null): Chat[] {
+    return this.db.prepare('SELECT * FROM chats WHERE workspace_id = coalesce(?, workspace_id) ORDER BY updated_at DESC, rowid DESC').all(workspaceId).map(toChat)
+  }
+
+  getChat(id: string): Chat | null {
+    const row = this.db.prepare('SELECT * FROM chats WHERE id = ?').get(id)
+    return row ? toChat(row) : null
+  }
+
+  createChat(workspaceId: string, title: string, model: ModelRef): Chat {
+    if (!this.getWorkspace(workspaceId)) throw new Error('That workspace no longer exists')
+    const id = randomUUID()
+    const now = new Date().toISOString()
+    this.db.prepare('INSERT INTO chats VALUES (?, ?, ?, ?, ?, ?, 0, NULL, 0)').run(id, workspaceId, title, JSON.stringify(model), now, now)
+    return { id, workspaceId, title, model, startedAt: now, updatedAt: now, busy: false }
+  }
+
+  updateChat(id: string, { model, busy }: Pick<Chat, 'model' | 'busy'>): void {
+    this.db.prepare('UPDATE chats SET model = ?, busy = ?, updated_at = ? WHERE id = ?').run(JSON.stringify(model), busy ? 1 : 0, new Date().toISOString(), id)
+  }
+
+  /** The assistant's side of a chat, and the last log entry of the user that is part of it. */
+  chatMemory(id: string): { conversation: unknown; heard: number } {
+    const row = this.db.prepare('SELECT conversation, heard FROM chats WHERE id = ?').get(id)
+    return { conversation: row?.['conversation'] == null ? null : JSON.parse(String(row['conversation'])), heard: Number(row?.['heard'] ?? 0) }
+  }
+
+  saveChatMemory(id: string, conversation: unknown, heard: number): void {
+    this.db.prepare('UPDATE chats SET conversation = ?, heard = ? WHERE id = ?').run(JSON.stringify(conversation), heard, id)
+  }
+
+  /** The log keeps what was said. */
+  deleteChat(id: string): void {
+    this.transaction(() => {
+      this.db.prepare('DELETE FROM chats WHERE id = ?').run(id)
+      this.append(id, { type: 'chat.deleted' })
+    })
+  }
+
   private mustGetRun(id: string): Run {
     const run = this.getRun(id)
     if (!run) throw new Error(`Unknown run ${id}`)
@@ -563,20 +638,20 @@ export class Store {
   }
 
   listRuns(limit = 200): Run[] {
-    return this.db.prepare('SELECT * FROM runs ORDER BY rowid DESC LIMIT ?').all(limit).map(toRun)
+    return this.db.prepare(`${RUNS} FROM runs ORDER BY rowid DESC LIMIT ?`).all(limit).map(toRun)
   }
 
   waitingRuns(): Run[] {
-    return this.db.prepare("SELECT * FROM runs WHERE status = 'waiting'").all().map(toRun)
+    return this.db.prepare(`${RUNS} FROM runs WHERE status = 'waiting'`).all().map(toRun)
   }
 
   /** Runs this one handed off to that have not finished. */
   openChildren(runId: string): Run[] {
-    return this.db.prepare("SELECT * FROM runs WHERE parent_run_id = ? AND status IN ('running', 'waiting')").all(runId).map(toRun)
+    return this.db.prepare(`${RUNS} FROM runs WHERE parent_run_id = ? AND status IN ('running', 'waiting')`).all(runId).map(toRun)
   }
 
   unfinishedRuns(): Run[] {
-    return this.db.prepare("SELECT * FROM runs WHERE status = 'running'").all().map(toRun)
+    return this.db.prepare(`${RUNS} FROM runs WHERE status = 'running'`).all().map(toRun)
   }
 
   append(runId: string | null, event: AuditEvent): AuditRecord {
@@ -599,11 +674,11 @@ export class Store {
     return Number(row?.['cost'])
   }
 
-  /** The same for each bot and model. */
+  /** The same for each bot and model. Build chats have no bot. */
   spending(from: Date, to: Date): { botId: string; botName: string; modelId: string; costUsd: number; tokens: number; calls: number; unpriced: number }[] {
     return this.db
       .prepare(
-        `SELECT runs.bot_id AS bot_id, max(runs.bot_name) AS bot_name, event ->> 'modelId' AS model_id, count(*) AS calls,
+        `SELECT coalesce(runs.bot_id, '') AS bot_id, coalesce(max(runs.bot_name), '') AS bot_name, event ->> 'modelId' AS model_id, count(*) AS calls,
            total(event ->> 'costUsd') AS cost, total(event ->> '$.usage.totalTokens') AS tokens,
            sum(event ->> '$.usage.totalTokens' IS NOT NULL AND event ->> 'costUsd' IS NULL) AS unpriced
          FROM audit LEFT JOIN runs ON runs.id = audit.run_id WHERE ${MODEL_CALLS} AND ts >= ? AND ts < ? GROUP BY runs.bot_id, model_id`,
@@ -694,6 +769,16 @@ function change(entity: ConfigChange['entity'], entityId: string, action: Config
 
 const shortId = () => randomUUID().replaceAll('-', '').slice(0, 16)
 
+const toChat = (row: Row): Chat => ({
+  id: String(row['id']),
+  workspaceId: String(row['workspace_id']),
+  title: String(row['title']),
+  model: ModelRef.parse(JSON.parse(String(row['model']))),
+  startedAt: String(row['started_at']),
+  updatedAt: String(row['updated_at']),
+  busy: Boolean(row['busy']),
+})
+
 const toBot = (row: Row): Bot => ({
   id: String(row['id']),
   workspaceId: String(row['workspace_id']),
@@ -739,6 +824,8 @@ const toRun = (row: Row): Run => ({
   botName: String(row['bot_name']),
   parentRunId: row['parent_run_id'] === null ? null : String(row['parent_run_id']),
   test: row['test'] === null ? null : String(row['test']),
+  continues: row['continues'] === null ? null : String(row['continues']),
+  hasConversation: row['has_conversation'] === 1,
   verdict: row['verdict'] === null ? null : Verdict.parse(JSON.parse(String(row['verdict']))),
   task: String(row['task']),
   status: RunStatus.parse(row['status']),

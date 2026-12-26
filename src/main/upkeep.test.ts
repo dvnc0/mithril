@@ -45,7 +45,7 @@ afterEach(() => {
 const addBot = (name: string) => store.saveBot(undefined, BotConfig.parse({ ...defaultBot('p'), name, model: { providerId: 'p', modelId: 'm' } }))
 const pay = (bot: ReturnType<typeof addBot>, costUsd: number | null, modelId = 'm') =>
   store.append(store.createRun(bot, 'go').id, {
-    type: 'model.result', text: '', stopReason: null, usage: { inputTokens: 6, outputTokens: 4, totalTokens: 10 }, modelId, costUsd, durationMs: 1, error: null,
+    type: 'model.result', text: '', stopReason: null, usage: { inputTokens: 6, outputTokens: 4, totalTokens: 10 }, modelId, costUsd, durationMs: 1, error: null, purpose: 'work',
   })
 const settle = (settings: object) => store.setSetting('upkeep', settings)
 

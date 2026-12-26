@@ -14,6 +14,8 @@ export const Policy = z.strictObject({
   'secrets.use': PolicyChoice,
   /** Calling tools of connected MCP servers. */
   'mcp.use': PolicyChoice.default('ask'),
+  /** Searching the web with the service the user set up. What a bot searches for leaves this computer. */
+  'web.search': PolicyChoice.default('ask'),
 })
 export type Policy = z.infer<typeof Policy>
 
@@ -29,6 +31,7 @@ export const DEFAULT_POLICY: Policy = {
   'network.pageContent': 'deny',
   'secrets.use': 'ask',
   'mcp.use': 'ask',
+  'web.search': 'ask',
 }
 
 /** Tools a bot can be given. Each has a policy entry of the same name. */

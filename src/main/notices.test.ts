@@ -77,7 +77,7 @@ const bodies = () => site.seen.map(({ body }) => body)
 test('runs that finish or fail are reported, but not ones the user stopped or a bot handed off', async () => {
   use(web())
   const run = newRun()
-  store.append(run.id, { type: 'model.result', text: 'All "done"', stopReason: null, usage: null, modelId: 'm', costUsd: null, durationMs: 1, error: null })
+  store.append(run.id, { type: 'model.result', text: 'All "done"', stopReason: null, usage: null, modelId: 'm', costUsd: null, durationMs: 1, error: null, purpose: 'work' })
   await end('completed', null, run.id)
   await end('failed', 'It broke')
   await end('limit', 'Reached the time limit')

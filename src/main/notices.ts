@@ -66,7 +66,7 @@ export class Notices {
     // A bot that was handed work reports to the bot that asked.
     if (!end || run.parentRunId || run.test !== null || this.deps.willRetry(run.id)) return
     const events = this.deps.store.runEvents(run.id).map(({ event }) => event)
-    if (events.some((event) => event.type === 'run.started' && event.trigger === 'computer')) return
+    if (events.some((event) => event.type === 'run.started' && (event.trigger === 'computer' || event.trial !== null))) return
     this.tell(run.botId, run.id, end.kind, end.title, end.kind === 'finished' ? answerOf(events) : (run.reason ?? ''))
   }
 

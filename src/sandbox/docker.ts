@@ -1,4 +1,5 @@
 import { execFile, spawn, type ChildProcessByStdio } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import { createReadStream, createWriteStream } from 'node:fs'
 import type { Readable, Writable } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
@@ -6,6 +7,7 @@ import { StringDecoder } from 'node:string_decoder'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
 import { errorMessage } from '../shared/errors.ts'
+import { hasSoftware, type Software } from '../shared/software.ts'
 import { BoundedOutput } from './output.ts'
 import type { DesktopConnection, ExecOptions, ExecResult, SandboxRuntime, SandboxSpec } from './runtime.ts'
 
@@ -25,7 +27,7 @@ const PROXY_ENV = {
 const CLIENT_GRACE_MS = 5_000
 
 export class DockerRuntime implements SandboxRuntime {
-  readonly image = 'mithril-sandbox:5'
+  readonly image = 'mithril-sandbox:6'
 
   /** `instance` keeps separate Mithril installs (such as tests) from removing each other's containers. */
   constructor(
@@ -58,6 +60,48 @@ export class DockerRuntime implements SandboxRuntime {
     }
   }
 
+  async hasSoftware(software: Software): Promise<boolean> {
+    if (!hasSoftware(software)) return true
+    const { stdout } = await run('docker', ['images', '--quiet', this.imageWith(software)])
+    return stdout.trim() !== ''
+  }
+
+  /**
+   * Builds an image on top of the usual one. This happens outside the bot's limits, with the internet, so
+   * Python packages have to be ready-made and Node packages get no install scripts. Debian's own packages are signed.
+   */
+  install(software: Software, signal?: AbortSignal): Promise<void> {
+    const child = spawn('docker', ['build', '--tag', this.imageWith(software), '--label', `mithril.software=${this.instance}`, '-'], {
+      stdio: ['pipe', 'ignore', 'pipe'], ...(signal && { signal }),
+    })
+    return new Promise((resolve, reject) => {
+      let log = ''
+      child.stderr.on('data', (text) => (log = `${log}${text}`.slice(-20_000)))
+      child.stdin.on('error', () => {})
+      child.on('error', reject)
+      child.on('close', (code) => (code === 0 ? resolve() : reject(new Error(`Could not install the software for this bot. Check the names under Software. ${buildProblem(log)}`))))
+      child.stdin.end(softwareFile(this.image, software))
+    })
+  }
+
+  async forgetSoftware(needed: Software[]): Promise<void> {
+    const keep = new Set(needed.map((software) => this.imageWith(software)))
+    const { stdout } = await run('docker', ['images', '--filter', `label=mithril.software=${this.instance}`, '--format', '{{.Repository}}:{{.Tag}}'])
+    const unused = stdout.split('\n').filter((name) => name.startsWith(`${this.softwareName()}:`) && !keep.has(name))
+    // One that is in use right now stays until the next time.
+    for (const name of unused) await run('docker', ['rmi', name]).catch(() => {})
+  }
+
+  private softwareName(): string {
+    return `mithril-${this.instance}-software`
+  }
+
+  private imageWith(software: Software): string {
+    if (!hasSoftware(software)) return this.image
+    const hash = createHash('sha256').update(softwareFile(this.image, software)).digest('hex').slice(0, 16)
+    return `${this.softwareName()}:${hash}`
+  }
+
   async start(spec: SandboxSpec): Promise<string> {
     const name = `mithril-${this.instance}-${spec.runId}`
     const args = [
@@ -75,7 +119,7 @@ export class DockerRuntime implements SandboxRuntime {
       '--mount', `type=volume,source=${this.volume(spec.botId)},target=/workspace`,
       '--mount', `type=bind,source=${spec.egressDir},target=/run/mithril,readonly`,
       ...Object.entries({ ...spec.env, ...PROXY_ENV }).flatMap(([name, value]) => ['--env', `${name}=${value}`]),
-      this.image,
+      this.imageWith(spec.software),
     ]
     try {
       await run('docker', args, { timeout: 60_000 })
@@ -276,6 +320,27 @@ export class DockerRuntime implements SandboxRuntime {
   private volume(botId: string): string {
     return `mithril-${this.instance}-ws-${botId}`
   }
+}
+
+/** The names were checked when the bot was saved, so they are plain words here. */
+function softwareFile(image: string, { apt, pip, npm }: Software): string {
+  const sorted = (names: string[]) => [...new Set(names)].toSorted().map((name) => `'${name}'`).join(' ')
+  return [
+    `FROM ${image}`,
+    'USER root',
+    ...(apt.length > 0 ? [`RUN apt-get update && apt-get install -y --no-install-recommends ${sorted(apt)} && rm -rf /var/lib/apt/lists/*`] : []),
+    ...(pip.length > 0 ? [`RUN PIP_USER=0 pip install --no-cache-dir --only-binary :all: ${sorted(pip)}`] : []),
+    ...(npm.length > 0 ? [`RUN npm install --prefix /opt/software --no-audit --no-fund --ignore-scripts ${sorted(npm)}`] : []),
+    'USER 1000:1000',
+    '',
+  ].join('\n')
+}
+
+/** The lines of a build log that say what went wrong. */
+function buildProblem(log: string): string {
+  const lines = log.split('\n').map((line) => line.replace(/^#\d+ ([\d.]+ )?/, '').trim())
+  const telling = lines.filter((line) => /^(E: |ERROR: |npm error )/.test(line) && !/failed to (build|solve)|process "/.test(line))
+  return [...new Set(telling)].slice(0, 5).join(' ') || log.trim().slice(-500)
 }
 
 function isNotFound(error: unknown): boolean {

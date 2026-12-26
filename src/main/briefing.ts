@@ -1,5 +1,6 @@
 import type { BotConfig } from '../shared/bot.ts'
 import type { Approval } from '../shared/policy.ts'
+import { hasSoftware, softwareList } from '../shared/software.ts'
 
 /** Tells the model what it can reach and what the user has decided so far in this run. */
 export function writeBriefing(
@@ -18,6 +19,7 @@ export function writeBriefing(
   if (config.policy.browser !== 'deny' && config.policy['network.pageContent'] === 'deny') {
     lines.push('In the browser, parts of a page that come from unlisted sites are blocked without asking. If a page needs them, use request_sites.')
   }
+  if (hasSoftware(config.sandbox.software)) lines.push(`Besides the usual tools, your computer has: ${softwareList(config.sandbox.software).join(', ')}.`)
   lines.push('Network access works through a proxy that is already configured, for http on port 80 and https on port 443 only.')
   const { only, never } = config.commands
   if (config.policy.shell !== 'deny' && only.length > 0) {

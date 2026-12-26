@@ -12,6 +12,7 @@ import { describeSchedule } from '../shared/schedule.ts'
 import type { Secret } from '../shared/secret.ts'
 import { needsUser, visibleIn, type FolderStatus, type Workspace } from '../shared/workspace.ts'
 import { call, onDataChanged, onRunUpdate } from './api.ts'
+import { BuildView } from './BuildView.tsx'
 import { BotView, RunList, type ImportedBot } from './BotView.tsx'
 import { ConnectionsView } from './ConnectionsView.tsx'
 import { HelpView } from './HelpView.tsx'
@@ -25,7 +26,7 @@ import { WorkspaceView } from './WorkspaceView.tsx'
 import { ErrorNote, OpenRun, useAction } from './ui.tsx'
 
 type View =
-  | { page: 'bot'; id: string | null; imported?: ImportedBot } | { page: 'runs'; runId: string | null } | { page: 'providers' } | { page: 'secrets' } | { page: 'connections' } | { page: 'help' } | { page: 'preferences' } | { page: 'spending' } | { page: 'workspace'; id: string | null }
+  | { page: 'bot'; id: string | null; imported?: ImportedBot } | { page: 'build' } | { page: 'runs'; runId: string | null } | { page: 'providers' } | { page: 'secrets' } | { page: 'connections' } | { page: 'help' } | { page: 'preferences' } | { page: 'spending' } | { page: 'workspace'; id: string | null }
 
 export function App() {
   const [allBots, setBots] = useState<Bot[]>([])
@@ -182,6 +183,9 @@ export function App() {
           ))}
         </nav>
         <nav className="side-foot">
+          <button disabled={providers.length === 0} aria-current={view?.page === 'build' ? 'page' : undefined} onClick={() => setView({ page: 'build' })}>
+            <Icon name="message" /> Build with chat
+          </button>
           <button aria-current={view?.page === 'runs' ? 'page' : undefined} onClick={() => setView({ page: 'runs', runId: null })}>
             <Icon name="history" /> Run history
           </button>
@@ -210,6 +214,17 @@ export function App() {
         {status && <SetupNotice status={status} onRefresh={refreshStatus} />}
         {view?.page === 'providers' && <ProvidersView providers={providers} onChanged={refreshProviders} />}
         {view?.page === 'help' && <HelpView />}
+        {view?.page === 'build' && workspace && (
+          <BuildView
+            key={workspace.id}
+            workspace={workspace}
+            bots={bots}
+            providers={providers}
+            onSaved={async () => void (await Promise.all([refreshBots(), refreshWorkspaces()]))}
+            onOpenBot={(id) => setView({ page: 'bot', id })}
+            onEdit={(imported) => setView({ page: 'bot', id: null, imported })}
+          />
+        )}
         {view?.page === 'spending' && <SpendingView />}
         {view?.page === 'preferences' && <PreferencesView />}
         {view?.page === 'secrets' && workspace && <SecretsView key={workspace.id} secrets={secrets} workspace={workspace} onChanged={refreshSecrets} />}

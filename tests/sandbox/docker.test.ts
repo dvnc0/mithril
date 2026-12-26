@@ -7,6 +7,8 @@ import { afterAll, beforeAll, describe, expect, test } from 'vitest'
 import { EgressProxy } from '../../src/egress/proxy.ts'
 import { withPlaceholders } from '../../src/egress/secrets.ts'
 import { DockerRuntime } from '../../src/sandbox/docker.ts'
+import { codeCommand } from '../../src/main/steps.ts'
+import { NO_SOFTWARE } from '../../src/shared/software.ts'
 import { startUpstream } from '../upstream.ts'
 
 const instance = `t${randomBytes(4).toString('hex')}`
@@ -18,7 +20,7 @@ const egressDir = mkdtempSync(join(tmpdir(), 'mithril-sbx-'))
 const env = { API_TOKEN: token.placeholder }
 let proxy: EgressProxy
 let upstream: Awaited<ReturnType<typeof startUpstream>>
-const spec = (id: string) => ({ botId: id, runId: `${id}run`, memoryMb: 256, cpus: 1, egressDir, env })
+const spec = (id: string) => ({ botId: id, runId: `${id}run`, memoryMb: 256, cpus: 1, egressDir, env, software: NO_SOFTWARE })
 let a: string
 let b: string
 
@@ -166,3 +168,29 @@ test('files are measured, archived and put back without leaving the container’
     rmSync(dir, { recursive: true })
   }
 }, 40_000)
+
+test('a bot can come with its own software, which is shared by nobody else and removed when unused', async () => {
+  const software = { apt: ['tree'], pip: ['six==1.17.0'], npm: ['is-number@7.0.0'] }
+  let box: string | null = null
+  try {
+    expect(await runtime.hasSoftware(software)).toBe(false)
+    await runtime.install(software)
+    expect(await runtime.hasSoftware(software)).toBe(true)
+    box = await runtime.start({ ...spec('s'), software })
+    const step = codeCommand(`const { default: isNumber } = await import('is-number')\nreturn isNumber('5')`, new Map())
+    const [used, code, plain] = await Promise.all([
+      sh(box, 'tree --version | head -1; python3 -c "import six; print(six.__version__)"; id -u; touch /opt/software/x || echo read-only'),
+      runtime.exec(box, step.command, { timeoutSec: 20, ...(step.stdin !== undefined && { stdin: step.stdin }) }),
+      sh(a, 'which tree npm pip'),
+    ])
+    expect(used.output).toMatch(/^tree v[^\n]*\n1\.17\.0\n1000\n[^]*read-only/)
+    expect(code.output).toContain('true')
+    expect(plain.output).toBe('/usr/local/bin/npm\n/usr/bin/pip\n')
+    await expect(runtime.install({ apt: ['no-such-package-here'], pip: [], npm: [] })).rejects.toThrow(/Unable to locate package no-such-package-here/)
+  } finally {
+    if (box) await runtime.stop(box)
+    await runtime.forgetSoftware([])
+    await runtime.resetWorkspace('s')
+  }
+  expect(await runtime.hasSoftware(software)).toBe(false)
+}, 180_000)

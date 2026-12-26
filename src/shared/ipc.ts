@@ -1,5 +1,6 @@
 import { z } from 'zod'
 import { BotConfig, type Bot } from './bot.ts'
+import type { Chat } from './chat.ts'
 import { ComputerUse } from './computer.ts'
 import type { AuditRecord, Memory, Run, RunUpdate, VerifyResult } from './events.ts'
 import { ModelRef, type ModelInfo } from './model.ts'
@@ -8,10 +9,12 @@ import { NoticeSettings } from './notice.ts'
 import type { Approval } from './policy.ts'
 import { ProviderInput, type Provider } from './provider.ts'
 import type { RunReport } from './report.ts'
+import { SearchInput, type SearchSettings } from './search.ts'
 import { SecretInput, type Secret } from './secret.ts'
 import { AppSettings } from './settings.ts'
 import type { TestResults } from './test.ts'
 import type { BackupResult, SpendingReport, StorageReport } from './upkeep.ts'
+import { Step } from './workflow.ts'
 import { FileName, WorkspaceInput, type BotVersion, type FolderStatus, type Workspace } from './workspace.ts'
 
 const Id = z.string().min(1).max(100)
@@ -71,15 +74,35 @@ export const IPC_INPUTS = {
   'mcp:loadTools': Id,
   'mcp:signIn': Id,
   'mcp:signOut': Id,
+  'search:get': Nothing,
+  /** Null turns it off. */
+  'search:save': SearchInput.nullable(),
+  /** Searches for something, to see whether it works. */
+  'search:test': Nothing,
   'secrets:list': Nothing,
   'secrets:save': SecretInput,
   'secrets:delete': Id,
   'approvals:pending': Nothing,
-  'approvals:decide': z.strictObject({ id: Id, approved: z.boolean(), answer: z.string().max(50_000).optional() }),
+  'approvals:decide': z.strictObject({ id: Id, approved: z.boolean(), answer: z.string().max(50_000).optional(), /** Also stops asking for this from now on. */ always: z.boolean().default(false) }),
+  /** Those of a workspace, newest first. */
+  'chats:list': Id,
+  'chats:events': Id,
+  /** Without a chat, starts one. */
+  'chats:say': z.strictObject({ chatId: Id.nullable(), workspaceId: Id, text: z.string().trim().min(1).max(100_000), model: ModelRef }),
+  'chats:approve': z.strictObject({ chatId: Id, plan: z.number().int().positive() }),
+  'chats:save': z.strictObject({ chatId: Id, draft: z.number().int().positive() }),
+  'chats:stop': Id,
+  'chats:delete': Id,
   'runs:list': Nothing,
   'runs:events': Id,
   'runs:report': z.strictObject({ runId: Id, waitSec: z.number().min(0).max(600).default(0) }),
   'runs:start': z.strictObject({ botId: Id, task: z.string().trim().max(100_000) }),
+  /** Tells a running bot something, or goes on with the conversation of a run that is over. */
+  'runs:say': z.strictObject({ runId: Id, text: z.string().trim().min(1).max(100_000) }),
+  /** Goes on with a workflow run that did not complete, at the step where it ended. */
+  'runs:continue': Id,
+  /** Does one step by itself. `config` may be unsaved. */
+  'runs:tryStep': z.strictObject({ botId: Id, config: BotConfig, step: Step, values: z.record(z.string().max(100), z.string().max(200_000)) }),
   'runs:stop': Id,
   'runs:export': Id,
   'runs:control': z.strictObject({ runId: Id, taken: z.boolean() }),
@@ -163,15 +186,29 @@ export type IpcOutputs = {
   'mcp:loadTools': McpServer
   'mcp:signIn': McpServer
   'mcp:signOut': McpServer
+  'search:get': SearchSettings | null
+  'search:save': SearchSettings | null
+  'search:test': string
   'secrets:list': Secret[]
   'secrets:save': Secret
   'secrets:delete': null
   'approvals:pending': Approval[]
   'approvals:decide': null
+  'chats:list': Chat[]
+  'chats:events': AuditRecord[]
+  'chats:say': Chat
+  'chats:approve': Chat
+  'chats:save': Bot
+  'chats:stop': null
+  'chats:delete': null
   'runs:list': Run[]
   'runs:events': AuditRecord[]
   'runs:report': RunReport
   'runs:start': Run
+  /** The same run, or a new one that goes on with it. */
+  'runs:say': Run
+  'runs:continue': Run
+  'runs:tryStep': Run
   'runs:stop': null
   /** False when the user cancelled. */
   'runs:export': boolean

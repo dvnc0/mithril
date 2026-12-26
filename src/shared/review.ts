@@ -2,6 +2,7 @@ import { DEFAULT_ANSWER_TOKENS } from './model.ts'
 import { handoffTargets, modelsOf, type BotConfig } from './bot.ts'
 import { describeTrigger } from './trigger.ts'
 import type { PolicyChoice } from './policy.ts'
+import { softwareList } from './software.ts'
 
 const RANK: Record<PolicyChoice, number> = { deny: 0, ask: 1, allow: 2 }
 const added = (before: string[], after: string[]) => [...new Set(after)].filter((item) => !before.includes(item))
@@ -27,7 +28,10 @@ const CHECKS: Record<keyof BotConfig, Check> = {
   kind: (before, after) => (before.kind === after.kind ? [] : [`Becomes ${after.kind === 'agent' ? 'an agent that picks its own steps' : 'a workflow'}`]),
   model: newModels,
   routing: () => [],
-  sandbox: (before, after) => (after.sandbox.memoryMb > before.sandbox.memoryMb || after.sandbox.cpus > before.sandbox.cpus || after.sandbox.diskGb > before.sandbox.diskGb ? ['Gets a bigger computer'] : []),
+  sandbox: ({ sandbox: before }, { sandbox: after }) => [
+    ...(after.memoryMb > before.memoryMb || after.cpus > before.cpus || after.diskGb > before.diskGb ? ['Gets a bigger computer'] : []),
+    ...list('Installs new software', added(softwareList(before.software), softwareList(after.software))),
+  ],
   limits: ({ limits: before }, { limits: after }) => {
     const costLimit = (value: number | null) => value ?? Infinity
     const answer = (value: number | null) => value ?? DEFAULT_ANSWER_TOKENS
@@ -49,6 +53,11 @@ const CHECKS: Record<keyof BotConfig, Check> = {
     const opened = before.only.length > 0 && (after.only.length === 0 || added(before.only, after.only).length > 0)
     return [...(opened ? ['May run more commands'] : []), ...list('No longer blocks these commands', added(after.never, before.never))]
   },
+  always: ({ always: before }, { always: after }) => [
+    ...list('No longer asks before these commands', added(before.commands, after.commands)),
+    ...list('No longer asks before using these secrets', added(before.secrets, after.secrets)),
+    ...list('No longer asks before using these connected tools', added(before.tools, after.tools)),
+  ],
   schedule: (before, after) => (same(before.schedule, after.schedule) ? [] : ['Changes when it runs by itself']),
   trigger: (before, after) => (same(before.trigger, after.trigger) ? [] : [after.trigger ? `Starts by itself when ${describeTrigger(after.trigger)}` : 'No longer starts when there is news']),
   // They run only when the user asks, with the access the bot already has.
@@ -70,7 +79,7 @@ function newModels(before: BotConfig, after: BotConfig): string[] {
 function weakenedApprovals(before: BotConfig, after: BotConfig): string[] {
   const deciding = ({ workflow, kind }: BotConfig) => {
     if (kind !== 'workflow' || !workflow) return null
-    const steps = workflow.steps.filter(({ type }) => type === 'approval' || type === 'condition' || type === 'loop').map((step) => canonical({ ...step, position: undefined }))
+    const steps = workflow.steps.filter(({ type }) => type === 'approval' || type === 'condition' || type === 'loop' || type === 'each').map((step) => canonical({ ...step, position: undefined }))
     return { steps: steps.toSorted(), edges: workflow.edges.map(canonical).toSorted() }
   }
   const hasApproval = before.kind === 'workflow' && before.workflow?.steps.some(({ type }) => type === 'approval')

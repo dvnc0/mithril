@@ -1,6 +1,6 @@
 import { useRef, useState } from 'react'
 import { inputFields, type BotConnection, type McpServer } from '../shared/mcp.ts'
-import { codeReference, type Step, type Workflow } from '../shared/workflow.ts'
+import { codeReference, valuesOf, type ResultField, type Step, type Workflow } from '../shared/workflow.ts'
 import type { Provider } from '../shared/provider.ts'
 import { Icon } from './Icon.tsx'
 import { ModelChoice } from './ModelFields.tsx'
@@ -20,7 +20,6 @@ type Props = {
   onDelete: () => void
 }
 
-const OUTPUTS: Partial<Record<Step['type'], string[]>> = { shell: ['output', 'exitCode'], http: ['output', 'status'] }
 /** What the step's own text fields accept. */
 type Style = 'template' | 'plain' | 'code'
 
@@ -44,7 +43,7 @@ export function StepFields({ step, workflow, secrets, servers, connections, botN
   const style: Style = step.type === 'condition' || step.type === 'loop' ? 'plain' : step.type === 'code' ? 'code' : 'template'
   const values = [
     'task',
-    ...workflow.steps.filter(({ id }) => id !== step.id).flatMap(({ id, type }) => (OUTPUTS[type] ?? ['output']).map((value) => `${id}.${value}`)),
+    ...workflow.steps.filter(({ id }) => id !== step.id).flatMap((other) => valuesOf(other, workflow).map((value) => `${other.id}.${value}`)),
     ...(style === 'plain' ? [] : secrets.map((secret) => `secrets.${secret}`)),
   ]
   const insert = (text: string) => {
@@ -109,13 +108,15 @@ function Details({ step, servers, connections, botNames, providers, secrets, onC
               type="checkbox"
               checked={step.model !== undefined}
               onChange={(event) => {
-                const { id, type, prompt, position } = step
-                onChange({ id, type, prompt, ...(position && { position }), ...(event.target.checked && { model: { providerId: providers[0]?.id ?? '', modelId: '' } }) })
+                const next = { ...step }
+                delete next.model
+                onChange({ ...next, ...(event.target.checked && { model: { providerId: providers[0]?.id ?? '', modelId: '' } }) })
               }}
             />
             Use a different model for this step
           </label>
           {step.model && <ModelChoice label="Step model" providers={providers} value={step.model} onChange={(model) => onChange({ ...step, model })} />}
+          <ResultFields fields={step.fields} onChange={(fields) => onChange({ ...step, fields })} />
         </>
       )
     case 'shell':
@@ -264,6 +265,17 @@ function Details({ step, servers, connections, botNames, providers, secrets, onC
           <NumberField label="At most this many times" value={step.maxTimes} step={1} onChange={(maxTimes) => onChange({ ...step, maxTimes })} />
         </>
       )
+    case 'each':
+      return (
+        <>
+          <TextField label="List" rows={3} value={step.items} onChange={(items) => onChange({ ...step, items })} />
+          <NumberField label="At most this many items" value={step.maxItems} step={1} onChange={(maxItems) => onChange({ ...step, maxItems })} />
+          <p className="hint">
+            A JSON list, or text with one item per line. Connect “each item” to the steps to do for every item. They use <code>{`{{${step.id}.item}}`}</code> and return here by themselves. Then “done” goes on,
+            with a list of the results.
+          </p>
+        </>
+      )
     case 'approval':
       return <TextField label="Question for you" rows={4} value={step.message} onChange={(message) => onChange({ ...step, message })} />
     case 'file':
@@ -343,6 +355,34 @@ function Details({ step, servers, connections, botNames, providers, secrets, onC
         </>
       )
   }
+}
+
+function ResultFields({ fields, onChange }: { fields: ResultField[]; onChange: (fields: ResultField[]) => void }) {
+  const change = (index: number, patch: Partial<ResultField>) => onChange(fields.map((field, other) => (other === index ? { ...field, ...patch } : field)))
+  return (
+    <div className="stack-tight" role="group" aria-label="Results">
+      <span className="field-label">Results</span>
+      <p className="hint">Values the agent must hand over, for later steps to use by name.</p>
+      {fields.map(({ name, type, about }, index) => (
+        <div key={index} className="result-field">
+          <input aria-label="Name of the result" placeholder="price" value={name} onChange={(event) => change(index, { name: event.target.value })} />
+          <select aria-label="Kind of value" value={type} onChange={(event) => change(index, { type: event.target.value as ResultField['type'] })}>
+            <option value="text">Text</option>
+            <option value="number">Number</option>
+            <option value="boolean">Yes or no</option>
+            <option value="list">List</option>
+          </select>
+          <button type="button" className="quiet" aria-label={`Remove ${name || 'result'}`} onClick={() => onChange(fields.filter((_, other) => other !== index))}>
+            ×
+          </button>
+          <input aria-label="What it is" placeholder="What it is (optional)" value={about} onChange={(event) => change(index, { about: event.target.value })} />
+        </div>
+      ))}
+      <button type="button" onClick={() => onChange([...fields, { name: '', type: 'text', about: '' }])}>
+        Add a result
+      </button>
+    </div>
+  )
 }
 
 const CODE_EXAMPLE = `const items = JSON.parse(steps.fetch.output)

@@ -489,6 +489,38 @@ Known limits:
 - Schedules and triggers are paused after a restore. An older state would otherwise see everything since then as new.
 - Whoever can give Mithril a backup decides what its bots are and may do, so restore only your own.
 
+### Talking to runs, continuing them, and more for workflows
+
+- **Messages wait in the log** until the next model call, where the gate hands them over. They become messages of the user, never part of a
+  tool's result, so a web page cannot pass its text off as one. An agent that is done asks once more; after that, messages are refused.
+- **A follow-up is a new run** that starts from the stored conversation, with the bot's settings of today. Conversations hold no pictures and no
+  known secrets, are kept for the last 20 runs of a bot, and are not part of the hash chain.
+- **Continuing reopens the same run.** `run.reopened` holds the step and the new settings, so the position still follows from the log alone.
+  Limits count from there. Runs started by a handoff, tests and tried steps cannot be continued.
+- **“Always allow” saves the narrowest rule that covers the request.** Commands are compared as written, whole, and in every part. Anything bash
+  might read differently, substitutions and redirections to files are not offered. The gate reads the list live, but only where the policy says to ask.
+- **Software** is a Docker image on top of the usual one, named after a hash of the package list. It is built outside the bot's limits and with
+  network access, so names are checked strictly, npm install scripts are off and pip takes only wheels. Debian's packages do run their scripts, as root in
+  the build container. Unused images are removed at start and every six hours.
+- **Web search** happens in the main process. The key never reaches a worker, belongs to one service, and redirects are refused.
+- **Summing up** starts at 50,000 tokens, or 60% of what the model takes if that is less. It is a logged model call with the purpose `summary`, which counts
+  towards tokens and cost but not turns. The SDK's own summaries were not used, because they resend raw tool messages, which some providers refuse.
+- **For each** has no end marker: a step in its body without a way on returns to the innermost `each` around it. Nothing outside may lead into a body.
+- **Results of agents** are read from the log of the `give_result` call, not from the text of the answer.
+- **A tried step** runs as a workflow of one step, with examples as its scope. The stored settings leave out the unfinished workflow.
+
+### Build chat
+
+- **The assistant only proposes.** It runs in the same kind of worker process as a bot, but with no container and five tools of its own: propose a
+  plan, propose a bot, read a bot, read its latest run, and list models. Saving is a separate request that only the window can make.
+- **The plan step is enforced by the main process**, not just asked for in the prompt. A new bot is refused until the latest plan is approved. Changes to an
+  existing bot skip it, since the user sees a diff and the same reasons for review as with linked folders.
+- **Drafts are checked like any save**, and the assistant is told what is wrong. What gets saved is read back from the log, so it is what the user saw.
+- **Chats are in the audit log**, with the chat's id in place of a run's. Plans, approvals and drafts are known by the number of their log entry, because
+  some models use tool call ids twice. The `chats` table holds only the assistant's side of the conversation and how much of the log it has heard.
+- **It reads the same guide as other assistants** (`bot guide`), which comes from the README, so there is one text to keep right.
+- **The CLI and MCP server have no chat.** Assistants there use `bot save`.
+
 ## Risks
 
 | Risk | Mitigation |
@@ -500,6 +532,8 @@ Known limits:
 | A connected tool's description or answer can mislead a bot | Calls ask first by default; tools are chosen per bot; other policies still apply |
 | A bot can leak data to a domain it is allowed to use | Narrow allowlists and audit; cannot be fully prevented |
 | Someone who can change a linked folder can change its bots | Added access waits for review; a workspace can review everything |
+| A run's log or a bot's text can mislead the build chat | It cannot save anything; the user reviews access and changes first |
+| An allowed command can run a file the bot changed | Said in the README; commands ask again unless they are exactly the same |
 | Clients that pin certificates or need UDP will fail | Documented; such hosts work only without secret injection, and UDP is unsupported |
 | Strands API changes | Exact pin, and all use confined to `src/worker` |
 

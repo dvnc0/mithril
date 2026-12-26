@@ -45,6 +45,8 @@ export const ModelInfo = z.object({
   tools: z.boolean().nullable(),
   /** Tokens in one answer. */
   maxOutput: z.number().positive().nullable().default(null),
+  /** Tokens in a whole conversation. */
+  context: z.number().positive().nullable().default(null),
 })
 export type ModelInfo = z.infer<typeof ModelInfo>
 
@@ -65,5 +67,10 @@ export function answerLimit(chosen: number | null, baseUrl: string, info: ModelI
   if (!URL.canParse(baseUrl) || new URL(baseUrl).hostname !== 'openrouter.ai') return null
   return Math.min(DEFAULT_ANSWER_TOKENS, info?.maxOutput ?? Infinity)
 }
+
+const CONDENSE_TOKENS = 50_000
+
+/** How long a conversation may get before its older part is summed up. Every call sends all of it, so long ones are slow and dear. */
+export const condenseLimit = (info: ModelInfo | null): number => Math.min(CONDENSE_TOKENS, Math.floor((info?.context ?? Infinity) * 0.6))
 
 export const formatCost = (usd: number) => (usd === 0 ? '$0' : usd < 0.01 ? `$${usd.toFixed(4)}` : `$${usd.toFixed(2)}`)

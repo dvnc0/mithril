@@ -9,6 +9,7 @@ export const STEP_LABELS: Record<StepType, { name: string; about: string }> = {
   mcp: { name: 'Connected tool', about: 'Call a tool from one of your connections' },
   condition: { name: 'Condition', about: 'Go one of two ways' },
   loop: { name: 'Loop', about: 'Go back and repeat until something is true' },
+  each: { name: 'For each', about: 'Do steps for every item of a list' },
   approval: { name: 'Approval', about: 'Ask you before continuing' },
   file: { name: 'File', about: 'Read, write, or save a file' },
   message: { name: 'Message', about: 'Show you a message or result' },
@@ -23,13 +24,13 @@ export const STEP_LABELS: Record<StepType, { name: string; about: string }> = {
 export const STEP_GROUPS: { name: string; types: StepType[] }[] = [
   { name: 'Bots', types: ['agent', 'handoff'] },
   { name: 'Actions', types: ['shell', 'code', 'browser', 'http', 'mcp', 'file'] },
-  { name: 'Flow', types: ['condition', 'loop', 'wait'] },
+  { name: 'Flow', types: ['condition', 'loop', 'each', 'wait'] },
   { name: 'You', types: ['approval', 'question', 'message'] },
   { name: 'Data', types: ['pick', 'memory'] },
 ]
 
 const BLANK: { [T in StepType]: Omit<Extract<Step, { type: T }>, 'id'> } = {
-  agent: { type: 'agent', prompt: '' },
+  agent: { type: 'agent', prompt: '', fields: [] },
   shell: { type: 'shell', command: '', allowFailure: false },
   http: { type: 'http', method: 'GET', url: 'https://', headers: {}, query: {}, body: '', retries: 0, pick: '', allowFailure: false },
   code: { type: 'code', code: '', allowFailure: false },
@@ -37,6 +38,7 @@ const BLANK: { [T in StepType]: Omit<Extract<Step, { type: T }>, 'id'> } = {
   mcp: { type: 'mcp', server: '', tool: '', input: {}, allowFailure: false },
   condition: { type: 'condition', if: '' },
   loop: { type: 'loop', until: '', maxTimes: 5 },
+  each: { type: 'each', items: '', maxItems: 50 },
   approval: { type: 'approval', message: '' },
   file: { type: 'file', action: 'write', path: '', content: '' },
   message: { type: 'message', text: '', notify: false },
@@ -71,7 +73,7 @@ export function layout({ steps, edges }: Workflow): Map<string, Point> {
 }
 
 const freePort = ({ edges }: Workflow, step: Step): Port | undefined =>
-  PORTS[step.type].find((port) => port !== 'again' && !edges.some(({ from, when }) => from === step.id && when === port))
+  PORTS[step.type].find((port) => port !== 'again' && port !== 'error' && !edges.some(({ from, when }) => from === step.id && when === port))
 
 /** Adds a step. Without a position it goes below `after`, or the last step, and is connected to it. */
 export function addStep(workflow: Workflow, type: StepType, position: Point | null, after: string | null): { workflow: Workflow; id: string } {
@@ -142,6 +144,8 @@ export function summary(step: Step): string {
       return `If ${step.if}`
     case 'loop':
       return `Until ${step.until}`
+    case 'each':
+      return `For each of ${step.items}`
     case 'approval':
       return step.message
     case 'file':

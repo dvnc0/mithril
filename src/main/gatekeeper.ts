@@ -1,6 +1,7 @@
 import type { Verdict } from '../egress/proxy.ts'
 import type { BotConfig } from '../shared/bot.ts'
-import { commandProblem, readProblem } from '../shared/commands.ts'
+import type { Always } from '../shared/always.ts'
+import { commandProblem, isStanding, readProblem } from '../shared/commands.ts'
 import type { AuditRecord } from '../shared/events.ts'
 import { matchesHost, normalizeHost } from '../shared/hosts.ts'
 import { isMcpToolId } from '../shared/mcp.ts'
@@ -24,14 +25,21 @@ export class Gatekeeper {
     private readonly config: BotConfig,
     private readonly secretHosts: string[],
     private readonly onRequested: (approval: Approval, record: AuditRecord) => void,
+    /** What needs no approval. Asked for each time, so that it counts at once when the user adds or removes something. */
+    private readonly always: () => Always = () => config.always,
   ) {}
 
-  /** Workflow steps check their own commands, since only they know which part is the user's and which is data. */
-  gate(request: GateRequest, isCheckedStep = false): GateVerdict {
+  /**
+   * Workflow steps check their own commands, since only they know which part is the user's and which is data. They
+   * give the command as `written`, or null for code.
+   */
+  gate(request: GateRequest, written?: string | null): GateVerdict {
+    // Whatever is still pending by then no longer matters.
+    if (request.kind === 'end') return { verdict: 'proceed' }
     if (request.kind === 'model') return { verdict: this.hasPending() ? 'pause' : 'proceed' }
     if (request.name === 'save_artifact') return this.reading(String(field(request.input, 'path'))) ?? { verdict: 'proceed' }
-    if (request.name === 'memory') return { verdict: 'proceed' }
-    if (request.name === 'shell' && !isCheckedStep) {
+    if (request.name === 'memory' || request.name === 'give_result') return { verdict: 'proceed' }
+    if (request.name === 'shell' && written === undefined) {
       const banned = this.command(String(field(request.input, 'command')))
       if (banned) return banned
     }
@@ -40,8 +48,10 @@ export class Gatekeeper {
       const page = this.browserPage(request.input)
       if (page) return page
     }
-    const choice = isToolName(request.name) ? this.config.policy[request.name] : isMcpToolId(request.name) ? this.config.policy['mcp.use'] : 'deny'
-    if (choice === 'allow') return { verdict: 'proceed' }
+    const choice = isToolName(request.name)
+      ? this.config.policy[request.name]
+      : request.name === 'web_search' ? this.config.policy['web.search'] : isMcpToolId(request.name) ? this.config.policy['mcp.use'] : 'deny'
+    if (choice === 'allow' || (choice === 'ask' && this.isStanding(request.name, written === undefined ? String(field(request.input, 'command')) : written))) return { verdict: 'proceed' }
     if (choice === 'deny') return { verdict: 'deny', reason: `This bot is not allowed to use ${request.name}.` }
 
     const { toolUseId, name, input } = request
@@ -54,6 +64,11 @@ export class Gatekeeper {
     if (approval?.status === 'denied') return { verdict: 'deny', reason: 'The user denied this. Do not retry it.' }
     if (!approval) this.request({ kind: 'tool', toolUseId, name, input })
     return { verdict: 'pause' }
+  }
+
+  private isStanding(name: string, command: string | null): boolean {
+    if (name === 'shell') return command !== null && isStanding(this.always().commands, command)
+    return isMcpToolId(name) && this.always().tools.includes(name)
   }
 
   /** Applies the bot's command rules. Null means they have no objection. */
@@ -94,6 +109,7 @@ export class Gatekeeper {
     const choice = this.config.policy['secrets.use']
     if (choice === 'allow') return { allow: true }
     if (choice === 'deny') return { allow: false, reason: `this bot is not allowed to use secrets` }
+    if (this.always().secrets.includes(name)) return { allow: true }
     return this.ask({ kind: 'secret', name, host }, `using ${name} with ${host}`)
   }
 

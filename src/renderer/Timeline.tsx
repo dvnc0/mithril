@@ -4,26 +4,26 @@ import { errorMessage } from '../shared/errors.ts'
 import { formatCost } from '../shared/model.ts'
 import { call } from './api.ts'
 import { describeCall, describeSubject, SOURCE_NAMES } from '../shared/describe.ts'
+import { softwareList } from '../shared/software.ts'
 import { Icon } from './Icon.tsx'
 import { Markdown } from './Markdown.tsx'
 import { STEP_LABELS } from './steps.ts'
 import type { StepType } from '../shared/workflow.ts'
 import { formatDuration, formatSize, OpenRun, StatusBadge } from './ui.tsx'
-
-export type LiveText = { text: string; output: Record<string, string> }
-export const NO_LIVE_TEXT: LiveText = { text: '', output: {} }
+import type { LiveText } from './useLog.ts'
 
 const FILTERS = {
   all: { label: 'Everything', shows: () => true },
   replies: {
     label: 'Replies',
-    shows: ({ type }) => type === 'model.result' || type === 'step.finished' || type === 'artifact.saved' || type === 'test.finished',
+    shows: (event) => (event.type === 'model.result' && event.purpose === 'work') || event.type === 'user.message' || showsResult(event),
   },
   actions: { label: 'Actions', shows: ({ type }) => type === 'tool.call' || type === 'handoff.started' || type === 'secret.used' },
   network: { label: 'Network', shows: ({ type }) => type === 'network.request' },
   decisions: { label: 'Decisions', shows: ({ type }) => type === 'approval.decided' || type === 'user.control' || type === 'run.stop_requested' },
   problems: { label: 'Problems', shows: (event, records) => isProblem(event, records) },
 } satisfies Record<string, { label: string; shows: (event: AuditEvent, records: AuditRecord[]) => boolean }>
+const showsResult = ({ type }: AuditEvent) => type === 'step.finished' || type === 'artifact.saved' || type === 'test.finished'
 type Filter = keyof typeof FILTERS
 
 function isProblem(event: AuditEvent, records: AuditRecord[]): boolean {
@@ -94,7 +94,7 @@ function StepSpan({ step, records, children }: { step: AuditRecord; records: Aud
       <summary>
         <Icon name={event.kind as StepType} /> <strong>{event.stepId}</strong> <span className="hint">{STEP_LABELS[event.kind as StepType]?.name ?? event.kind}</span>
         <span className={failed ? 'error' : 'hint'}>
-          {finish ? `${failed ? 'Failed after ' : ''}${formatDuration(Date.parse(finish.ts) - Date.parse(step.ts))}` : records.some(({ event: other }) => other.type === 'run.finished') ? 'Not finished' : 'In progress'}
+          {finish ? `${failed ? 'Failed after ' : ''}${formatDuration(Date.parse(finish.ts) - Date.parse(step.ts))}` : records.some(({ seq, event: other }) => seq > step.seq && other.type === 'run.finished') ? 'Not finished' : 'In progress'}
         </span>
       </summary>
       <div className="span-body">{children}</div>
@@ -204,6 +204,9 @@ function StepOutcome({ record, records }: { record: AuditRecord; records: AuditR
   if (['question', 'memory', 'wait', 'pick'].includes(kind) && output) return <div className="entry prose">{output}</div>
   if (kind === 'handoff') return <div className="entry"><Markdown text={output} /></div>
   if (event.status === 'success' && kind === 'condition') return <Note record={record}>{output === 'true' ? 'Yes' : 'No'}</Note>
+  if (event.port === 'error') return <Note record={record}>It failed, so the run took the “if it fails” way: {event.values['error']}</Note>
+  if (event.port === 'item') return <Note record={record}>Item {event.values['index']}: {event.values['item']?.slice(0, 200)}</Note>
+  if (event.status === 'success' && kind === 'each') return <Note record={record}>Every item is done</Note>
   if (event.status === 'success' && kind === 'loop') return <Note record={record}>{output}</Note>
   return null
 }
@@ -216,6 +219,24 @@ function Entry({ record, records, live }: { record: AuditRecord; records: AuditR
       return event.task ? <div className="entry task">{event.task}</div> : null
     case 'step.finished':
       return <StepOutcome record={record} records={records} />
+    case 'run.reopened':
+      return <Note record={record}>Continued at {event.stepId}{event.by !== 'user' && ` by ${SOURCE_NAMES[event.by]}`}, with the settings the bot has now</Note>
+    case 'user.message': {
+      const position = records.filter(({ seq, event: other }) => seq <= record.seq && other.type === 'user.message').length
+      const read = records.reduce((sum, { event: other }) => sum + (other.type === 'messages.read' ? other.count : 0), 0)
+      const over = records.some(({ seq, event: other }) => seq > record.seq && other.type === 'run.finished')
+      return (
+        <div className="entry task">
+          {event.text}
+          {event.by !== 'user' && <span className="hint"> (from {SOURCE_NAMES[event.by]})</span>}
+          {position > read && <span className="hint"> {over ? 'The run ended before the bot read this' : 'The bot reads this before its next step'}</span>}
+        </div>
+      )
+    }
+    case 'software.installing':
+      return <Note record={record}>Installing {softwareList(event.software).join(', ')}. This takes a few minutes the first time</Note>
+    case 'messages.read':
+      return null
     case 'handoff.started':
       return (
         <Note record={record}>
@@ -246,6 +267,14 @@ function Entry({ record, records, live }: { record: AuditRecord; records: AuditR
     case 'model.result': {
       const request = records.findLast(({ seq, event: other }) => seq < record.seq && other.type === 'model.call')?.event
       const reason = request?.type === 'model.call' ? request.reason : null
+      if (event.purpose === 'summary') {
+        return (
+          <details className="entry note">
+            <summary>{event.error ? 'Summing up the earlier part failed, so the bot goes on without that' : 'Summed up the earlier part, to keep the conversation short'}</summary>
+            <Markdown text={event.error ?? event.text} />
+          </details>
+        )
+      }
       return (
         <>
           {event.text && <div className="entry"><Markdown text={event.text} /></div>}

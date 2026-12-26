@@ -20,7 +20,7 @@
     "test": "vitest run src",
     "test:sandbox": "vitest run tests/sandbox --testTimeout 30000",
     "test:e2e": "electron-vite build && playwright test",
-    "sandbox:build": "docker build -t mithril-sandbox:5 sandbox-image"
+    "sandbox:build": "docker build -t mithril-sandbox:6 sandbox-image"
   },
   "dependencies": {
     "@modelcontextprotocol/client": "2.6.0",

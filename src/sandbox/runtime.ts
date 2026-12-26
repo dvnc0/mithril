@@ -1,8 +1,12 @@
+import type { Software } from '../shared/software.ts'
+
 export type SandboxSpec = {
   botId: string
   runId: string
   memoryMb: number
   cpus: number
+  /** Has to be installed already. */
+  software: Software
   /** Host directory holding the egress proxy's socket and certificates. */
   egressDir: string
   /** Visible to the bot, so never real secret values. */
@@ -34,6 +38,11 @@ export interface SandboxRuntime {
   problem(): Promise<string | null>
   imageReady(): Promise<boolean>
   buildImage(): Promise<void>
+  hasSoftware(software: Software): Promise<boolean>
+  /** Prepares computers with this software. Takes minutes, and needs the internet. */
+  install(software: Software, signal?: AbortSignal): Promise<void>
+  /** Forgets prepared software that none of these need. */
+  forgetSoftware(needed: Software[]): Promise<void>
   /** Starts the bot's computer and returns its name. The workspace survives between starts. */
   start(spec: SandboxSpec): Promise<string>
   exec(name: string, command: string, options: ExecOptions): Promise<ExecResult>

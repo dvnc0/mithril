@@ -982,3 +982,169 @@ test('see what bots cost, limit it, and go back to a backup', async ({ launch })
     rmSync(folder, { recursive: true, force: true })
   }
 })
+
+test('talk to a bot while it works, stop it asking for one command, and follow up afterwards', async ({ launch }) => {
+  const { page, requests } = await launch([{ command: 'echo one' }, { text: 'The long report.' }, { command: 'echo one' }, { text: 'The short report.' }])
+  await page.getByRole('button', { name: 'Settings', exact: true }).click()
+  await page.getByLabel('Shell commands').selectOption('ask')
+  await page.getByRole('button', { name: 'Save changes' }).click()
+  await expect(page.getByText('Saved', { exact: true })).toBeVisible()
+  await page.getByRole('button', { name: 'Run', exact: true }).click()
+  await page.getByLabel('Task').fill('Write a report')
+  await page.getByRole('button', { name: 'Start run' }).click()
+  await expect(page.getByLabel('Approval needed')).toContainText('echo one', { timeout: 20_000 })
+  await page.getByLabel('Message to the bot').fill('Mention the owls')
+  await page.getByRole('button', { name: 'Send' }).click()
+  await expect(page.getByText('The bot reads this before its next step')).toBeVisible()
+  await page.screenshot({ path: 'test-results/talk.png' })
+  await page.getByRole('button', { name: 'Always allow' }).click()
+  await expect(page.locator('.finish')).toContainText('Completed', { timeout: 20_000 })
+  expect(JSON.stringify(requests[1])).toContain('Mention the owls')
+
+  await page.getByLabel('Follow up on this run').fill('Now make it shorter')
+  await page.getByRole('button', { name: 'Follow up' }).click()
+  await expect(page.getByText('The short report.')).toBeVisible({ timeout: 20_000 })
+  await expect(page.getByLabel('Approval needed')).toHaveCount(0)
+  for (const part of ['Write a report', 'The long report.', 'Now make it shorter']) expect(JSON.stringify(requests[2])).toContain(part)
+  await page.screenshot({ path: 'test-results/follow-up.png' })
+  await page.getByRole('button', { name: 'Goes on from an earlier run' }).click()
+  await expect(page.getByText('The long report.')).toBeVisible()
+  await page.getByRole('button', { name: 'Settings', exact: true }).click()
+  await expect(page.getByLabel(/^Commands/)).toHaveValue('echo one')
+})
+
+test('do steps for each item, take the way for failures, try a step, and continue a run after fixing it', async ({ launch }) => {
+  const { page, dataDir } = await launch([{ text: 'ok' }])
+  const cli = cliIn(dataDir)
+  const flow = (last: string) => JSON.stringify({
+    name: 'Lists', kind: 'workflow', model: { provider: 'Mock', modelId: 'mock-model' },
+    workflow: {
+      steps: [
+        { id: 'all', type: 'each', items: '["ant", "bee"]' },
+        { id: 'check', type: 'shell', command: 'echo "saw {{all.item}}"; test "{{all.item}}" = ant' },
+        { id: 'sorry', type: 'message', text: 'No {{all.item}}: {{check.error}}' },
+        { id: 'last', type: 'shell', command: last },
+      ],
+      edges: [{ from: 'all', to: 'check', when: 'item' }, { from: 'check', to: 'sorry', when: 'error' }, { from: 'all', to: 'last', when: 'done' }],
+    },
+  })
+  await cli('bot', 'save', '--yaml', flow('false'))
+  await page.getByRole('button', { name: 'Lists' }).click()
+  await page.getByRole('button', { name: 'Start run' }).click()
+  await expect(page.locator('.finish')).toContainText('Failed', { timeout: 20_000 })
+  await expect(page.getByText('No bee: the command failed')).toBeVisible()
+  await expect(page.getByText('Item 2: bee')).toBeVisible()
+  await page.screenshot({ path: 'test-results/each.png' })
+
+  await cli('bot', 'save', '--bot', 'Lists', '--yaml', flow('echo "fixed {{all.output}}"'))
+  await page.getByRole('button', { name: 'Continue from the step that ended it' }).click()
+  await expect(page.locator('.finish').last()).toContainText('Completed', { timeout: 20_000 })
+  await expect(page.locator('.tool pre').last()).toContainText('fixed ["saw ant')
+
+  await page.getByRole('button', { name: 'Steps', exact: true }).click()
+  await page.locator('.react-flow__node[data-id=check]').click()
+  const inspector = page.locator('.inspector')
+  await inspector.getByText('Try this step').click()
+  await inspector.getByRole('textbox', { name: 'all.item' }).fill('ant')
+  await inspector.getByRole('button', { name: 'Try it' }).click()
+  await expect(inspector.getByText('It worked.')).toBeVisible({ timeout: 20_000 })
+  await expect(inspector.locator('.try-step')).toContainText('saw ant')
+  await page.screenshot({ path: 'test-results/try-step.png' })
+  const tried = JSON.parse(await cli('bot', 'try-step', 'Lists', 'sorry', '--value', 'all.item=cat', '--value', 'check.error=gone', '--json')) as { values: object }
+  expect(tried.values).toEqual({ output: 'No cat: gone' })
+  expect(await cli('log', 'verify')).toContain('ok: true')
+})
+
+test('set up web search, and let a bot use it after asking', async ({ launch }) => {
+  const seen: string[] = []
+  const site = createServer((request, response) => {
+    seen.push(request.url ?? '')
+    response.end(JSON.stringify({ results: [{ title: 'Owls at night', url: 'https://owl.dev', content: 'They fly quietly' }] }))
+  })
+  await new Promise<void>((resolve) => site.listen(0, '127.0.0.1', resolve))
+  try {
+    const { page, requests } = await launch([{ tool: { name: 'web_search', input: { query: 'quiet owls' } } }, { text: 'Owls are quiet.' }])
+    await page.getByRole('button', { name: 'Connections' }).click()
+    await page.getByLabel('Service').selectOption('searxng')
+    await page.getByLabel('Server address').fill(`http://127.0.0.1:${(site.address() as AddressInfo).port}`)
+    await page.getByRole('button', { name: 'Save and test search' }).click()
+    await expect(page.getByText('Web search works')).toBeVisible()
+    await page.screenshot({ path: 'test-results/search.png' })
+    await page.getByRole('button', { name: 'Tester' }).click()
+    await page.getByLabel('Task').fill('Look up owls')
+    await page.getByRole('button', { name: 'Start run' }).click()
+    await expect(page.getByLabel('Approval needed')).toContainText('Search the web: quiet owls', { timeout: 20_000 })
+    expect(seen).toHaveLength(1)
+    await page.getByRole('button', { name: 'Approve' }).click()
+    await expect(page.getByText('Owls are quiet.')).toBeVisible({ timeout: 20_000 })
+    expect(seen[1]).toContain('quiet+owls')
+    expect(JSON.stringify(requests[1])).toContain('They fly quietly')
+  } finally {
+    site.close()
+  }
+})
+
+test('plan a bot in the chat, approve it, create it, and have it changed', async ({ launch }) => {
+  const yaml = (instructions: string) => `name: Owl digest\nmodel: { provider: Mock, modelId: mock-model }\ninstructions: ${instructions}\nnetwork: { allow: [owl.dev] }\n`
+  const { page, restart, requests } = await launch([
+    { text: 'Which **site** should it read?' },
+    { tool: { name: 'propose_plan', input: { title: 'Owl digest', plan: '1. Open owl.dev\n2. Sum it up' } } },
+    { text: 'Have a look at the plan.' },
+    { tool: { name: 'propose_bot', input: { yaml: `${yaml('Sum up')}secrets: [MISSING]\n` } } },
+    { tool: { name: 'propose_bot', input: { yaml: yaml('Sum up the news about owls') } } },
+    { text: 'Create it, then start a run.' },
+    { tool: { name: 'read_bot', input: { bot: 'Owl digest' } } },
+    { tool: { name: 'propose_bot', input: { bot: 'Owl digest', yaml: `${yaml('Be brief')}policy: { network.newDomain: allow }\n` } } },
+    { text: 'It is briefer now.' },
+  ])
+  const message = page.getByLabel('Message', { exact: true })
+  await page.getByRole('button', { name: 'Build with chat' }).click()
+  await page.screenshot({ path: 'test-results/build-new.png' })
+  await message.fill('I want news about owls')
+  await page.getByRole('button', { name: 'Send' }).click()
+  await expect(page.locator('strong', { hasText: 'site' })).toBeVisible({ timeout: 20_000 })
+  await message.fill('owl.dev')
+  await message.press('Control+Enter')
+  const plan = page.getByLabel('Plan')
+  await expect(plan).toContainText('Open owl.dev', { timeout: 20_000 })
+  await plan.getByRole('button', { name: 'Approve and build' }).click()
+  await expect(plan).toContainText('You approved this plan')
+
+  const draft = page.getByLabel('Draft')
+  await expect(draft).toContainText('New bot: Owl digest', { timeout: 20_000 })
+  await expect(draft).toContainText('owl.dev')
+  await expect(page.getByText('A draft had a problem')).toBeVisible()
+  expect(JSON.stringify(requests[5])).toContain('There is no secret named MISSING')
+  const side = page.locator('aside')
+  await expect(side.getByRole('button', { name: 'Owl digest' })).toHaveCount(0)
+  await expect(page.getByText('Create it, then start a run.')).toBeVisible()
+  await page.screenshot({ path: 'test-results/build-draft.png' })
+  await draft.getByRole('button', { name: 'Edit it first' }).click()
+  await expect(page.getByLabel('Name', { exact: true })).toHaveValue('Owl digest')
+  page.once('dialog', (dialog) => void dialog.accept())
+  await page.getByRole('button', { name: 'Build with chat' }).click()
+  await draft.getByRole('button', { name: 'Create bot' }).click()
+  await expect(draft.getByRole('button', { name: 'Open Owl digest' })).toBeVisible()
+  await expect(side.getByRole('button', { name: 'Owl digest' })).toBeVisible()
+
+  await message.fill('Make it brief')
+  await page.getByRole('button', { name: 'Send' }).click()
+  const change = page.getByLabel('Draft').last()
+  await expect(change).toContainText('Change to Owl digest', { timeout: 20_000 })
+  await expect(change).toContainText('Loosens a rule')
+  await expect(change.locator('.diff-added').first()).toContainText('Be brief')
+  await expect(page.getByText('It is briefer now.')).toBeVisible()
+  await page.screenshot({ path: 'test-results/build-change.png' })
+  await change.getByRole('button', { name: 'Save changes' }).click()
+  await expect(change).toContainText('Saved')
+
+  const again = await restart()
+  await again.getByRole('button', { name: 'Build with chat' }).click()
+  await expect(again.getByText('It is briefer now.')).toBeVisible()
+  await again.getByLabel('Draft').last().getByRole('button', { name: 'Open Owl digest' }).click()
+  await again.getByRole('button', { name: 'Settings' }).click()
+  await expect(again.getByText('Be brief')).toBeVisible()
+  await again.getByRole('button', { name: 'Run history' }).click()
+  await again.getByRole('button', { name: 'Verify log' }).click()
+  await expect(again.getByRole('status')).toContainText('intact')
+})
