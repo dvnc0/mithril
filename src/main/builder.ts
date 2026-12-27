@@ -5,6 +5,7 @@ import { fromShortYaml, toYaml } from '../shared/document.ts'
 import { errorMessage } from '../shared/errors.ts'
 import type { AuditEvent, AuditRecord, RunUpdate, Source } from '../shared/events.ts'
 import { answerLimit, condenseLimit, costOf, formatCost, type ModelInfo, type ModelRef } from '../shared/model.ts'
+import { restoreFiles, shortenFiles } from '../shared/reference.ts'
 import { reportOn } from '../shared/report.ts'
 import { describeSchedule } from '../shared/schedule.ts'
 import { Conversation, FromWorker, type GateRequest, type GateVerdict } from '../shared/worker.ts'
@@ -44,6 +45,7 @@ How you work:
 2. Plan. For a new bot, call propose_plan, then end your turn. Say what the bot does step by step, whether it is an agent or a workflow and why, what starts it, which sites, secrets and connections it uses, what it asks the user before doing, and what the user has to set up first. Keep it short.
 3. Build. Once the user has approved the plan, call propose_bot with the whole bot as YAML. If the check finds a problem, fix it and call it again. Then say in a few sentences how to try the bot.
 To change an existing bot, read it first, then call propose_bot with \`bot\` and the whole changed YAML. Keep everything the user did not ask to change. Small changes need no plan.
+The texts of a bot's reference files are shown to you as “(unchanged)”. Leave that as it is to keep a file. When a bot needs long documentation, ask the user to add it under Reference files in the bot's settings instead of writing it yourself. You can change its \`use\`: \`always\` for what matters in every run, \`lookup\` for long files that are needed now and then.
 
 You cannot save, run or delete bots, or change anything else. The user reviews each draft and saves it with a button.
 
@@ -100,8 +102,9 @@ export class Builder {
     const draft = draftsIn(store.runEvents(chatId)).find((other) => other.seq === seq)
     if (!draft) throw new Error('That draft no longer exists')
     if (draft.savedAs !== null) throw new Error('This draft is already saved')
-    const config = this.read(draft.yaml)
-    const id = draft.bot === null ? undefined : this.find(chat, draft.bot).id
+    const before = draft.bot === null ? null : this.find(chat, draft.bot)
+    const id = before?.id
+    const config = restoreFiles(this.read(draft.yaml), before?.config ?? null)
     await check(id, chat.workspaceId, config)
     return store.transaction(() => {
       // Checking takes a moment, in which another click may have saved it.
@@ -245,12 +248,13 @@ export class Builder {
         return 'The user sees the plan, with a button to approve it. End your turn now.'
       case 'propose_bot': {
         const { yaml, bot } = BUILDER_TOOLS[tool].input.parse(raw)
-        const config = this.read(yaml)
-        await check(bot === undefined ? undefined : this.find(chat, bot).id, chat.workspaceId, config)
+        const before = bot === undefined ? null : this.find(chat, bot)
+        const config = restoreFiles(this.read(yaml), before?.config ?? null)
+        await check(before?.id, chat.workspaceId, config)
         return 'The draft is valid. The user sees it, with a button to save it. It is not saved yet.'
       }
       case 'read_bot':
-        return toYaml(this.find(chat, BUILDER_TOOLS[tool].input.parse(raw).bot).config, store.listProviders())
+        return toYaml(shortenFiles(this.find(chat, BUILDER_TOOLS[tool].input.parse(raw).bot).config), store.listProviders())
       case 'read_last_run':
         return this.lastRun(this.find(chat, BUILDER_TOOLS[tool].input.parse(raw).bot))
       case 'list_models': {

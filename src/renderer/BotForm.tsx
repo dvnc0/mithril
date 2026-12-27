@@ -3,16 +3,23 @@ import type { Bot, BotConfig } from '../shared/bot.ts'
 import type { BotConnection, McpServer } from '../shared/mcp.ts'
 import type { PolicyChoice } from '../shared/policy.ts'
 import type { Provider } from '../shared/provider.ts'
+import type { ReferenceFile } from '../shared/reference.ts'
 import type { Secret } from '../shared/secret.ts'
 import { hasSoftware } from '../shared/software.ts'
 import { ModelChoice, RoutingFields } from './ModelFields.tsx'
+import { ReferenceFields } from './ReferenceFields.tsx'
 import { ScheduleFields } from './ScheduleFields.tsx'
 import { TriggerFields } from './TriggerFields.tsx'
 import { Field, NumberField } from './ui.tsx'
 
-type Props = { config: BotConfig; providers: Provider[]; secrets: Secret[]; servers: McpServer[]; saved: Bot | null; onChange: (config: BotConfig) => void }
+type Props = {
+  config: BotConfig; providers: Provider[]; secrets: Secret[]; servers: McpServer[]; saved: Bot | null
+  onChange: (config: BotConfig) => void
+  /** Takes an edit, because other settings can change while a file is being read. */
+  onFiles: (edit: (files: ReferenceFile[]) => ReferenceFile[]) => void
+}
 
-export function BotForm({ config, providers, secrets, servers, saved, onChange }: Props) {
+export function BotForm({ config, providers, secrets, servers, saved, onChange, onFiles }: Props) {
   const update = (patch: Partial<BotConfig>) => onChange({ ...config, ...patch })
   const setPolicy = (patch: Partial<BotConfig['policy']>) => update({ policy: { ...config.policy, ...patch } })
   const setLimit = (patch: Partial<BotConfig['limits']>) => update({ limits: { ...config.limits, ...patch } })
@@ -49,6 +56,7 @@ export function BotForm({ config, providers, secrets, servers, saved, onChange }
       >
         <textarea rows={7} value={config.instructions} onChange={(event) => update({ instructions: event.target.value })} />
       </Field>
+      <ReferenceFields config={config} onChange={onFiles} />
       <ModelChoice value={config.model} providers={providers} onChange={(model) => update({ model })} />
       <RoutingFields config={config} providers={providers} onChange={(routing) => update({ routing })} />
       <fieldset className="card">

@@ -105,6 +105,12 @@ export function BotAccess({ config }: { config: BotConfig }) {
           <dd>{softwareList(config.sandbox.software).join(', ')}</dd>
         </>
       )}
+      {config.files.length > 0 && (
+        <>
+          <dt>Reference files it reads</dt>
+          <dd>{config.files.map(({ name, use }) => (use === 'lookup' ? `${name} (when needed)` : name)).join(', ')}</dd>
+        </>
+      )}
       {commands.never.length > 0 && (
         <>
           <dt>Commands it may not run</dt>

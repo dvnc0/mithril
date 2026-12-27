@@ -206,3 +206,27 @@ test('the guide describes every kind of step and the command rules', async () =>
   for (const word of ['"const":"handoff"', '"const":"browser"', '"only"', '"never"', '## Workflow steps', '## Bot settings', '## Bots as YAML']) expect(out).toContain(word)
   expect(readFileSync(join(import.meta.dirname, '../../README.md'), 'utf8')).toContain('mithril mcp')
 })
+
+test('gives a bot reference files, keeps them when it is changed, and takes them away', async () => {
+  const docs = join(dir, 'api.md')
+  writeFileSync(docs, 'GET /owls\n')
+  await cli(['bot', 'save', '--yaml', BOT])
+  expect(await cli(['bot', 'add-files', 'Git helper', '--files', docs])).toMatchObject({ code: 0, out: expect.stringContaining('api.md') as string })
+  const files = () => store.listBots()[0]?.config.files
+  expect(files()).toEqual([{ name: 'api.md', use: 'always', text: 'GET /owls\n' }])
+  expect((await cli(['bot', 'get', 'Git helper'])).out).toContain('GET /owls')
+  const { out } = await cli(['bot', 'get', 'Git helper', '--short-files'])
+  expect(out).not.toContain('GET /owls')
+  expect(await cli(['bot', 'save', '--yaml', out.replace('Be brief', 'Be kind'), '--bot', 'Git helper'])).toMatchObject({ code: 0 })
+  expect(store.listBots()[0]?.config.instructions).toBe('Be kind')
+  expect(files()).toEqual([{ name: 'api.md', use: 'always', text: 'GET /owls\n' }])
+  await cli(['bot', 'add-files', 'Git helper', '--files', docs, '--use', 'lookup'])
+  expect(files()?.[0]?.use).toBe('lookup')
+  // A newer version is used like the one before.
+  writeFileSync(docs, 'GET /mice\n')
+  await cli(['bot', 'add-files', 'Git helper', '--files', docs])
+  expect(files()).toEqual([{ name: 'api.md', use: 'lookup', text: 'GET /mice\n' }])
+  expect(await cli(['bot', 'remove-file', 'Git helper', 'nope.md'])).toMatchObject({ code: 1, err: expect.stringContaining('no reference file') as string })
+  expect(await cli(['bot', 'remove-file', 'Git helper', 'api.md'])).toMatchObject({ code: 0 })
+  expect(files()).toEqual([])
+})

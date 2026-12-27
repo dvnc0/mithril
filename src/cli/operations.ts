@@ -8,6 +8,7 @@ import { diffLines } from '../shared/diff.ts'
 import { needsUser, type Workspace } from '../shared/workspace.ts'
 import { NOTICE_KINDS, NoticeKind, type NoticeSettings } from '../shared/notice.ts'
 import type { Provider } from '../shared/provider.ts'
+import { addFiles, FileUse, readReference, restoreFiles, shortenFiles } from '../shared/reference.ts'
 import { SearchService } from '../shared/search.ts'
 import { isOver, withFiles, type RunReport } from '../shared/report.ts'
 import { ROOT, startApp, type Client } from './client.ts'
@@ -211,9 +212,13 @@ export const OPERATIONS: Operation[] = [
       openRun: runs.find((run) => run.botId === id && !isOver(run))?.id ?? null,
     }))
   }),
-  operation('bot get', 'Shows a bot as YAML, ready to change and save again.', 'read', { bot: BotRef, workspace: OF_BOT }, ['bot'], async (client, { bot, workspace }) =>
-    toYaml((await findBot(client, bot, workspace)).config, await client.call('providers:list')),
-  ),
+  operation('bot get', 'Shows a bot as YAML, ready to change and save again.', 'read', {
+    bot: BotRef, workspace: OF_BOT,
+    shortFiles: z.boolean().default(false).describe('Show the texts of its reference files as “(unchanged)”. They can be long, and `bot save` with `bot` keeps them if you leave that as it is'),
+  }, ['bot'], async (client, { bot, workspace, shortFiles }) => {
+    const { config } = await findBot(client, bot, workspace)
+    return toYaml(shortFiles ? shortenFiles(config) : config, await client.call('providers:list'))
+  }),
   operation('bot check-trigger', 'Shows what a bot’s trigger finds right now, without starting the bot. Use it to see whether the trigger works.', 'read', { bot: BotRef, workspace: OF_BOT }, ['bot'], async (client, { bot, workspace }) =>
     client.call('triggers:look', (await findBot(client, bot, workspace)).id)),
   operation(
@@ -230,11 +235,28 @@ export const OPERATIONS: Operation[] = [
     async (client, { file, yaml, bot, workspace }) => {
       if ((file === undefined) === (yaml === undefined)) throw new Error('Give either a file or the YAML itself')
       const [providers, existing] = await Promise.all([client.call('providers:list'), bot === undefined ? null : findBot(client, bot, workspace)])
-      const config = readBot(yaml ?? readFileSync(file ?? '', 'utf8'), providers)
+      const config = restoreFiles(readBot(yaml ?? readFileSync(file ?? '', 'utf8'), providers), existing?.config ?? null)
       const saved = await client.call('bots:save', { ...(existing ? { id: existing.id } : { workspaceId: await homeFor(client, workspace) }), config })
       return { id: saved.id, name: saved.config.name, result: existing ? 'Saved' : 'Created' }
     },
   ),
+  operation('bot add-files', 'Gives a bot text files to know, such as API docs. They become part of the bot. A file with the same name is replaced.', 'write', {
+    bot: BotRef, files: z.array(z.string()).min(1).describe('Paths of text files on this computer'), workspace: OF_BOT,
+    use: FileUse.optional().describe('always sends them with every model call, which suits short files that matter every time. lookup puts them on the bot’s computer, where it searches them when needed. Left out: as before for a file that is replaced, and always for a new one'),
+  }, ['bot'], async (client, { bot, files, workspace, use }) => {
+    const { id, config } = await findBot(client, bot, workspace)
+    const added = files.map((path) => readReference(basename(path), readFileSync(path)))
+    const saved = await client.call('bots:save', { id, config: { ...config, files: addFiles(config.files, added, (known) => use ?? known?.use ?? 'always') } })
+    return { bot: saved.config.name, files: saved.config.files.map((file) => ({ name: file.name, use: file.use })) }
+  }),
+  operation('bot remove-file', 'Takes a reference file away from a bot.', 'write', {
+    bot: BotRef, file: z.string().describe('Its name'), workspace: OF_BOT,
+  }, ['bot', 'file'], async (client, { bot, file, workspace }) => {
+    const { id, config } = await findBot(client, bot, workspace)
+    if (!config.files.some(({ name }) => name === file)) throw new Error(`${config.name} has no reference file called ${file}`)
+    await client.call('bots:save', { id, config: { ...config, files: config.files.filter(({ name }) => name !== file) } })
+    return `Removed ${file}`
+  }),
   operation(
     'bot test',
     'Runs the tests of a bot and says how they went. A test is an example task with what should come of it, kept under `tests` in the bot’s YAML. Tests really do their tasks, on an empty computer: they use the bot’s models, secrets and connections. Use this after changing a bot.',

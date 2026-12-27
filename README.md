@@ -197,6 +197,24 @@ Commands that write to a file, use `$(...)` or are hard to read can only be appr
 mouse and keyboard, and approval steps. What you block stays blocked. Allowing a command that runs a file, such as `npm test`,
 allows whatever the bot puts in that file.
 
+**Reference files.** Texts for the bot to know, such as API docs. Add files in Settings, or with
+`mithril bot add-files "My bot" --files docs/api.md --use lookup`. They are part of the bot, so its YAML, its history and backups include
+them. For each file, choose how the bot uses it:
+
+| | Always included (`always`) | Looked up when needed (`lookup`) |
+|---|---|---|
+| How it works | Every model call sends the whole text | The file is in `/reference` on the bot's computer, where the bot searches it |
+| Good for | Short files that matter in every run | Long files, or ones needed now and then |
+| Costs tokens | In every call, also towards the limits per run | Only for the parts the bot reads |
+| Limit | 200,000 characters together, about 50,000 tokens, and half of what the model can read | 1,000,000 characters, together with the other files |
+
+- Only text works: Markdown, plain text, JSON, YAML, code and so on. Convert PDFs first.
+- Looking things up needs shell commands. If they ask first, so does each search. If only certain commands are allowed, include some like
+  `grep`, `sed` and `cat`. Shell and TypeScript steps of a workflow can read `/reference` too.
+- The bot cannot change these files, and gets them anew in each run.
+- The log keeps the texts. Do not put passwords or keys in them; use [Secrets](#secrets).
+- To give a bot a file for one task only, attach it to the run instead.
+
 **Computer.** Memory (2048 MB at first), CPUs (2) and disk (20 GB). Disk use is measured once a minute, and a run stops when it is over.
 
 **Software.** Packages from Debian, Python (pip) and Node (npm) that the bot's computer comes with, such as `ffmpeg`, `pandas` or
@@ -452,7 +470,8 @@ workflow:
     - { from: sum-up, to: show }
 ```
 
-`provider` is the name of a provider in your copy of Mithril.
+`provider` is the name of a provider in your copy of Mithril. Reference files go under `files`, each with a `name`, its `text`, and `use: lookup` if the bot
+should look it up when needed.
 
 ## Bots in a git repository
 
@@ -484,7 +503,7 @@ Only `.yaml` and `.yml` files directly in the folder count, and links are refuse
 - Each bot runs in a locked-down Docker container with no direct network. Its traffic goes through Mithril, which checks
   every site and blocks your local network.
 - The AI loop, your keys and the log stay outside the container.
-- Your files are never shared with a bot, apart from those you attach.
+- Your files are never shared with a bot, apart from those you attach or add as reference files.
 - Known secret values are removed from logs and from what the AI sees.
 
 Some risks remain. A web page or a tool's answer can mislead a bot, and a bot can send what it knows to any site it is

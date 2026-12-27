@@ -502,6 +502,13 @@ Known limits:
 - **Software** is a Docker image on top of the usual one, named after a hash of the package list. It is built outside the bot's limits and with
   network access, so names are checked strictly, npm install scripts are off and pip takes only wheels. Debian's packages do run their scripts, as root in
   the build container. Unused images are removed at start and every six hours.
+- **Reference files are part of the bot's settings**, as text, not links to files on the user's computer. That way history, linked folders, export and
+  tests all cover them. Those that are always included go into the system prompt after the instructions, and the length at which a conversation is
+  summed up grows by their size. The others are written to the run's private folder on the host and mounted read-only at `/reference`, so a misled
+  bot cannot change what later runs read. The prompt only lists them. Assistants that change a bot see `(unchanged)` in place of the texts, which is
+  filled in again before the check, the diff and the save.
+- **The log keeps each reference text once**, in the table `texts`, and its entries name it by SHA-256. The chain covers the hash, and checking the log
+  also checks the texts. Reading an entry puts them back, so everything else sees whole settings.
 - **Web search** happens in the main process. The key never reaches a worker, belongs to one service, and redirects are refused.
 - **Summing up** starts at 50,000 tokens, or 60% of what the model takes if that is less. It is a logged model call with the purpose `summary`, which counts
   towards tokens and cost but not turns. The SDK's own summaries were not used, because they resend raw tool messages, which some providers refuse.

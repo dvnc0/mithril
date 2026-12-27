@@ -5,7 +5,7 @@ import { defaultBot, type Bot, type BotConfig } from '../shared/bot.ts'
 import { DEFAULT_POLICY } from '../shared/policy.ts'
 import type { Run } from '../shared/events.ts'
 import type { ToWorker } from '../shared/worker.ts'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { BlobStore } from './blobs.ts'
@@ -30,9 +30,11 @@ let blocked: string | null
 let overspent: string | null
 let policy: EgressPolicy
 let manager: () => RunManager
+let egressRoot: string
 
 beforeEach(() => {
   store = new Store(':memory:')
+  egressRoot = '/nowhere'
   blobDir = mkdtempSync(join(tmpdir(), 'mithril-blobs-'))
   const provider = store.saveProvider(undefined, { name: 'P', baseUrl: 'https://x.test', api: 'chat', keyEnc: new Uint8Array([1]) })
   bot = store.saveBot(undefined, { ...defaultBot(provider.id), name: 'Bot', model: { providerId: provider.id, modelId: 'm' } })
@@ -81,7 +83,7 @@ beforeEach(() => {
         policy = options.policy
         return { close: async () => {} } as EgressProxy
       },
-      egressRoot: '/nowhere',
+      egressRoot,
       blocked: () => blocked,
       overspent: () => overspent,
       publish: (update) => published.push(JSON.stringify(update)),
@@ -565,4 +567,26 @@ test('software is installed before the computer starts, and stopping gives it up
   sandbox.install = async () => Promise.reject(new Error('Unable to locate package ffmpeg'))
   const failing = runs.start(bot, 'task')
   await vi.waitFor(() => expect(store.getRun(failing.id)).toMatchObject({ status: 'failed', reason: 'Unable to locate package ffmpeg' }))
+})
+
+test('an agent gets the reference files of its bot, and more room for its conversation', async () => {
+  bot = store.saveBot(bot.id, { ...bot.config, instructions: 'Be brief', files: [{ name: 'api.md', use: 'always', text: `GET /owls${' '.repeat(4000)}.` }] })
+  await started()
+  const start = sent[0]
+  if (start?.type !== 'start') throw new Error('Not started')
+  expect(start.instructions).toMatch(/^Be brief\n[^]*<file name="api.md">\nGET \/owls/)
+  expect(start.models.candidates[0]?.condenseAt).toBeGreaterThan(51_000)
+})
+
+test('files to look up are placed on the computer, and the others are not', async () => {
+  egressRoot = join(blobDir, 'runs')
+  runs = manager()
+  bot = store.saveBot(bot.id, { ...bot.config, files: [{ name: 'big.md', use: 'lookup', text: 'GET /owls' }, { name: 'small.md', use: 'always', text: 'GET /mice' }] })
+  const run = await started()
+  const referenceDir = join(egressRoot, run.id, 'reference')
+  expect(sandbox.start).toHaveBeenCalledWith(expect.objectContaining({ referenceDir }))
+  expect(readdirSync(referenceDir)).toEqual(['big.md'])
+  expect(readFileSync(join(referenceDir, 'big.md'), 'utf8')).toBe('GET /owls')
+  const start = sent[0]
+  expect(start?.type === 'start' && start.instructions).toMatch(/GET \/mice[^]*"\/reference\/big.md"/)
 })

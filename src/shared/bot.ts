@@ -5,6 +5,7 @@ import { HostPattern } from './hosts.ts'
 import { costOf, ModelRef, NO_ROUTING, Routing, type ModelInfo } from './model.ts'
 import { BotConnection } from './mcp.ts'
 import { DEFAULT_POLICY, Policy } from './policy.ts'
+import { referenceProblem, ReferenceFiles, referenceTokens } from './reference.ts'
 import { Schedule } from './schedule.ts'
 import { SecretName } from './secret.ts'
 import { NO_SOFTWARE, Software } from './software.ts'
@@ -53,6 +54,8 @@ export const BotConfig = z
   trigger: Trigger.nullable().default(null),
   /** Example tasks to try after a change. */
   tests: z.array(BotTest).max(50).default([]),
+  /** Texts for its agents, which every call includes or which are on its computer. */
+  files: ReferenceFiles.default([]),
   // Kept while the bot is an agent, so switching back and forth loses nothing.
   workflow: Workflow.optional(),
 })
@@ -66,6 +69,11 @@ export const BotConfig = z
     if (config.trigger) {
       const problem = config.kind === 'agent' && !config.trigger.task.trim() ? 'Say what the bot should do when its trigger starts it' : triggerProblem(config.trigger, config)
       if (problem) context.addIssue({ code: 'custom', path: ['trigger'], message: problem })
+    }
+    const fileProblem = referenceProblem(config.files)
+    if (fileProblem) context.addIssue({ code: 'custom', path: ['files'], message: fileProblem })
+    if (config.policy.shell === 'deny' && config.files.some(({ use }) => use === 'lookup')) {
+      context.addIssue({ code: 'custom', path: ['files'], message: 'Looking things up in reference files needs shell commands, which are blocked for this bot. Allow them, or always include the files' })
     }
     const names = config.tests.map(({ name }) => name)
     const twice = names.find((name, index) => names.indexOf(name) !== index)
@@ -103,10 +111,16 @@ export function modelProblems(config: BotConfig, infoOf: (model: ModelRef) => Mo
   const working = modelsOf(config).filter((model) => strategy !== 'classifier' || model !== classifier)
   // With image routing, only the second model has to understand screenshots.
   const seeing = strategy === 'images' ? working.filter((model) => model !== config.model).slice(0, 1) : working
+  const tokens = referenceTokens(config.files)
   const usesScreen = config.policy.computer !== 'deny' || strategy === 'images'
   return [
     ...working.filter((model) => infoOf(model)?.tools === false).map(({ modelId }) => `${modelId} cannot use tools, which bots need`),
     ...(usesScreen ? seeing : []).filter((model) => infoOf(model)?.vision === false).map(({ modelId }) => `${modelId} cannot read images, which mouse and keyboard control needs`),
+    // The rest is for the instructions, the tools and the work itself.
+    ...working.flatMap((model) => {
+      const context = infoOf(model)?.context ?? Infinity
+      return tokens > context / 2 ? [`The reference files are too long for ${model.modelId}: about ${tokens.toLocaleString('en')} tokens, and they may fill at most half of the ${context.toLocaleString('en')} it can read`] : []
+    }),
     ...(config.limits.maxCostUsd === null ? [] : modelsOf(config))
       .filter((model) => costOf({ inputTokens: 1, outputTokens: 1 }, infoOf(model)) === null)
       .map(({ modelId }) => `Set a price for ${modelId} to use a cost limit`),
@@ -178,4 +192,5 @@ export const defaultBot = (providerId = ''): BotConfig => ({
   schedule: null,
   trigger: null,
   tests: [],
+  files: [],
 })

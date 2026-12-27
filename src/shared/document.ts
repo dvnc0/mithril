@@ -4,10 +4,12 @@ import { BotConfig, defaultBot } from './bot.ts'
 import type { Provider } from './provider.ts'
 import { canonical } from './review.ts'
 
-const MAX_DOCUMENT = 1_000_000
+/** Room for all reference files, which indenting and escaping make longer. */
+const MAX_DOCUMENT = 5_000_000
 /** A bot as YAML. Providers appear by name, since their ids mean nothing on another computer. */
-export function toYaml(config: BotConfig, providers: Provider[]): string {
-  const named = mapProviders(config, 'providerId', 'provider', (id) => providers.find((provider) => provider.id === id)?.name ?? '')
+export function toYaml({ files, ...config }: BotConfig, providers: Provider[]): string {
+  // Last, since their texts are long and would hide the rest.
+  const named = mapProviders({ ...config, files }, 'providerId', 'provider', (id) => providers.find((provider) => provider.id === id)?.name ?? '')
   return stringify(named, { lineWidth: 0 })
 }
 

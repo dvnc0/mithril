@@ -267,7 +267,7 @@ function EditorTabs({ tab, draft, onDraft, dirty, onDiscard, bot, workspace, wor
       {imported && !bot && (
         <ImportReview config={draft} missingProvider={imported.missingProvider} secretNames={secrets.map(({ name }) => name)} botNames={botNames} serverNames={servers.map(({ name }) => name)} />
       )}
-      {tab === 'settings' && <BotForm saved={bot} config={draft} providers={providers} secrets={secrets} servers={servers} onChange={change} />}
+      {tab === 'settings' && <BotForm saved={bot} config={draft} providers={providers} secrets={secrets} servers={servers} onChange={change} onFiles={(edit) => change((current) => ({ ...current, files: edit(current.files) }))} />}
       {tab === 'steps' && (
         <Canvas
           config={draft}

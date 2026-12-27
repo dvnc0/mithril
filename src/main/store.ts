@@ -60,6 +60,7 @@ const SCHEMA = `
   CREATE TABLE IF NOT EXISTS audit (
     seq INTEGER PRIMARY KEY, run_id TEXT, ts TEXT NOT NULL, event TEXT NOT NULL, hash TEXT NOT NULL
   ) STRICT;
+  CREATE TABLE IF NOT EXISTS texts (hash TEXT PRIMARY KEY, text TEXT NOT NULL) STRICT;
   CREATE INDEX IF NOT EXISTS audit_run ON audit (run_id, seq);
   CREATE INDEX IF NOT EXISTS audit_costs ON audit (ts) WHERE event ->> 'type' = 'model.result';
   CREATE TABLE IF NOT EXISTS audit_head (
@@ -69,6 +70,10 @@ const SCHEMA = `
   CREATE TRIGGER IF NOT EXISTS audit_no_update BEFORE UPDATE ON audit
     BEGIN SELECT RAISE(ABORT, 'audit log is append-only'); END;
   CREATE TRIGGER IF NOT EXISTS audit_no_delete BEFORE DELETE ON audit
+    BEGIN SELECT RAISE(ABORT, 'audit log is append-only'); END;
+  CREATE TRIGGER IF NOT EXISTS texts_no_update BEFORE UPDATE ON texts
+    BEGIN SELECT RAISE(ABORT, 'audit log is append-only'); END;
+  CREATE TRIGGER IF NOT EXISTS texts_no_delete BEFORE DELETE ON texts
     BEGIN SELECT RAISE(ABORT, 'audit log is append-only'); END;
 `
 
@@ -205,7 +210,7 @@ export class Store {
       .prepare("SELECT seq, ts, event FROM audit WHERE run_id IS NULL AND event ->> 'entity' = 'bot' AND event ->> 'entityId' = ? AND event ->> 'action' IN ('created', 'updated') ORDER BY seq DESC LIMIT ?")
       .all(id, MAX_VERSIONS * 2)
     const versions = rows.flatMap((row): BotVersion[] => {
-      const event = AuditEvent.parse(JSON.parse(String(row['event'])))
+      const event = this.readEvent(row['event'])
       const config = event.type === 'config.changed' ? BotConfig.safeParse(event.detail) : null
       if (event.type !== 'config.changed' || !config?.success) return []
       return [{ seq: Number(row['seq']), savedAt: String(row['ts']), from: event.from ?? null, config: config.data }]
@@ -553,7 +558,7 @@ export class Store {
       )
       .all(botId)
       .flatMap((row) => {
-        const event = row['started'] === null ? null : AuditEvent.parse(JSON.parse(String(row['started'])))
+        const event = row['started'] === null ? null : this.readEvent(row['started'])
         return event?.type === 'run.started' ? [{ run: toRun(row), config: event.config }] : []
       })
   }
@@ -658,14 +663,32 @@ export class Store {
     const head = this.head()
     const seq = head.seq + 1
     const ts = new Date().toISOString()
-    const json = JSON.stringify(event)
+    const texts = new Map<string, string>()
+    const json = JSON.stringify(mapFiles(event, ({ text, ...file }) => {
+      if (typeof text !== 'string') return { ...file, text }
+      const textHash = sha256(text)
+      texts.set(textHash, text)
+      return { ...file, textHash }
+    }))
     const hash = chainHash(head.hash, seq, runId, ts, json)
     const write = () => {
+      for (const [textHash, text] of texts) this.db.prepare('INSERT OR IGNORE INTO texts VALUES (?, ?)').run(textHash, text)
       this.db.prepare('INSERT INTO audit VALUES (?, ?, ?, ?, ?)').run(seq, runId, ts, json, hash)
       this.db.prepare('UPDATE audit_head SET seq = ?, hash = ? WHERE id = 1').run(seq, hash)
     }
     this.transaction(write)
     return { seq, runId, ts, event }
+  }
+
+  /** Puts back the texts that `append` keeps apart. */
+  private readEvent(json: unknown): AuditEvent {
+    return AuditEvent.parse(mapFiles(JSON.parse(String(json)), ({ textHash, ...file }) =>
+      typeof textHash === 'string' ? { ...file, text: this.textOf(textHash) ?? '(This text is missing from the log)' } : file))
+  }
+
+  private textOf(hash: string): string | null {
+    const row = this.db.prepare('SELECT text FROM texts WHERE hash = ?').get(hash)
+    return row ? String(row['text']) : null
   }
 
   /** Dollars for the model calls in a period, as far as their prices were known. */
@@ -727,19 +750,33 @@ export class Store {
         seq: Number(row['seq']),
         runId,
         ts: String(row['ts']),
-        event: AuditEvent.parse(JSON.parse(String(row['event']))),
+        event: this.readEvent(row['event']),
       }))
   }
 
   verify(): VerifyResult {
     let previous = ''
     let expected = 1
+    const intact = new Set<string>()
     for (const row of this.db.prepare('SELECT * FROM audit ORDER BY seq').iterate()) {
       const seq = Number(row['seq'])
       if (seq !== expected) return { ok: false, seq: expected, problem: 'This entry is missing' }
       const runId = row['run_id'] === null ? null : String(row['run_id'])
       const hash = chainHash(previous, seq, runId, String(row['ts']), String(row['event']))
       if (hash !== row['hash']) return { ok: false, seq, problem: 'This entry was changed after it was written' }
+      const texts = new Set<string>()
+      if (String(row['event']).includes('"textHash"')) {
+        mapFiles(JSON.parse(String(row['event'])), (file) => {
+          if (typeof file['textHash'] === 'string') texts.add(file['textHash'])
+          return file
+        })
+      }
+      for (const textHash of texts) {
+        if (intact.has(textHash)) continue
+        const text = this.textOf(textHash)
+        if (text === null || sha256(text) !== textHash) return { ok: false, seq, problem: 'A reference file of this entry was changed or removed' }
+        intact.add(textHash)
+      }
       previous = hash
       expected += 1
     }
@@ -755,6 +792,21 @@ export class Store {
     if (!row) throw new Error('Audit log head is missing')
     return { seq: Number(row['seq']), hash: String(row['hash']) }
   }
+}
+
+const sha256 = (text: string) => createHash('sha256').update(text).digest('hex')
+const isGroup = (value: unknown): value is Row => typeof value === 'object' && value !== null && !Array.isArray(value)
+
+/**
+ * Changes the reference files in the settings that an event holds. Their texts are long and the same in run after run, so the
+ * log keeps each text once and names it by its hash, which the chain covers.
+ */
+function mapFiles(event: unknown, change: (file: Row) => Row): unknown {
+  if (!isGroup(event)) return event
+  const key = event['type'] === 'run.started' || event['type'] === 'run.reopened' ? 'config' : event['type'] === 'config.changed' && event['entity'] === 'bot' ? 'detail' : null
+  const config = key && event[key]
+  if (!key || !isGroup(config) || !Array.isArray(config['files'])) return event
+  return { ...event, [key]: { ...config, files: config['files'].map((file: unknown) => (isGroup(file) ? change(file) : file)) } }
 }
 
 function chainHash(previous: string, seq: number, runId: string | null, ts: string, event: string): string {
