@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto'
+import { chmod, mkdir, writeFile } from 'node:fs/promises'
 import { basename, join } from 'node:path'
 import { EgressProxy, type EgressPolicy } from '../egress/proxy.ts'
 import { withPlaceholders, type GrantedSecret } from '../egress/secrets.ts'
@@ -19,6 +20,7 @@ import { hasSoftware } from '../shared/software.ts'
 import { type ResultField, type Workflow } from '../shared/workflow.ts'
 import { Conversation, FromWorker, PausedState, type GateVerdict, type HostRequest, type ToWorker, type WorkerModel, type WorkerStart } from '../shared/worker.ts'
 import type { BlobStore } from './blobs.ts'
+import { referenceTokens, withReference, type ReferenceFile } from '../shared/reference.ts'
 import { writeBriefing } from './briefing.ts'
 import { Gatekeeper } from './gatekeeper.ts'
 import { redactDeep, redactText } from './redact.ts'
@@ -760,7 +762,7 @@ export class RunManager {
       type: 'start',
       container,
       task,
-      instructions: config.instructions,
+      instructions: withReference(config.instructions, config.files),
       briefing: writeBriefing(config, active.secrets, store.runApprovals(run.id), active.newComputer, store.listMemories(this.homeOf(run)).map(({ key }) => key)),
       models: this.workerModels(active, only),
       limits: { maxTurns: remaining.turns, maxTokens: remaining.tokens },
@@ -793,7 +795,7 @@ export class RunManager {
       const info = this.deps.store.modelInfo({ providerId, modelId })
       return {
         baseUrl: provider.baseUrl, api: provider.api, apiKey: apiKeys.get(providerId) ?? null, modelId, use,
-        maxAnswer: answerLimit(config.limits.maxAnswerTokens, provider.baseUrl, info), condenseAt: condenseLimit(info),
+        maxAnswer: answerLimit(config.limits.maxAnswerTokens, provider.baseUrl, info), condenseAt: condenseLimit(info, referenceTokens(config.files)),
       }
     }
     if (only) return { strategy: 'single', candidates: [connect(only)], classifier: null }
@@ -913,11 +915,13 @@ export class RunManager {
       })
     }
     if (active.stopping) return
+    const referenceDir = await placeFiles(join(dir, 'reference'), config.files)
     active.container = await sandbox.start({
       botId: this.homeOf(run),
       runId: run.id,
       ...config.sandbox,
       egressDir: dir,
+      referenceDir,
       env: Object.fromEntries(placed.map(({ name, placeholder }) => [name, placeholder])),
     })
     this.record(active, { type: 'sandbox.started', container: active.container, image: sandbox.image })
@@ -1271,6 +1275,20 @@ export class RunManager {
 }
 
 /** What a run works with. */
+/** Writes the files that a bot looks things up in. They go away with the folder of the run. */
+async function placeFiles(dir: string, files: ReferenceFile[]): Promise<string | undefined> {
+  const wanted = files.filter(({ use }) => use === 'lookup')
+  if (wanted.length === 0) return undefined
+  await mkdir(dir, { recursive: true })
+  for (const { name, text } of wanted) {
+    await writeFile(join(dir, name), text)
+    // The bot is another user in its container.
+    await chmod(join(dir, name), 0o644)
+  }
+  await chmod(dir, 0o755)
+  return dir
+}
+
 function settingsIn(events: AuditEvent[]): { config: BotConfig; trial: Trial | null } {
   const started = events.find((event) => event.type === 'run.started')
   if (started?.type !== 'run.started') throw new Error('This run has no saved settings')

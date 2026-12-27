@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import type { Bot } from '../shared/bot.ts'
 import { draftsIn, plansIn, type Chat, type Draft, type Plan } from '../shared/chat.ts'
 import { fromShortYaml, toYaml } from '../shared/document.ts'
+import { restoreFiles } from '../shared/reference.ts'
 import { errorMessage } from '../shared/errors.ts'
 import type { AuditEvent, AuditRecord } from '../shared/events.ts'
 import { formatCost, type ModelRef } from '../shared/model.ts'
@@ -277,9 +278,11 @@ function PlanCard({ plan, chat }: { plan: Plan; chat: Chat }) {
   )
 }
 
-function parseDraft({ yaml }: Draft, providers: Provider[]): ImportedBot | string {
+/** With `before`, also puts back the files that the draft leaves unchanged. */
+function parseDraft({ yaml }: Draft, providers: Provider[], before?: Bot['config']): ImportedBot | string {
   try {
-    return fromShortYaml(yaml, providers)
+    const parsed = fromShortYaml(yaml, providers)
+    return before ? { ...parsed, config: restoreFiles(parsed.config, before) } : parsed
   } catch (error) {
     return errorMessage(error)
   }
@@ -296,13 +299,13 @@ function isReplaced(draft: Draft, drafts: Draft[], providers: Provider[]): boole
 
 function DraftCard({ draft, chat, bots, providers, isReplaced: replaced, onSaved, onOpenBot, onEdit }: ConversationProps & { draft: Draft; isReplaced: boolean }) {
   const { busy, error, run: act } = useAction()
-  const parsed = parseDraft(draft, providers)
+  const isOpen = draft.savedAs === null && !replaced
+  const before = draft.bot === null ? null : bots.find((bot) => bot.config.name === draft.bot)
+  const parsed = parseDraft(draft, providers, isOpen ? before?.config : undefined)
   if (typeof parsed === 'string') return <p className="entry error">This draft cannot be used any more: {parsed}</p>
   const { config } = parsed
   const saved = draft.savedAs === null ? null : bots.find(({ id }) => id === draft.savedAs)
-  const before = draft.bot === null ? null : bots.find((bot) => bot.config.name === draft.bot)
   const reasons = before ? reviewReasons(before.config, config) : []
-  const isOpen = draft.savedAs === null && !replaced
   const save = () =>
     act(async () => {
       await call('chats:save', { chatId: chat.id, draft: draft.seq })

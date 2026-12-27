@@ -12,7 +12,7 @@ import type { BotFile, Store } from './store.ts'
 
 const POLL_MS = 1500
 const SETTLE_MS = 250
-const MAX_FILE = 1_000_000
+const MAX_FILE = 5_000_000
 const MAX_FILES = 500
 
 type Deps = {

@@ -1,6 +1,6 @@
 import { execFileSync } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterAll, beforeAll, describe, expect, test } from 'vitest'
@@ -194,3 +194,21 @@ test('a bot can come with its own software, which is shared by nobody else and r
   }
   expect(await runtime.hasSoftware(software)).toBe(false)
 }, 180_000)
+
+test('a bot can read its reference files, but not change them', async () => {
+  const referenceDir = join(mkdtempSync(join(tmpdir(), 'mithril-ref-')), 'reference')
+  mkdirSync(referenceDir)
+  writeFileSync(join(referenceDir, 'my api.md'), 'GET /owls\nGET /mice\n')
+  chmodSync(referenceDir, 0o755)
+  chmodSync(join(referenceDir, 'my api.md'), 0o644)
+  const box = await runtime.start({ ...spec('c'), runId: 'refrun', referenceDir })
+  try {
+    expect((await sh(box, 'grep -n mice /reference/*')).output).toBe('2:GET /mice\n')
+    const { output } = await sh(box, 'echo x > "/reference/my api.md"; rm -f "/reference/my api.md"; touch /reference/new; ls /reference')
+    expect(output.match(/Read-only file system/g)).toHaveLength(3)
+    expect(output).toMatch(/my api\.md\n$/)
+  } finally {
+    await runtime.stop(box)
+    rmSync(join(referenceDir, '..'), { recursive: true })
+  }
+}, 30_000)

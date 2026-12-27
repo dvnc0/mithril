@@ -15,7 +15,7 @@ import { startMockOpenAI, type Reply } from '../mock-openai.ts'
 const MODELS = [...Array.from({ length: 293 }, (_, index) => `vendor/model-${String(index).padStart(3, '0')}`), 'mock-model']
 const KEY = 'sk-canary-9f8e7d6c5b4a'
 
-type Session = { page: Page; restart: () => Promise<Page>; dataDir: string; requests: { authorization: string | undefined }[] }
+type Session = { page: Page; restart: () => Promise<Page>; dataDir: string; requests: { authorization: string | undefined; body: Record<string, unknown> }[] }
 
 /**
  * Starts the real app and attaches over DevTools. Playwright's own Electron launcher forces the
@@ -1147,4 +1147,43 @@ test('plan a bot in the chat, approve it, create it, and have it changed', async
   await again.getByRole('button', { name: 'Run history' }).click()
   await again.getByRole('button', { name: 'Verify log' }).click()
   await expect(again.getByRole('status')).toContainText('intact')
+})
+
+test('give a bot API docs that it has at hand in every run', async ({ launch }) => {
+  const { page, requests } = await launch([{ command: 'grep -rn bats /reference; echo x > /reference/bats.md' }, { text: 'Owls are at /owls.' }])
+  await page.getByRole('button', { name: 'Settings', exact: true }).click()
+  const add = page.getByLabel('Add files')
+  await add.setInputFiles({ name: 'photo.png', mimeType: 'image/png', buffer: Buffer.from([0x89, 0x50, 0xff, 0]) })
+  await expect(page.getByRole('alert')).toContainText('photo.png is not a text file')
+  await add.setInputFiles([
+    { name: 'owls.md', mimeType: 'text/markdown', buffer: Buffer.from('# Owls\n\nGET /owls lists all owls\n') },
+    { name: 'mice.md', mimeType: 'text/markdown', buffer: Buffer.from('GET /mice\n') },
+  ])
+  const files = page.getByRole('list', { name: 'Reference files' })
+  await expect(files.getByRole('listitem')).toHaveCount(2)
+  await page.getByRole('button', { name: 'Remove mice.md' }).click()
+  await page.getByLabel('New files:').selectOption('lookup')
+  await add.setInputFiles({ name: 'bats.md', mimeType: 'text/markdown', buffer: Buffer.from('GET /bats lists all bats\n') })
+  await expect(page.getByLabel('When to read bats.md')).toHaveValue('lookup')
+  await expect(page.getByLabel('When to read owls.md')).toHaveValue('always')
+  await files.getByText('owls.md').click()
+  await expect(files).toContainText('GET /owls lists all owls')
+  await files.scrollIntoViewIfNeeded()
+  await page.screenshot({ path: 'test-results/reference-files.png' })
+  await page.getByRole('button', { name: 'Save changes' }).click()
+  await expect(page.getByText('Saved', { exact: true })).toBeVisible()
+  await page.getByRole('button', { name: 'YAML' }).click()
+  await expect(page.getByLabel('Bot as YAML')).toHaveValue(/name: owls\.md\n[^]*GET \/owls/)
+
+  await page.getByRole('button', { name: 'Run', exact: true }).click()
+  await page.getByLabel('Task').fill('Where are the owls?')
+  await page.getByRole('button', { name: 'Start run' }).click()
+  await expect(page.locator('.finish')).toContainText('Completed')
+  await expect(page.locator('.tool pre')).toContainText('/reference/bats.md:1:GET /bats lists all bats')
+  await expect(page.locator('.tool pre')).toContainText('Read-only file system')
+  const sent = JSON.stringify(requests[0]?.body['messages'])
+  expect(sent).toContain('GET /owls lists all owls')
+  expect(sent).not.toContain('/mice')
+  expect(sent).toContain('/reference/bats.md')
+  expect(sent).not.toContain('GET /bats')
 })

@@ -7,6 +7,7 @@ import { StringDecoder } from 'node:string_decoder'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
 import { errorMessage } from '../shared/errors.ts'
+import { REFERENCE_FOLDER } from '../shared/reference.ts'
 import { hasSoftware, type Software } from '../shared/software.ts'
 import { BoundedOutput } from './output.ts'
 import type { DesktopConnection, ExecOptions, ExecResult, SandboxRuntime, SandboxSpec } from './runtime.ts'
@@ -118,6 +119,7 @@ export class DockerRuntime implements SandboxRuntime {
       '--pull', 'never',
       '--mount', `type=volume,source=${this.volume(spec.botId)},target=/workspace`,
       '--mount', `type=bind,source=${spec.egressDir},target=/run/mithril,readonly`,
+      ...(spec.referenceDir === undefined ? [] : ['--mount', `type=bind,source=${spec.referenceDir},target=${REFERENCE_FOLDER},readonly`]),
       ...Object.entries({ ...spec.env, ...PROXY_ENV }).flatMap(([name, value]) => ['--env', `${name}=${value}`]),
       this.imageWith(spec.software),
     ]

@@ -182,3 +182,18 @@ test('it finds models and sees how a bot did', async () => {
   expect((await use('list_models', { provider: 'P', search: 'LAR' })).text).toBe('large, $1.00 in, $2.00 out')
   expect((await use('read_last_run', { bot: 'Old' })).text).toContain('not run yet')
 })
+
+test('the assistant changes a bot without seeing or losing its reference files', async () => {
+  const files = [{ name: 'api.md', use: 'always' as const, text: 'GET /owls\n' }]
+  store.saveBot(bot.id, { ...bot.config, files })
+  const chat = await say('Make Old brief')
+  const { text } = await use('read_bot', { bot: 'Old' })
+  expect(text).toContain('api.md')
+  expect(text).not.toContain('/owls')
+  const draft = await use('propose_bot', { yaml: text.replace('instructions: ""', 'instructions: Be brief'), bot: 'Old' })
+  expect(draft.failed).toBe(false)
+  expect(await use('propose_bot', { yaml: text.replace('api.md', 'other.md'), bot: 'Old' })).toMatchObject({ failed: true, text: expect.stringContaining('other.md') as string })
+  end()
+  await builder.save(chat.id, draft.seq)
+  expect(store.getBot(bot.id)?.config).toMatchObject({ instructions: 'Be brief', files })
+})

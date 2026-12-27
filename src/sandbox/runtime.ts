@@ -9,6 +9,8 @@ export type SandboxSpec = {
   software: Software
   /** Host directory holding the egress proxy's socket and certificates. */
   egressDir: string
+  /** Host directory with files that the bot can read but not change. */
+  referenceDir?: string | undefined
   /** Visible to the bot, so never real secret values. */
   env: Record<string, string>
 }
