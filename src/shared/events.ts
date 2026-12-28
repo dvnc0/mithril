@@ -13,8 +13,8 @@ export type Trial = z.infer<typeof Trial>
 export const RunStatus = z.enum(['running', 'waiting', 'completed', 'stopped', 'limit', 'failed', 'interrupted'])
 export type RunStatus = z.infer<typeof RunStatus>
 
-/** Who asked for something: the user in the window or by a message from elsewhere, a schedule, another bot, or a program using the CLI or MCP server. */
-export const Source = z.enum(['user', 'schedule', 'handoff', 'computer', 'cli', 'mcp', 'remote', 'trigger'])
+/** Who asked for something: the user in the window or by a message from elsewhere, a schedule, another bot, or a program using the CLI or MCP server. `timeout` says no when nobody answered in time. */
+export const Source = z.enum(['user', 'schedule', 'handoff', 'computer', 'cli', 'mcp', 'remote', 'trigger', 'timeout'])
 export type Source = z.infer<typeof Source>
 
 const Usage = z.object({ inputTokens: z.number(), outputTokens: z.number(), totalTokens: z.number() })
@@ -93,6 +93,8 @@ export const AuditEvent = z.discriminatedUnion('type', [
   }),
   z.object({ type: z.literal('secret.used'), name: z.string(), host: z.string() }),
   z.object({ type: z.literal('artifact.saved'), name: z.string(), path: z.string(), hash: z.string(), size: z.number() }),
+  /** A copy for the folder the user chose. `problem` says why there is none. */
+  z.object({ type: z.literal('artifact.delivered'), name: z.string(), hash: z.string(), to: z.string(), problem: z.string().nullable() }),
   z.object({ type: z.literal('artifact.exported'), name: z.string(), hash: z.string() }),
   z.object({ type: z.literal('file.uploaded'), botId: z.string(), name: z.string(), size: z.number(), hash: z.string() }),
   z.object({ type: z.literal('user.control'), taken: z.boolean() }),
@@ -122,7 +124,7 @@ export const AuditEvent = z.discriminatedUnion('type', [
     type: z.literal('config.changed'),
     entity: z.enum(['bot', 'provider', 'computer', 'secret', 'memory', 'price', 'connection', 'workspace', 'settings', 'notifications', 'search']),
     entityId: z.string(),
-    action: z.enum(['created', 'updated', 'deleted', 'reset', 'moved']),
+    action: z.enum(['created', 'updated', 'deleted', 'reset', 'moved', 'paused', 'resumed']),
     detail: z.unknown(),
     /** For bots: what made the change, if not an ordinary save. */
     from: z.enum(['folder', 'restore']).optional(),

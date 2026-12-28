@@ -31,6 +31,8 @@ type Deps = {
   /** Returns the id of the run. Throws if the bot cannot start now. */
   start: (bot: Bot, task: string) => string
   runOf: (runId: string) => Run | null
+  /** Whether as many bots are running as may at once. One that is due then waits for its turn. */
+  isFull?: () => boolean
   /** Called once per streak of missed runs, so that a busy bot does not flood the log. */
   skipped: (bot: Bot, reason: string) => void
   /** A scheduled run failed and will not be tried again. */
@@ -46,6 +48,8 @@ export class Scheduler {
   /** Bots whose due time comes from before the app was closed. */
   private restored: Set<string>
   private readonly skipping = new Set<string>()
+  /** Bots that are due and wait for room. Not kept, so after a restart their run counts as missed. */
+  private queued = new Set<string>()
   private timer: NodeJS.Timeout | null = null
 
   constructor(private readonly deps: Deps) {
@@ -78,9 +82,27 @@ export class Scheduler {
     for (const plan of this.plans.values()) if (plan.retryAt !== null && plan.failedRunId === runId) Object.assign(plan, { runId, retryAt: null, failedRunId: null })
   }
 
+  /** Whether a bot is due but has to wait for others to finish. */
+  hasQueued(): boolean {
+    return this.queued.size > 0
+  }
+
+  /** When each bot runs next, in milliseconds. */
+  upcoming(): { botId: string; at: number; queued: boolean }[] {
+    return [...this.plans.values()].map(({ botId, due, retryAt }) => ({ botId, at: Math.min(due, retryAt ?? Infinity), queued: this.queued.has(botId) }))
+  }
+
   tick(now = new Date()): void {
     const plans = new Map<string, Planned>()
-    for (const bot of this.deps.bots()) {
+    const queued = new Set<string>()
+    const mustWait = ({ id }: Bot) => {
+      if (!this.deps.isFull?.()) return false
+      queued.add(id)
+      return true
+    }
+    const dueOf = ({ id }: Bot) => this.plans.get(id)?.due ?? Infinity
+    // Whoever has waited longest goes first.
+    for (const bot of this.deps.bots().toSorted((a, b) => (dueOf(a) < dueOf(b) ? -1 : dueOf(a) > dueOf(b) ? 1 : 0))) {
       const { schedule } = bot.config
       if (!schedule) continue
       const key = JSON.stringify(schedule)
@@ -90,17 +112,20 @@ export class Scheduler {
       plans.set(bot.id, plan)
       this.settle(bot, plan, schedule.retries, now)
       if (plan.due <= now.getTime()) {
-        const late = now.getTime() - plan.due > GRACE_MS
+        const late = !this.queued.has(bot.id) && now.getTime() - plan.due > GRACE_MS
         if (late && !schedule.catchUp && (schedule.type === 'times' || this.restored.has(bot.id))) {
           this.skip(bot, 'Mithril was closed or the computer was asleep at that time')
           plan.due = next()
+        } else if (mustWait(bot)) {
+          // Still due, so the next look tries again.
         } else if (this.start(bot, plan, schedule.task)) {
           plan.due = next()
           plan.retries = 0
         } else if (!schedule.catchUp) plan.due = next()
-      } else if (plan.retryAt !== null && plan.retryAt <= now.getTime()) this.start(bot, plan, schedule.task)
+      } else if (plan.retryAt !== null && plan.retryAt <= now.getTime() && !mustWait(bot)) this.start(bot, plan, schedule.task)
     }
     this.plans = plans
+    this.queued = queued
     this.restored = new Set()
     const text = JSON.stringify([...plans.values()])
     if (text !== this.saved) this.deps.save([...plans.values()])

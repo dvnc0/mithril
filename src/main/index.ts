@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto'
 import { chmodSync, mkdirSync, rmSync } from 'node:fs'
 import { copyFile, writeFile } from 'node:fs/promises'
-import { basename, join } from 'node:path'
+import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { app, BrowserWindow, clipboard, dialog, Menu, nativeImage, Notification, session, shell, Tray, utilityProcess } from 'electron'
 import icon from '../../resources/icon.png?asset'
@@ -11,9 +11,11 @@ import { DockerRuntime } from '../sandbox/docker.ts'
 import { errorMessage } from '../shared/errors.ts'
 import { BlobStore } from './blobs.ts'
 import { Builder } from './builder.ts'
+import { safeFileName } from './deliver.ts'
 import { DesktopViews } from './desktop.ts'
 import { handoffTargets, modelsOf, trialConfig, trialProblem, type BotConfig } from '../shared/bot.ts'
 import { botsToMove, checkBot, checkFolder, checkUnused, placeFor } from './checks.ts'
+import { standingsFrom } from '../shared/ahead.ts'
 import { isRead } from '../shared/control.ts'
 import { startControl } from './control.ts'
 import { createDispatch, type Dispatch } from './dispatch.ts'
@@ -37,6 +39,7 @@ import { isOver } from '../shared/report.ts'
 import { newTask } from '../shared/trigger.ts'
 import { rivalOf, RemoteAnswers } from './answers.ts'
 import { Notices } from './notices.ts'
+import { duplicateBot, overviewOf } from './overview.ts'
 import { Reach } from './reach.ts'
 import { Store } from './store.ts'
 import { decryptSecret, encryptSecret, vaultProblem } from './vault.ts'
@@ -84,12 +87,6 @@ function createWindow(show: boolean): BrowserWindow {
   })
   void window.loadURL(pageUrl)
   return window
-}
-
-/** A plain file name: no folders, hidden files, or control characters. */
-function safeFileName(name: string): string {
-  const cleaned = basename(name.replaceAll('\\', '/')).replace(/[\x00-\x1f\x7f]/g, '').replace(/^\.+/, '')
-  return cleaned.slice(0, 200) || 'file'
 }
 
 async function main(): Promise<void> {
@@ -264,7 +261,12 @@ async function main(): Promise<void> {
   /** Bots that may start by themselves. */
   const freeBots = () => {
     const paused = new Set(store.listWorkspaces().filter(({ schedulesPaused }) => schedulesPaused).map(({ id }) => id))
-    return store.listBots().filter(({ workspaceId }) => !paused.has(workspaceId))
+    return store.listBots().filter((bot) => !bot.paused && !paused.has(bot.workspaceId))
+  }
+  /** Whether no more bots may start by themselves now. */
+  const isFull = (starting = 0) => {
+    const { maxRunning } = upkeepOf(store)
+    return maxRunning !== null && runs.running + starting >= maxRunning
   }
   const addUpload = async (botId: string, name: string, data: Uint8Array) => {
     const fileName = safeFileName(name)
@@ -275,6 +277,8 @@ async function main(): Promise<void> {
   const triggers = new Triggers({
     bots: freeBots,
     isBusy: (id) => runs.isActive(id),
+    // Schedules go first, or a trigger with much to do would take every place.
+    isFull: (starting) => isFull(starting) || scheduler.hasQueued(),
     files: filesIn,
     ask: (bot, via) => reach.use(bot.workspaceId, via, makeNotice('', '', '', ''), { publicOnly: true }),
     start: async (bot, trigger, { text }) => {
@@ -293,6 +297,7 @@ async function main(): Promise<void> {
     bots: freeBots,
     start: (bot, task) => runs.start(bot, task, { trigger: 'schedule' }).id,
     runOf: (id) => store.getRun(id),
+    isFull,
     skipped: (bot, reason) => {
       store.append(null, { type: 'schedule.skipped', botId: bot.id, reason })
       notify(`${bot.config.name} did not run on schedule`, reason)
@@ -343,11 +348,29 @@ async function main(): Promise<void> {
     void runs.checkDisks().catch((error: unknown) => console.error('Could not measure the bots’ computers:', errorMessage(error))).finally(() => (isMeasuring = false))
   }, 60_000)
   void cleanup.then(() => scheduler.run())
+  const giveUpWaiting = () => {
+    try {
+      for (const { botId, id, botName } of runs.expire()) {
+        const text = 'Nobody answered in time, so what it asked for counts as refused'
+        notify(`${botName} got no answer`, text)
+        notices.tell(botId, id, 'failed', `${botName} got no answer`, text)
+      }
+    } catch (error) {
+      console.error('Could not end requests that waited too long:', errorMessage(error))
+    }
+  }
+  let expiring: NodeJS.Timeout | undefined
+  void cleanup.then(() => {
+    if (quitting) return
+    giveUpWaiting()
+    expiring = setInterval(giveUpWaiting, 15_000)
+  })
   void cleanup.then(() => triggers.run())
   answers.run()
 
   const loginFile = autostartFile()
   const answer = createDispatch({
+    'overview:get': () => overviewOf({ store, runs, scheduler, triggers }),
     'settings:get': () => ({ background: runsInBackground(), startAtLogin: startsAtLogin(loginFile), ...upkeepOf(store) }),
     'settings:save': ({ background, startAtLogin: wanted, ...upkeep }) => {
       const startAtLogin = background && wanted
@@ -454,6 +477,17 @@ async function main(): Promise<void> {
       await move(ids)
       return store.listBots().filter((bot) => ids.includes(bot.id))
     },
+    'bots:pause': ({ id, paused }) => store.setPaused(id, paused),
+    'bots:duplicate': (id) => {
+      const bot = store.getBot(id)
+      if (!bot) throw new Error('That bot no longer exists')
+      return duplicateBot(store, bot)
+    },
+    'bots:asked': (id) => {
+      const bot = store.getBot(id)
+      if (!bot) throw new Error('That bot no longer exists')
+      return standingsFrom(store.askedBy(id), bot.config)
+    },
     'bots:versions': (id) => withTests(store, id, store.botVersions(id)),
     'bots:restore': async ({ id, seq }) => {
       const bot = store.getBot(id)
@@ -496,6 +530,18 @@ async function main(): Promise<void> {
       return null
     },
     'memory:list': (id) => store.listMemories(id),
+    'memory:save': ({ botId, was, key, value }) => {
+      if (!store.getBot(botId)) throw new Error('That bot no longer exists')
+      store.transaction(() => {
+        // The bot may have changed its memories while the user was typing.
+        if (was !== null && store.recall(botId, was) === null) throw new Error(`The bot has forgotten ${was} in the meantime`)
+        if (was !== key && store.recall(botId, key) !== null) throw new Error(`There is already a memory called ${key}`)
+        if (was !== null && was !== key) store.forget(botId, was)
+        store.remember(botId, key, value)
+        store.append(null, { type: 'config.changed', entity: 'memory', entityId: botId, action: was === null ? 'created' : 'updated', detail: { key, ...(was !== null && was !== key && { was }) } })
+      })
+      return null
+    },
     'memory:delete': ({ botId, key }) => {
       store.transaction(() => {
         store.forget(botId, key)
@@ -560,7 +606,7 @@ async function main(): Promise<void> {
       builder.delete(id)
       return null
     },
-    'runs:list': () => store.listRuns(),
+    'runs:list': (query) => store.listRuns(query),
     'runs:events': (id) => store.runEvents(id),
     'runs:report': ({ runId, waitSec }) => reports.report(runId, waitSec),
     'runs:start': async ({ botId, task }, source) => {
@@ -735,6 +781,7 @@ async function main(): Promise<void> {
     scheduler.stop()
     clearInterval(cleaning)
     clearInterval(measuring)
+    clearInterval(expiring)
     tests.close()
     builder.close()
     control?.close()

@@ -1,10 +1,11 @@
 import { realpathSync, statSync } from 'node:fs'
-import { isAbsolute } from 'node:path'
+import { isAbsolute, resolve } from 'node:path'
 import { botProblems, handoffGroup, modelProblems, modelsOf, type Bot, type BotConfig } from '../shared/bot.ts'
 import { secretsIn } from '../shared/notice.ts'
 import { visibleIn } from '../shared/workspace.ts'
 import { noticesOf } from './notices.ts'
 import type { Store } from './store.ts'
+import { pathOf } from './watch.ts'
 
 /** Throws a message for the user if a bot cannot work in a workspace. Every way of saving a bot goes through this. */
 export async function checkBot(store: Store, learnModels: (config: BotConfig) => Promise<unknown>, id: string | undefined, workspaceId: string, config: BotConfig): Promise<void> {
@@ -18,6 +19,9 @@ export async function checkBot(store: Store, learnModels: (config: BotConfig) =>
   if (modelProblem) throw new Error(modelProblem)
   const missing = config.secrets.find((name) => !store.findSecret(workspaceId, name))
   if (missing) throw new Error(`There is no secret named ${missing}`)
+  if (config.saveTo !== null && config.trigger?.type === 'folder' && resolve(pathOf(config.saveTo)) === resolve(pathOf(config.trigger.folder))) {
+    throw new Error('Files this bot saves would start it again. Choose another folder for them than the one its trigger watches')
+  }
   const [problem] = botProblems(id, config, store.botsIn(workspaceId))
   if (problem) throw new Error(problem)
 }

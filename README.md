@@ -226,10 +226,18 @@ may reach their sites; those stay with its files.
 limit, which needs a known price for every model the bot uses. Time spent waiting for you does not count. For a limit on all bots
 together, see [Spending](#spending).
 
+**Wait for an answer** says how many hours a bot waits when it asks for something. After that it counts as refused: an agent goes on without
+it, and an approval or question step ends the run. You get a notification. Time counts while Mithril is closed too. Leave it blank and the bot
+waits until you answer, and starts nothing else meanwhile, so set this for bots with a schedule or trigger.
+
 **Longest answer** limits each single answer of a model. OpenRouter refuses a call when your balance could not pay for the longest
 possible answer, so Mithril asks it for at most 16,000 tokens unless you choose otherwise. If you still see "maximum cost exceeds
 your available credits", set a lower number or add credits. If answers get cut off, set a higher one; the run says so. Other providers
 get no such limit unless you set one.
+
+**Folder for files.** Choose a folder, and every file the bot saves is copied there too (`saveTo` in YAML). Nothing in it is replaced: a second
+`report.md` becomes `report (2).md`. The bot cannot see the folder. If the folder is missing, you are told, and the file is still in Mithril.
+Tests do not copy anything.
 
 **Schedule.** Run every so many minutes, or at a time on chosen days. Mithril has to be running, so turn on **Keep running
 when the window is closed** in Preferences, and **Start when I log in** if you like. A run that was missed, because Mithril was
@@ -248,6 +256,18 @@ after 1, 5 and 15 minutes. You get a notification when a scheduled run fails for
 busy, up to 20 new things wait. What arrives while Mithril is closed is handled when it starts again; what arrives while the
 workspace is paused is not. Failed runs are not tried again. If a bot changes what it watches, it can start itself over and
 over, so set a cost limit.
+
+**Allow ahead of time** appears once a bot has a schedule or trigger. It lists what the bot would probably stop to ask for, going by its
+settings and by what it asked in earlier runs, so that you can allow it while you are there. Each entry is as narrow as **Always allow**. It cannot
+foresee everything, so do a run or two by hand first. Approval and question steps always wait for you.
+
+**Pause bot**, under its name, stops a bot from starting by itself and keeps its schedule and trigger. What came while it was paused is not
+made up for. This is not part of the bot's YAML.
+
+**Duplicate** makes another bot with the same settings, and an empty computer and memory. A copy with a schedule or trigger starts out paused.
+
+**Most bots at once**, in Preferences, is 4 unless you change it. When that many are running, bots with a schedule or trigger wait for
+their turn, which does not count as a missed run. Runs you start yourself, tests and handoffs start anyway. Runs that wait for you do not count.
 
 **Reset computer** deletes everything on the bot's computer. Otherwise its files and website sign-ins stay between runs.
 
@@ -308,6 +328,8 @@ addresses and short texts. Opening a result still follows the bot's list of site
 - **Attach files** to a task; the bot finds them in `/workspace/uploads`.
 - **Watch the screen** as it works. **Enlarge** makes it bigger, and **Take control** pauses the bot while you use its
   mouse and keyboard.
+- **See everything at once** on the Overview page: what needs you, what is running, what starts next, and what went wrong in the last week,
+  in all workspaces.
 - **Answer requests** as they come up. A run waiting for you survives closing the app. **Always allow** also stops the bot from
   asking for the same thing again.
 - **Tell the bot something** while it works, like "skip that site". It reads this before its next step. In a workflow, this
@@ -343,7 +365,7 @@ bots it hands work to. Tests run one after another, and the bot can do nothing e
 The History tab shows how many tests passed for each version of the bot. `mithril bot test "Issue digest"` runs them from the command
 line, so an AI assistant can change a bot and check its work.
 
-The Memory tab shows what the bot remembers between runs, and lets you delete it. The History tab shows what each save of
+The Memory tab shows what the bot remembers between runs, and lets you add, change and delete it. The History tab shows what each save of
 the bot changed, and can restore an earlier version.
 
 Run history has every run, with its commands, model calls, costs, network requests and your decisions. **Export log**

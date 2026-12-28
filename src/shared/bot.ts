@@ -13,10 +13,12 @@ import { BotTest } from './test.ts'
 import { Trigger, triggerProblem } from './trigger.ts'
 import { Workflow, workflowProblems, type Step, type StepType } from './workflow.ts'
 
+const MAX_NAME = 80
+
 export const BotConfig = z
   .strictObject({
   schemaVersion: z.literal(1),
-  name: z.string().trim().min(1, 'Name is required').max(80),
+  name: z.string().trim().min(1, 'Name is required').max(MAX_NAME),
   /** An agent picks its own steps. A workflow follows the steps in `workflow`. */
   kind: z.enum(['agent', 'workflow']),
   instructions: z.string().max(50_000),
@@ -37,6 +39,8 @@ export const BotConfig = z
     maxCostUsd: z.number().positive().max(100_000).nullable().default(null),
     /** For each model call. Null leaves it to `answerLimit`. */
     maxAnswerTokens: z.number().int().min(100).max(1_000_000).nullable().default(null),
+    /** What the bot asks for counts as refused after this long. Null waits for the user however long it takes. */
+    maxWaitHours: z.number().min(0.01).max(8760).nullable().default(null),
   }),
   // Defaults let bots saved before these existed still load.
   network: z.strictObject({ allow: z.array(HostPattern).max(500) }).default({ allow: [] }),
@@ -52,6 +56,8 @@ export const BotConfig = z
   schedule: Schedule.nullable().default(null),
   /** Starts by itself when something is new. */
   trigger: Trigger.nullable().default(null),
+  /** A folder of the user that gets a copy of every file the bot saves. */
+  saveTo: z.string().trim().max(4000).regex(/^(\/|~\/)/, 'Give the full path of the folder for saved files').nullable().default(null),
   /** Example tasks to try after a change. */
   tests: z.array(BotTest).max(50).default([]),
   /** Texts for its agents, which every call includes or which are on its computer. */
@@ -91,7 +97,7 @@ export const BotConfig = z
   })
 export type BotConfig = z.infer<typeof BotConfig>
 
-export type Bot = { id: string; workspaceId: string; config: BotConfig; updatedAt: string }
+export type Bot = { id: string; workspaceId: string; config: BotConfig; updatedAt: string; /** Does not start by itself. The user can still start it. */ paused: boolean }
 
 /** Every model a bot could call. */
 export function modelsOf(config: BotConfig): ModelRef[] {
@@ -174,6 +180,16 @@ export function botProblems(id: string | undefined, config: BotConfig, others: B
   return []
 }
 
+/** Like “Digest copy”, then “Digest copy 2”. */
+export function nameOfCopy(name: string, taken: string[]): string {
+  const base = name.replace(/ copy( \d+)?$/, '')
+  for (let count = 1; ; count++) {
+    const ending = count === 1 ? ' copy' : ` copy ${count}`
+    const wanted = `${base.slice(0, MAX_NAME - ending.length)}${ending}`
+    if (!taken.includes(wanted)) return wanted
+  }
+}
+
 export const defaultBot = (providerId = ''): BotConfig => ({
   schemaVersion: 1,
   name: '',
@@ -182,7 +198,7 @@ export const defaultBot = (providerId = ''): BotConfig => ({
   model: { providerId, modelId: '' },
   routing: NO_ROUTING,
   sandbox: { memoryMb: 2048, cpus: 2, diskGb: 20, software: NO_SOFTWARE },
-  limits: { maxTurns: 40, maxTokens: 500_000, maxMinutes: 30, maxCostUsd: null, maxAnswerTokens: null },
+  limits: { maxTurns: 40, maxTokens: 500_000, maxMinutes: 30, maxCostUsd: null, maxAnswerTokens: null, maxWaitHours: null },
   network: { allow: [] },
   secrets: [],
   connections: [],
@@ -191,6 +207,7 @@ export const defaultBot = (providerId = ''): BotConfig => ({
   always: NO_ALWAYS,
   schedule: null,
   trigger: null,
+  saveTo: null,
   tests: [],
   files: [],
 })

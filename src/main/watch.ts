@@ -11,7 +11,8 @@ const UNFINISHED = /^[.~]|\.(part|partial|crdownload|download|tmp|swp)$|~$/i
 /** The news is gone, so there is no point in trying again. */
 export class GoneError extends Error {}
 
-const pathOf = (folder: string) => (folder.startsWith('~/') ? join(homedir(), folder.slice(2)) : folder)
+/** Where a folder in a bot's settings is. */
+export const pathOf = (folder: string) => (folder.startsWith('~/') ? join(homedir(), folder.slice(2)) : folder)
 
 /** The files directly in a folder. A changed file counts as another one. Links are left out, since they could lead anywhere. */
 export async function filesIn({ folder, match }: Extract<Trigger, { type: 'folder' }>): Promise<Found[]> {

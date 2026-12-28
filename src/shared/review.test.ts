@@ -34,6 +34,7 @@ test.each([
   ['a bigger computer', {}, { sandbox: { memoryMb: 9000, cpus: 2, diskGb: 20 } }],
   ['a bigger disk', {}, { sandbox: { memoryMb: 2048, cpus: 2, diskGb: 21 } }],
   ['a trigger', {}, { trigger: { type: 'folder', folder: '/tmp/x', match: '*', task: 'go' } }],
+  ['a folder for its files', {}, { saveTo: '/home/me/out' }],
   ['a schedule', {}, { schedule: { type: 'interval', minutes: 5, task: 'go' } }],
   ['another model', {}, { model: { providerId: 'p1', modelId: 'pricey' } }],
   ['a handoff', { kind: 'workflow', workflow: flow([step('a', 'shell', { command: 'x' })], []) }, { kind: 'workflow', workflow: flow([step('a', 'handoff', { bot: 'Admin', task: 'x' })], []) }],

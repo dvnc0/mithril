@@ -2,10 +2,12 @@ import { readFileSync, writeFileSync } from 'node:fs'
 import { basename, join, resolve } from 'node:path'
 import { z } from 'zod'
 import { BotConfig, type Bot } from '../shared/bot.ts'
+import { alwaysStops, describeAhead, foreseen } from '../shared/ahead.ts'
 import { BrowserInput, ComputerInput } from '../shared/computer.ts'
 import { fromShortYaml, toYaml } from '../shared/document.ts'
+import type { Run } from '../shared/events.ts'
 import { diffLines } from '../shared/diff.ts'
-import { needsUser, type Workspace } from '../shared/workspace.ts'
+import { needsUser, visibleIn, type Workspace } from '../shared/workspace.ts'
 import { NOTICE_KINDS, NoticeKind, type NoticeSettings } from '../shared/notice.ts'
 import type { Provider } from '../shared/provider.ts'
 import { addFiles, FileUse, readReference, restoreFiles, shortenFiles } from '../shared/reference.ts'
@@ -55,10 +57,11 @@ const SECRET_FILE = 'Path of a file that holds only the value, so that it stays 
 export const OPERATIONS: Operation[] = [
   operation('app start', 'Opens the Mithril app if it is not running. Everything else needs it running.', 'write', {}, [], (client) => startApp(client)),
   operation('app status', 'Says whether Docker, the bots’ computer image and the keyring are ready.', 'read', {}, [], (client) => client.call('system:status')),
-  operation('app settings', 'Shows or changes Mithril’s settings: whether it keeps running when its window is closed and starts at login, what bots may cost, and how long files are kept.', 'write', {
+  operation('app settings', 'Shows or changes Mithril’s settings: whether it keeps running when its window is closed and starts at login, what bots may cost, how many run at once, and how long files are kept.', 'write', {
     background: z.enum(['on', 'off']).optional().describe('Keep running when the window is closed, so that schedules go on'),
     startAtLogin: z.enum(['on', 'off']).optional().describe('Start in the background at login. Needs background to be on'),
     monthlyCapUsd: z.number().min(0).optional().describe('The most that all bots together may cost in a calendar month, in dollars. 0 for no limit. Only change this if the user asked'),
+    maxRunning: z.number().int().min(0).max(100).optional().describe('How many bots may run at once before those with a schedule or trigger wait for their turn. 0 for no limit'),
     keepPicturesDays: z.number().int().min(0).optional().describe('Delete screenshots after this many days. 0 keeps them'),
     keepFilesDays: z.number().int().min(0).optional().describe('Delete files that bots saved or were given after this many days. 0 keeps them'),
   }, [], async (client, { background, startAtLogin, ...limits }) => {
@@ -68,6 +71,16 @@ export const OPERATIONS: Operation[] = [
     const next = { ...now, ...changed, background: background === undefined ? now.background : background === 'on', startAtLogin: startAtLogin === undefined ? now.startAtLogin : startAtLogin === 'on' }
     if (startAtLogin === 'on' && !next.background) throw new Error('Turn on background too: --background on')
     return client.call('settings:save', next)
+  }),
+  operation('app overview', 'Shows what all bots are doing: decisions they need, open runs, what runs next, and what went wrong in the last week.', 'read', {}, [], async (client) => {
+    const [{ needs, active, upcoming, problems, running, maxRunning }, bots] = await Promise.all([client.call('overview:get'), client.call('bots:list')])
+    return {
+      running, maxRunning,
+      needsDecision: needs.map(({ approval, run }) => ({ approval: approval.id, run: run.id, bot: run.botName, asks: approval.subject, since: approval.createdAt })),
+      open: active.map(briefly),
+      upcoming: upcoming.map(({ botId, ...rest }) => ({ bot: bots.find(({ id }) => id === botId)?.config.name ?? botId, ...rest })),
+      problems: problems.map(briefly),
+    }
   }),
   operation('spending show', 'Shows what the bots cost in a month, by bot and by model, and the limit for this month. Calls to models without a known price are counted as unpriced.', 'read', {
     month: z.string().optional().describe('Like 2026-12. This month if left out'),
@@ -203,13 +216,13 @@ export const OPERATIONS: Operation[] = [
 
   operation('bot guide', 'Explains how to write a bot as YAML: kinds of bots, workflow steps, settings, and the full schema. Read this before saving a bot.', 'read', {}, [], async () => guide()),
   operation('bot list', 'Lists the bots and whether they are busy.', 'read', { workspace: WorkspaceRef.describe('Only this workspace, by name or id') }, [], async (client, { workspace }) => {
-    const [bots, runs, providers, workspaces] = await Promise.all([client.call('bots:list'), client.call('runs:list'), client.call('providers:list'), client.call('workspaces:list')])
+    const [bots, runs, providers, workspaces] = await Promise.all([client.call('bots:list'), client.call('runs:list', { open: true }), client.call('providers:list'), client.call('workspaces:list')])
     const only = workspace === undefined ? null : findNamed(workspaces, workspace, 'workspace').id
-    return bots.filter(({ workspaceId }) => only === null || workspaceId === only).map(({ id, workspaceId, config }) => ({
+    return bots.filter(({ workspaceId }) => only === null || workspaceId === only).map(({ id, workspaceId, config, paused }) => ({
       name: config.name, id, workspace: workspaces.find((other) => other.id === workspaceId)?.name, kind: config.kind,
       model: `${nameOf(providers, config.model.providerId)}: ${config.model.modelId}`,
-      schedule: config.schedule, trigger: config.trigger,
-      openRun: runs.find((run) => run.botId === id && !isOver(run))?.id ?? null,
+      schedule: config.schedule, trigger: config.trigger, ...(paused && { paused }),
+      openRun: runs.find((run) => run.botId === id)?.id ?? null,
     }))
   }),
   operation('bot get', 'Shows a bot as YAML, ready to change and save again.', 'read', {
@@ -304,6 +317,26 @@ export const OPERATIONS: Operation[] = [
     await client.call('bots:delete', id)
     return `Deleted ${config.name}`
   }),
+  operation('bot duplicate', 'Makes a copy of a bot with the same settings. Its computer, memory and history start empty. A copy with a schedule or trigger is paused until `bot resume`.', 'write', { bot: BotRef, workspace: OF_BOT }, ['bot'], async (client, { bot, workspace }) => {
+    const copy = await client.call('bots:duplicate', (await findBot(client, bot, workspace)).id)
+    return { id: copy.id, name: copy.config.name, paused: copy.paused }
+  }),
+  operation('bot pause', 'Stops a bot from starting by itself. It keeps its schedule and trigger, and can still be started. A run that is going on is not stopped.', 'write', { bot: BotRef, workspace: OF_BOT }, ['bot'], async (client, { bot, workspace }) => {
+    const { config } = await client.call('bots:pause', { id: (await findBot(client, bot, workspace)).id, paused: true })
+    return `${config.name} no longer starts by itself`
+  }),
+  operation('bot resume', 'Lets a paused bot start by itself again. What its schedule and trigger missed is not made up for.', 'write', { bot: BotRef, workspace: OF_BOT }, ['bot'], async (client, { bot, workspace }) => {
+    const { config } = await client.call('bots:pause', { id: (await findBot(client, bot, workspace)).id, paused: false })
+    return `${config.name} starts by itself again`
+  }),
+  operation('bot foresee', 'Says what a bot will probably stop to ask for, from its settings and earlier runs, and what would allow it ahead of time. Useful before giving it a schedule. Only allow things if the user agreed: sites go under network.allow, the rest under always, in the bot’s YAML.', 'read', { bot: BotRef, workspace: OF_BOT }, ['bot'], async (client, { bot, workspace }) => {
+    const { id, config, workspaceId } = await findBot(client, bot, workspace)
+    const [earlier, servers, secrets] = await Promise.all([client.call('bots:asked', id), client.call('mcp:list'), client.call('secrets:list')])
+    return {
+      canBeAllowed: foreseen(config, { servers: visibleIn(servers, workspaceId), secrets: visibleIn(secrets, workspaceId) }, earlier).map(describeAhead),
+      alwaysStopsAt: alwaysStops(config),
+    }
+  }),
   operation('bot move', 'Moves a bot to another workspace, along with any bots it is linked to by handoffs.', 'write', {
     bot: BotRef, to: z.string().describe('The workspace to move it to, by name or id'), workspace: OF_BOT,
   }, ['bot', 'to'], async (client, { bot, to, workspace }) => {
@@ -366,13 +399,11 @@ export const OPERATIONS: Operation[] = [
   operation('run show', 'Says how a run stands: status, answer, saved files, cost, and decisions it needs.', 'read', { run: RunRef }, ['run'], async (client, { run }) =>
     summary(await client.call('runs:report', { runId: run })),
   ),
-  operation('run list', 'Lists runs, newest first.', 'read', { bot: BotRef.optional(), workspace: OF_BOT, limit: z.number().int().min(1).max(200).default(20) }, [], async (client, { bot, workspace, limit }) => {
-    const id = bot === undefined ? null : (await findBot(client, bot, workspace)).id
-    const runs = await client.call('runs:list')
-    return runs
-      .filter(({ botId }) => id === null || botId === id)
-      .slice(0, limit)
-      .map((run) => ({ id: run.id, bot: run.botName, status: run.status, reason: run.reason, startedAt: run.startedAt, finishedAt: run.finishedAt, task: run.task.slice(0, 200) }))
+  operation('run list', 'Lists runs, newest first.', 'read', { bot: BotRef.optional(), workspace: OF_BOT, limit: z.number().int().min(1).max(200).default(20), search: z.string().optional().describe('Only runs whose bot or task contains this'), before: RunRef.optional().describe('Only runs from before this one, to see more than the last ones') }, [], async (client, { bot, workspace, limit, search, before }) => {
+    const runs = await client.call('runs:list', {
+      limit, ...(bot !== undefined && { botId: (await findBot(client, bot, workspace)).id }), ...(search !== undefined && { search }), ...(before !== undefined && { before }),
+    })
+    return runs.map(briefly)
   }),
   operation(
     'run log',
@@ -443,7 +474,7 @@ export const OPERATIONS: Operation[] = [
   }),
 
   operation('approval list', 'Lists the decisions and questions that runs are waiting on.', 'read', {}, [], async (client) => {
-    const [approvals, runs] = await Promise.all([client.call('approvals:pending'), client.call('runs:list')])
+    const [approvals, runs] = await Promise.all([client.call('approvals:pending'), client.call('runs:list', { open: true })])
     return approvals.map(({ id, runId, subject, createdAt }) => ({ id, run: runId, bot: runs.find((run) => run.id === runId)?.botName ?? null, asks: subject, since: createdAt }))
   }),
   operation(
@@ -523,6 +554,12 @@ export const OPERATIONS: Operation[] = [
   ),
 
   operation('memory list', 'Lists what a bot remembers between runs.', 'read', { bot: BotRef, workspace: OF_BOT }, ['bot'], async (client, { bot, workspace }) => client.call('memory:list', (await findBot(client, bot, workspace)).id)),
+  operation('memory save', 'Gives a bot something to remember, or changes what it remembers under that name.', 'write', { bot: BotRef, workspace: OF_BOT, key: z.string().describe('The name of the memory'), value: z.string() }, ['bot', 'key', 'value'], async (client, { bot, workspace, key, value }) => {
+    const { id } = await findBot(client, bot, workspace)
+    const isKnown = (await client.call('memory:list', id)).some((memory) => memory.key === key)
+    await client.call('memory:save', { botId: id, was: isKnown ? key : null, key, value })
+    return `${isKnown ? 'Changed' : 'Remembered'} ${key}`
+  }),
   operation('memory delete', 'Makes a bot forget one memory.', 'destroy', { bot: BotRef, workspace: OF_BOT, key: z.string() }, ['bot', 'key'], async (client, { bot, workspace, key }) => {
     const { id } = await findBot(client, bot, workspace)
     if (!(await client.call('memory:list', id)).some((memory) => memory.key === key)) throw new Error(`There is no memory called ${key}`)
@@ -667,6 +704,8 @@ export const OPERATIONS: Operation[] = [
 
   operation('log verify', 'Checks that no entry in the log has been changed or removed.', 'read', {}, [], (client) => client.call('audit:verify')),
 ]
+
+const briefly = (run: Run) => ({ id: run.id, bot: run.botName, status: run.status, reason: run.reason, startedAt: run.startedAt, finishedAt: run.finishedAt, task: run.task.slice(0, 200) })
 
 const nameOf = (providers: Provider[], id: string) => providers.find((provider) => provider.id === id)?.name ?? '(deleted provider)'
 

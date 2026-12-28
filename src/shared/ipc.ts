@@ -2,10 +2,12 @@ import { z } from 'zod'
 import { BotConfig, type Bot } from './bot.ts'
 import type { Chat } from './chat.ts'
 import { ComputerUse } from './computer.ts'
+import type { Standing } from './always.ts'
 import type { AuditRecord, Memory, Run, RunUpdate, VerifyResult } from './events.ts'
 import { ModelRef, type ModelInfo } from './model.ts'
 import { McpServerInput, type McpServer } from './mcp.ts'
 import { NoticeSettings } from './notice.ts'
+import type { Overview } from './overview.ts'
 import type { Approval } from './policy.ts'
 import { ProviderInput, type Provider } from './provider.ts'
 import type { RunReport } from './report.ts'
@@ -21,9 +23,25 @@ const Id = z.string().min(1).max(100)
 const Nothing = z.undefined()
 const Hash = z.string().regex(/^[0-9a-f]{64}$/)
 
+export const MAX_RUNS_LISTED = 200
 export const MAX_UPLOAD_BYTES = 200 * 1024 * 1024
 
+/** Which runs to list. They come newest first. */
+export const RunQuery = z.strictObject({
+  id: Id.optional(),
+  botId: Id.optional(),
+  /** Part of the bot's name or the task. */
+  search: z.string().max(1000).optional(),
+  /** Only runs that are not over. */
+  open: z.boolean().optional(),
+  /** Only runs from before this one. */
+  before: Id.optional(),
+  limit: z.number().int().min(1).max(MAX_RUNS_LISTED).default(MAX_RUNS_LISTED),
+})
+export type RunQuery = z.input<typeof RunQuery>
+
 export const IPC_INPUTS = {
+  'overview:get': Nothing,
   'bots:list': Nothing,
   'settings:get': Nothing,
   'settings:save': AppSettings,
@@ -56,6 +74,11 @@ export const IPC_INPUTS = {
   /** A new bot needs a workspace. An existing one stays in its own. */
   'bots:save': z.strictObject({ id: Id.optional(), workspaceId: Id.optional(), config: BotConfig }),
   'bots:move': z.strictObject({ id: Id, workspaceId: Id }),
+  /** Whether the bot starts by itself. */
+  'bots:pause': z.strictObject({ id: Id, paused: z.boolean() }),
+  'bots:duplicate': Id,
+  /** What it asked for in earlier runs, as rules that would allow it. */
+  'bots:asked': Id,
   'bots:versions': Id,
   'bots:restore': z.strictObject({ id: Id, seq: z.number().int().positive() }),
   'bots:delete': Id,
@@ -67,6 +90,11 @@ export const IPC_INPUTS = {
   'models:info': ModelRef,
   'models:setPrice': z.strictObject({ model: ModelRef, input: z.number().nonnegative(), output: z.number().nonnegative() }),
   'memory:list': Id,
+  /** `was` is the name it had before. Null adds a new one. */
+  'memory:save': z.strictObject({
+    botId: Id, was: z.string().max(200).nullable(),
+    key: z.string().trim().min(1, 'Give the memory a name').max(200), value: z.string().min(1, 'Say what the bot should remember').max(50_000),
+  }),
   'memory:delete': z.strictObject({ botId: Id, key: z.string() }),
   'mcp:list': Nothing,
   'mcp:save': McpServerInput,
@@ -93,7 +121,7 @@ export const IPC_INPUTS = {
   'chats:save': z.strictObject({ chatId: Id, draft: z.number().int().positive() }),
   'chats:stop': Id,
   'chats:delete': Id,
-  'runs:list': Nothing,
+  'runs:list': RunQuery,
   'runs:events': Id,
   'runs:report': z.strictObject({ runId: Id, waitSec: z.number().min(0).max(600).default(0) }),
   'runs:start': z.strictObject({ botId: Id, task: z.string().trim().max(100_000) }),
@@ -141,6 +169,7 @@ export type SystemStatus = {
 export type CommandHelp = { cliPath: string; commands: { name: string; usage: string }[] }
 
 export type IpcOutputs = {
+  'overview:get': Overview
   'bots:list': Bot[]
   'settings:get': AppSettings
   'settings:save': AppSettings
@@ -168,6 +197,10 @@ export type IpcOutputs = {
   'bots:save': Bot
   /** Every bot that moved: those linked by handoffs move together. */
   'bots:move': Bot[]
+  'bots:pause': Bot
+  /** The copy. It is paused if it would start by itself. */
+  'bots:duplicate': Bot
+  'bots:asked': Standing[]
   'bots:versions': BotVersion[]
   'bots:restore': Bot
   'bots:delete': null
@@ -179,6 +212,7 @@ export type IpcOutputs = {
   'models:info': ModelInfo | null
   'models:setPrice': null
   'memory:list': Memory[]
+  'memory:save': null
   'memory:delete': null
   'mcp:list': McpServer[]
   'mcp:save': McpServer

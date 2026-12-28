@@ -158,7 +158,7 @@ const DAILY: Schedule = { type: 'times', at: '00:10', days: [0, 1, 2, 3, 4, 5, 6
 /** A scheduler whose saved state outlives it, like the app's. */
 function schedule(initial: Schedule | null) {
   const world = {
-    schedule: initial, busy: false, started: [] as string[], skipped: [] as string[], failed: [] as string[], plans: [] as Planned[], status: 'completed' as Run['status'],
+    schedule: initial, busy: false, started: [] as string[], skipped: [] as string[], failed: [] as string[], plans: [] as Planned[], status: 'completed' as Run['status'], full: false,
     scheduler: null as unknown as Scheduler,
     restart: () => {
       world.scheduler = new Scheduler({
@@ -167,6 +167,7 @@ function schedule(initial: Schedule | null) {
           if (world.busy) throw new Error('busy')
           return `run ${world.started.push(task)}`
         },
+        isFull: () => world.full,
         runOf: (id) => ({ id, status: world.status, reason: 'broke' }) as Run,
         skipped: (_bot, reason) => world.skipped.push(reason),
         failed: (_bot, { id }) => world.failed.push(id),
@@ -294,4 +295,41 @@ test('a scheduled run that the user continues by hand is not also tried again', 
   world.status = 'failed'
   world.tick(31, 40)
   expect(world.started).toHaveLength(2)
+})
+
+test('a due bot waits for room without counting as missed, and the longest wait goes first', () => {
+  const schedule = { type: 'interval', minutes: 10, task: 'go', catchUp: false, retries: 0 } as const
+  const started: string[] = []
+  const skipped: string[] = []
+  let room = 1
+  const bots = ['late', 'early'].map((id) => ({ id, config: bot({ schedule: { ...schedule, minutes: id === 'early' ? 10 : 11 } }) }) as Bot)
+  const scheduler = new Scheduler({
+    bots: () => bots, isFull: () => started.length >= room, start: ({ id }) => `run ${started.push(id)}`, runOf: () => null,
+    skipped: ({ id }) => skipped.push(id), failed: () => {}, load: () => [], save: () => {},
+  })
+  const tick = (minute: number) => scheduler.tick(new Date(2026, 0, 5, 9, minute))
+  tick(0)
+  tick(12)
+  expect(started).toEqual(['early'])
+  expect(scheduler.hasQueued()).toBe(true)
+  expect(scheduler.upcoming()).toContainEqual({ botId: 'late', at: new Date(2026, 0, 5, 9, 11).getTime(), queued: true })
+  room = 2
+  tick(20)
+  expect(started).toEqual(['early', 'late'])
+  expect(skipped).toEqual([])
+  expect(scheduler.hasQueued()).toBe(false)
+})
+
+test('a run at a fixed time that waited for room is not skipped for being late', () => {
+  const world = schedule({ type: 'times', at: '09:00', days: [0, 1, 2, 3, 4, 5, 6], task: 'go', catchUp: false, retries: 0 })
+  const at = (hour: number, minute: number) => world.scheduler.tick(new Date(2026, 0, 5, hour, minute))
+  at(8, 59)
+  world.full = true
+  at(9, 0)
+  at(10, 30)
+  expect(world.started).toEqual([])
+  world.full = false
+  at(10, 31)
+  expect(world.started).toEqual(['go'])
+  expect(world.skipped).toEqual([])
 })

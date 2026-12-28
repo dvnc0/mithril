@@ -320,6 +320,8 @@ function Entry({ record, records, live }: { record: AuditRecord; records: AuditR
       return <Note record={record}>The message through {event.to} did not arrive: {event.reason}</Note>
     case 'artifact.saved':
       return <Artifact runId={record.runId ?? ''} name={event.name} hash={event.hash} size={event.size} />
+    case 'artifact.delivered':
+      return event.problem === null ? <Note record={record}>Put a copy of {event.name} at <code>{event.to}</code></Note> : <p className="entry warn">{event.name} was not copied to your folder: {event.problem}</p>
     case 'artifact.exported':
       return <Note record={record}>You downloaded {event.name}</Note>
     case 'user.control':
@@ -329,7 +331,7 @@ function Entry({ record, records, live }: { record: AuditRecord; records: AuditR
     case 'approval.decided':
       return (
         <Note record={record}>
-          {event.by === 'user' ? 'You' : capitalize(SOURCE_NAMES[event.by])} {event.subject.kind === 'question' ? (event.approved ? 'answered' : 'did not answer') : event.approved ? 'approved' : 'denied'}{' '}
+          {event.by === 'timeout' ? 'Nobody answered in time, which' : event.by === 'user' ? 'You' : capitalize(SOURCE_NAMES[event.by])} {event.by === 'timeout' ? 'counts as no to' : event.subject.kind === 'question' ? (event.approved ? 'answered' : 'did not answer') : event.approved ? 'approved' : 'denied'}{' '}
           {describeSubject(event.subject)}
         </Note>
       )
