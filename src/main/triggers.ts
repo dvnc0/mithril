@@ -23,6 +23,8 @@ export type Watched = z.infer<typeof Watched>
 type Deps = {
   bots: () => Bot[]
   isBusy: (botId: string) => boolean
+  /** Whether as many bots are running as may at once, together with `starting` that are about to. */
+  isFull?: (starting: number) => boolean
   files: (trigger: Extract<Trigger, { type: 'folder' }>) => Promise<Found[]>
   /** Asks a connection or site, and gives its answer. */
   ask: (bot: Bot, via: ReturnType<typeof viaOf>) => Promise<string>
@@ -47,6 +49,7 @@ export class Triggers {
   private readonly troubled = new Set<string>()
   private timer: NodeJS.Timeout | null = null
   private closed = false
+  private starting = 0
 
   constructor(private readonly deps: Deps) {
     const watched = deps.load()
@@ -80,6 +83,11 @@ export class Triggers {
     return [`${found.length} ${what} there now. Only new ones start a run.`, ...names, ...(found.length > names.length ? [`…and ${found.length - names.length} more`] : [])].join('\n')
   }
 
+  /** How many new things wait for a run of this bot. */
+  waitingFor(botId: string): number {
+    return this.watched.get(botId)?.waiting.length ?? 0
+  }
+
   tick(now = Date.now()): void {
     if (this.closed) return
     const watched = new Map<string, Watched>()
@@ -109,7 +117,7 @@ export class Triggers {
         this.takeNote(bot, trigger, item, found)
       }
       const [news] = item.waiting
-      if (news && !this.deps.isBusy(bot.id) && (this.nextStart.get(bot.id) ?? 0) <= now) await this.start(bot, trigger, item, news, now)
+      if (news && !this.deps.isBusy(bot.id) && (this.nextStart.get(bot.id) ?? 0) <= now && !this.deps.isFull?.(this.starting)) await this.start(bot, trigger, item, news, now)
       else if (!news) this.troubled.delete(bot.id)
     } catch (error) {
       if (this.isCurrent(item)) this.report(bot, errorMessage(error))
@@ -141,6 +149,7 @@ export class Triggers {
   }
 
   private async start(bot: Bot, trigger: Trigger, item: Watched, news: Found, now: number): Promise<void> {
+    this.starting += 1
     try {
       await this.deps.start(bot, trigger, news)
       this.troubled.delete(bot.id)
@@ -150,6 +159,8 @@ export class Triggers {
         throw error
       }
       this.report(bot, error.message)
+    } finally {
+      this.starting -= 1
     }
     item.waiting = item.waiting.filter((other) => other !== news)
     this.save()

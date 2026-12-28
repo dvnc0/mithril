@@ -516,6 +516,22 @@ Known limits:
 - **Results of agents** are read from the log of the `give_result` call, not from the text of the answer.
 - **A tried step** runs as a workflow of one step, with examples as its scope. The stored settings leave out the unfinished workflow.
 
+### Bots that run unattended
+
+- **A request can run out** (`limits.maxWaitHours`). The main process then decides it as `timeout`, on the same path as a no from the user. A bot that
+  waits for another through a handoff is held up by its questions too, so the shortest limit up the chain counts. The limit is read from the current
+  settings, so it can be set for a run that is already stuck.
+- **At most `maxRunning` runs at once,** for bots that start by themselves. There is no queue of its own: a schedule stays due and a trigger keeps its
+  news until there is room. Schedules go before triggers, and whoever is due longest goes first. Runs waiting for the user do not count, or unanswered
+  requests would block every bot; when they go on, there can be more than the limit for a while. Handoffs are exempt, since the bot that
+  waits for one would hold the place it needs. A schedule that is still waiting when Mithril closes counts as missed.
+- **Allowing ahead** builds on “Always allow”: the same narrow rules, worked out from the settings and from earlier requests. What the user last
+  refused is not offered. What ran out is.
+- **A paused bot** is state of the app, not part of its settings, so a file or an older version cannot start it again.
+- **Copies of saved files** go to `saveTo` on the host, written by the main process. The bot picks only the name: folders and leading dots are removed, and
+  files are created exclusively, so nothing is replaced and no link is followed. A change to `saveTo` in a file waits for review. It cannot be the folder
+  the bot's own trigger watches.
+
 ### Build chat
 
 - **The assistant only proposes.** It runs in the same kind of worker process as a bot, but with no container and five tools of its own: propose a
@@ -535,7 +551,7 @@ Known limits:
 | Docker shares the host kernel | Hardened flags now; microVM backend behind `SandboxRuntime` later |
 | Bots can create user namespaces, for Chromium's sandbox | Other namespace types stay blocked; a microVM backend would remove the risk |
 | Web pages can prompt-inject a bot | Assume it happens: egress, secret, and export controls sit outside the LLM |
-| A misled bot can store misleading memories that affect later runs | Memory grants no access; policies still apply; the user can delete entries |
+| A misled bot can store misleading memories that affect later runs | Memory grants no access; policies still apply; the user can change and delete entries |
 | A connected tool's description or answer can mislead a bot | Calls ask first by default; tools are chosen per bot; other policies still apply |
 | A bot can leak data to a domain it is allowed to use | Narrow allowlists and audit; cannot be fully prevented |
 | Someone who can change a linked folder can change its bots | Added access waits for review; a workspace can review everything |

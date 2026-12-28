@@ -18,6 +18,7 @@ const PATHS = {
   message: 'M4 5h16v11H9l-5 4z',
   pick: 'M8 4H6v6l-2 2 2 2v6h2M16 4h2v6l2 2-2 2v6h-2M12 12h.01',
   memory: 'M7 3h10v18l-5-4-5 4z',
+  overview: 'M4 4h7v7H4zM13 4h7v7h-7zM4 13h7v7H4zM13 13h7v7h-7z',
   history: 'M4 6h16M4 12h16M4 18h10',
   secrets: 'M8 12a4 4 0 1 0 0 .01M12 12h9M18 12v4',
   providers: 'M12 3l9 5-9 5-9-5zM3 13l9 5 9-5',

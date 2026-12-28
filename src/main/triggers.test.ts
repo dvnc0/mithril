@@ -14,12 +14,13 @@ const LIST: Trigger = { type: 'tool', connection: 'tracker', tool: 'list', input
 /** Triggers whose saved state outlives them, like the app's. */
 function watch(initial: Trigger) {
   const world = {
-    trigger: initial as Trigger | null, busy: false, answer: '{"items":[]}', files: [] as Found[], failing: null as Error | null,
+    trigger: initial as Trigger | null, busy: false, full: false, answer: '{"items":[]}', files: [] as Found[], failing: null as Error | null,
     started: [] as string[], problems: [] as string[], asked: 0, state: [] as Watched[], triggers: null as unknown as Triggers,
     restart: () => {
       world.triggers = new Triggers({
         bots: () => [{ id: 'b', workspaceId: 'w', config: { ...defaultBot('p'), name: 'B', trigger: world.trigger } } as Bot],
         isBusy: () => world.busy,
+        isFull: () => world.full,
         files: async () => world.files,
         ask: async () => {
           world.asked += 1
@@ -175,4 +176,19 @@ test('the news goes where the task wants it', () => {
   expect(newTask('Read {{new}} and {{ new }}', true, '$& x')).toBe('Read $& x and $& x')
   expect(newTask('', false, '{"id":1}')).toBe('{"id":1}')
   expect(newTask('Look', true, '/workspace/uploads/a')).toBe('Look\n\nThe new file:\n/workspace/uploads/a')
+})
+
+test('news waits while no more bots may run', async () => {
+  const world = watch(LIST)
+  world.answer = items(1)
+  await world.tick(0)
+  world.answer = items(1, 2)
+  world.full = true
+  await world.tick(5, 6)
+  expect(world.started).toEqual([])
+  expect(world.triggers.waitingFor('b')).toBe(1)
+  world.full = false
+  await world.tick(7)
+  expect(world.started).toEqual(['{"id":2}'])
+  expect(world.problems).toEqual([])
 })

@@ -284,7 +284,7 @@ export class Builder {
 
   private lastRun(bot: Bot): string {
     const { store } = this.deps
-    const run = store.listRuns().find(({ id, botId }) => botId === bot.id && !store.runEvents(id).some(({ event }) => event.type === 'run.started' && event.trigger === 'computer'))
+    const run = store.listRuns({ botId: bot.id }).find(({ id }) => !store.runEvents(id).some(({ event }) => event.type === 'run.started' && event.trigger === 'computer'))
     if (!run) return 'This bot has not run yet.'
     const events = store.runEvents(run.id).map(({ event }) => event)
     const { answer, blockedSites, tokens } = reportOn(run, events, [])

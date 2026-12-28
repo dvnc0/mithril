@@ -3,6 +3,8 @@ import { backup, DatabaseSync } from 'node:sqlite'
 import { BotConfig, type Bot } from '../shared/bot.ts'
 import type { Chat } from '../shared/chat.ts'
 import { AuditEvent, RunStatus, type AuditRecord, type Memory, type Run, type VerifyResult } from '../shared/events.ts'
+import type { Asked } from '../shared/ahead.ts'
+import type { RunQuery } from '../shared/ipc.ts'
 import { ApprovalStatus, ApprovalSubject, type Approval } from '../shared/policy.ts'
 import { McpAuth, McpTool, type McpServer } from '../shared/mcp.ts'
 import { Verdict } from '../shared/test.ts'
@@ -29,6 +31,7 @@ const SCHEMA = `
     id TEXT PRIMARY KEY, bot_id TEXT NOT NULL, bot_name TEXT NOT NULL, task TEXT NOT NULL,
     status TEXT NOT NULL, reason TEXT, started_at TEXT NOT NULL, finished_at TEXT
   ) STRICT;
+  CREATE INDEX IF NOT EXISTS runs_bot ON runs (bot_id);
   CREATE TABLE IF NOT EXISTS workspaces (
     id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE, folder TEXT, review TEXT NOT NULL, schedules_paused INTEGER NOT NULL
   ) STRICT;
@@ -101,6 +104,7 @@ export class Store {
     this.db.exec(SCHEMA)
     for (const column of ['parent_run_id', 'test', 'verdict', 'continues']) this.addColumn('runs', column)
     this.addColumn('approvals', 'answer')
+    this.addColumn('bots', 'paused')
     this.transaction(() => this.addWorkspaces())
   }
 
@@ -165,23 +169,34 @@ export class Store {
   }
 
   /** A new bot goes to `workspaceId`, or else to the first workspace. An existing one stays where it is. */
-  saveBot(id: string | undefined, config: BotConfig, { workspaceId, from }: { workspaceId?: string; from?: 'folder' | 'restore' } = {}): Bot {
+  saveBot(id: string | undefined, config: BotConfig, { workspaceId, from, paused = false }: { workspaceId?: string; from?: 'folder' | 'restore'; /** For a new bot. */ paused?: boolean } = {}): Bot {
     const before = id === undefined ? null : this.getBot(id)
     if (id !== undefined && !before) throw new Error('That bot no longer exists')
     const home = before?.workspaceId ?? workspaceId ?? this.listWorkspaces()[0]?.id ?? FIRST_WORKSPACE
     if (!this.getWorkspace(home)) throw new Error('That workspace no longer exists')
-    const bot: Bot = { id: id ?? shortId(), workspaceId: home, config, updatedAt: new Date().toISOString() }
+    const bot: Bot = { id: id ?? shortId(), workspaceId: home, config, updatedAt: new Date().toISOString(), paused: before?.paused ?? paused }
     this.transaction(() => {
       this.db
         .prepare(
-          `INSERT INTO bots (id, config, updated_at, workspace_id) VALUES (?, ?, ?, ?)
+          `INSERT INTO bots (id, config, updated_at, workspace_id, paused) VALUES (?, ?, ?, ?, ?)
            ON CONFLICT (id) DO UPDATE SET config = excluded.config, updated_at = excluded.updated_at`,
         )
-        .run(bot.id, JSON.stringify(config), bot.updatedAt, home)
+        .run(bot.id, JSON.stringify(config), bot.updatedAt, home, bot.paused ? '1' : null)
       this.append(null, { ...change('bot', bot.id, id ? 'updated' : 'created', config), workspaceId: home, ...(from && { from }) })
       if (before && before.config.name !== config.name) this.renameHandoffs(home, before.config.name, config.name)
     })
     return bot
+  }
+
+  /** Not part of the settings, so that a file or an older version does not bring it back. */
+  setPaused(id: string, paused: boolean): Bot {
+    return this.transaction(() => {
+      this.db.prepare('UPDATE bots SET paused = ? WHERE id = ?').run(paused ? '1' : null, id)
+      const bot = this.getBot(id)
+      if (!bot) throw new Error('That bot no longer exists')
+      this.append(null, change('bot', id, paused ? 'paused' : 'resumed', null))
+      return bot
+    })
   }
 
   /** Handoffs refer to bots by name, so they follow a renamed bot. */
@@ -642,8 +657,38 @@ export class Store {
     return run
   }
 
-  listRuns(limit = 200): Run[] {
-    return this.db.prepare(`${RUNS} FROM runs ORDER BY rowid DESC LIMIT ?`).all(limit).map(toRun)
+  /** Newest first. */
+  listRuns({ id, botId, search, open, before, limit = 200 }: RunQuery = {}): Run[] {
+    const conditions: [string, ...string[]][] = [
+      ...(id === undefined ? [] : [['id = ?', id] as [string, string]]),
+      ...(botId === undefined ? [] : [['bot_id = ?', botId] as [string, string]]),
+      ...(search?.trim() ? [["instr(lower(bot_name || ' ' || task), lower(?)) > 0", search.trim()] as [string, string]] : []),
+      ...(open ? [["status IN ('running', 'waiting')"] as [string]] : []),
+      ...(before === undefined ? [] : [['rowid < (SELECT rowid FROM runs WHERE id = ?)', before] as [string, string]]),
+    ]
+    const where = conditions.length > 0 ? `WHERE ${conditions.map(([condition]) => condition).join(' AND ')}` : ''
+    return this.db.prepare(`${RUNS} FROM runs ${where} ORDER BY rowid DESC LIMIT ?`).all(...conditions.flatMap(([, ...values]) => values), limit).map(toRun)
+  }
+
+  /** Runs since then that ended badly, newest first. Tests are meant to find problems, and a handoff fails in the run that made it. */
+  problemRuns(since: Date, limit: number): Run[] {
+    return this.db
+      .prepare(`${RUNS} FROM runs WHERE status IN ('failed', 'limit', 'interrupted') AND started_at >= ? AND test IS NULL AND parent_run_id IS NULL ORDER BY rowid DESC LIMIT ?`)
+      .all(since.toISOString(), limit)
+      .map(toRun)
+  }
+
+  /** What a bot asked for lately, newest first. */
+  askedBy(botId: string): Asked[] {
+    return this.db
+      .prepare(
+        `SELECT subject, status = 'denied' AND NOT EXISTS (
+             SELECT 1 FROM audit WHERE audit.run_id = approvals.run_id AND event ->> 'type' = 'approval.decided' AND event ->> 'approvalId' = approvals.id AND event ->> 'by' = 'timeout'
+           ) AS refused
+         FROM approvals WHERE run_id IN (SELECT id FROM runs WHERE bot_id = ?) ORDER BY rowid DESC LIMIT 300`,
+      )
+      .all(botId)
+      .map((row) => ({ subject: ApprovalSubject.parse(JSON.parse(String(row['subject']))), refused: row['refused'] === 1 }))
   }
 
   waitingRuns(): Run[] {
@@ -836,6 +881,7 @@ const toBot = (row: Row): Bot => ({
   workspaceId: String(row['workspace_id']),
   config: BotConfig.parse(JSON.parse(String(row['config']))),
   updatedAt: String(row['updated_at']),
+  paused: row['paused'] === '1',
 })
 
 const toWorkspace = (row: Row): Workspace => ({

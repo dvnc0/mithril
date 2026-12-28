@@ -22,6 +22,7 @@ import { Conversation, FromWorker, PausedState, type GateVerdict, type HostReque
 import type { BlobStore } from './blobs.ts'
 import { referenceTokens, withReference, type ReferenceFile } from '../shared/reference.ts'
 import { writeBriefing } from './briefing.ts'
+import { deliver } from './deliver.ts'
 import { Gatekeeper } from './gatekeeper.ts'
 import { redactDeep, redactText } from './redact.ts'
 import { BROWSER_COMMAND, readBrowserReply, SCREENSHOT_COMMAND } from '../shared/browser.ts'
@@ -138,6 +139,34 @@ export class RunManager {
     this.containersGone = true
     this.clearLeftovers()
     for (const run of this.deps.store.waitingRuns()) this.resumeIfDecided(run.id)
+  }
+
+  /** How many runs are using the computer. Those that wait for the user do not count, or unanswered questions would hold up every other bot. */
+  get running(): number {
+    return [...this.active.values()].filter(({ phase, isVisit }) => phase !== 'waiting' && !isVisit).length
+  }
+
+  /** Says no to what has waited longer than the bot's settings allow, and gives the runs that go on without an answer. Call now and then. */
+  expire(now = Date.now()): Run[] {
+    const { store } = this.deps
+    const expired = new Map<string, Run>()
+    for (const { id, runId, createdAt } of store.pendingApprovals()) {
+      const run = store.getRun(runId)
+      const hours = run && this.patienceOf(run)
+      // An answer before this one may have ended the run.
+      if (!run || hours === null || now - Date.parse(createdAt) < hours * 3_600_000 || store.getApproval(id)?.status !== 'pending') continue
+      this.decide(id, false, null, 'timeout')
+      expired.set(runId, run)
+    }
+    return [...expired.values()]
+  }
+
+  /** A bot that waits for another is held up by its questions too, so the shortest limit counts. What the settings say now counts, not when the run began. */
+  private patienceOf(run: Run): number | null {
+    const own = this.deps.store.getBot(run.botId)?.config.limits.maxWaitHours ?? null
+    const parent = run.parentRunId === null ? null : this.deps.store.getRun(run.parentRunId)
+    const above = parent && this.patienceOf(parent)
+    return own === null || above === null ? (own ?? above) : Math.min(own, above)
   }
 
   isActive(botId: string): boolean {
@@ -518,14 +547,14 @@ export class RunManager {
     if (step.type === 'approval') {
       const { status } = active.gatekeeper.step('step', step.id, text(step.message))
       if (status === 'approved') return succeeded('approved')
-      if (status === 'denied') await this.finish(active, 'stopped', `You said no at ${step.id}`)
+      if (status === 'denied') await this.finish(active, 'stopped', this.ranOut(active, step.id) ? `Nobody answered at ${step.id} in time` : `You said no at ${step.id}`)
       else this.pause(active, null)
       return 'later'
     }
     if (step.type === 'question') {
       const { status, answer } = active.gatekeeper.step('question', step.id, text(step.question))
       if (status === 'approved') return succeeded(answer)
-      if (status === 'denied') await this.finish(active, 'stopped', `You did not answer ${step.id}`)
+      if (status === 'denied') await this.finish(active, 'stopped', this.ranOut(active, step.id) ? `Nobody answered ${step.id} in time` : `You did not answer ${step.id}`)
       else this.pause(active, null)
       return 'later'
     }
@@ -653,6 +682,12 @@ export class RunManager {
         }
       }
     }
+  }
+
+  /** Whether the last answer at a step was no because there was none. */
+  private ranOut({ run }: ActiveRun, stepId: string): boolean {
+    const last = this.deps.store.runEvents(run.id).findLast(({ event }) => event.type === 'approval.decided' && 'stepId' in event.subject && event.subject.stepId === stepId)?.event
+    return last?.type === 'approval.decided' && last.by === 'timeout'
   }
 
   private async wait(active: ActiveRun, minutes: number): Promise<StepResult | 'later'> {
@@ -1121,7 +1156,17 @@ export class RunManager {
     const name = basename(path)
     const hash = this.deps.blobs.save(data)
     this.record(active, { type: 'artifact.saved', name, path, hash, size: data.length })
+    await this.deliver(active, name, hash, data)
     return `Saved ${name} (${data.length} bytes). The user can now download it.`
+  }
+
+  /** Copies a saved file to the folder the user chose. The bot is done either way, so a problem is for the user only. */
+  private async deliver(active: ActiveRun, name: string, hash: string, data: Uint8Array): Promise<void> {
+    const { saveTo } = active.config
+    if (saveTo === null || this.isTest(active.run)) return
+    const { to, problem } = await deliver(saveTo, name, data).then((path) => ({ to: path, problem: null }), (error: unknown) => ({ to: saveTo, problem: errorMessage(error) }))
+    this.record(active, { type: 'artifact.delivered', name, hash, to, problem })
+    if (problem !== null) this.deps.notify?.(`A file of ${active.config.name} did not reach its folder`, `${problem}. You can still download it in Mithril`, active.run.id)
   }
 
   private stepInProgress({ run }: ActiveRun): string {

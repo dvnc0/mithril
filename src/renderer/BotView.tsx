@@ -1,7 +1,7 @@
 import { useEffect, useState, type Dispatch, type SetStateAction } from 'react'
 import { defaultBot, handoffGroup, type Bot, type BotConfig } from '../shared/bot.ts'
 import type { Run } from '../shared/events.ts'
-import { MAX_UPLOAD_BYTES } from '../shared/ipc.ts'
+import { MAX_UPLOAD_BYTES, type RunQuery } from '../shared/ipc.ts'
 import type { McpServer } from '../shared/mcp.ts'
 import type { Approval } from '../shared/policy.ts'
 import type { Provider } from '../shared/provider.ts'
@@ -17,6 +17,7 @@ import { Canvas } from './Canvas.tsx'
 import { Icon } from './Icon.tsx'
 import { RunView } from './RunView.tsx'
 import { ErrorNote, StatusBadge, useAction } from './ui.tsx'
+import { useRunPages } from './useRunPages.ts'
 import { newTest, TestsTab } from './TestsTab.tsx'
 import { ImportReview, YamlEditor } from './YamlEditor.tsx'
 
@@ -34,13 +35,17 @@ type Props = {
   approvals: Approval[]
   runs: Run[]
   ready: boolean
+  loadRuns: (query: RunQuery) => Promise<Run[]>
+  /** The bot was paused or resumed. */
+  onChanged: () => void
+  onCopied: (copy: Bot) => void
   onSaved: (bot: Bot) => void
   onDeleted: () => void
   /** Whether leaving now would lose edits. */
   onDirty: (dirty: boolean) => void
 }
 
-type EditorProps = Pick<Props, 'bot' | 'workspace' | 'workspaces' | 'bots' | 'providers' | 'secrets' | 'servers' | 'imported' | 'runs' | 'onSaved' | 'onDeleted'> & {
+type EditorProps = Pick<Props, 'bot' | 'workspace' | 'workspaces' | 'bots' | 'providers' | 'secrets' | 'servers' | 'imported' | 'runs' | 'onSaved' | 'onDeleted' | 'onCopied'> & {
   onOpenRun: (runId: string) => void
   tab: Exclude<Tab, 'run' | 'memory' | 'history'>
   draft: BotConfig
@@ -53,7 +58,7 @@ type EditorProps = Pick<Props, 'bot' | 'workspace' | 'workspaces' | 'bots' | 'pr
 const TAB_LABELS: Record<Tab, string> = { run: 'Run', settings: 'Settings', steps: 'Steps', yaml: 'YAML', tests: 'Tests', memory: 'Memory', history: 'History' }
 
 /** The form, the canvas, and the YAML all edit one draft, so switching between them loses nothing. */
-export function BotView({ bot, workspace, workspaces, bots, imported, providers, secrets, servers, approvals, runs, ready, onSaved, onDeleted, onDirty }: Props) {
+export function BotView({ bot, workspace, workspaces, bots, imported, providers, secrets, servers, approvals, runs, ready, loadRuns, onChanged, onCopied, onSaved, onDeleted, onDirty }: Props) {
   const [tab, setTab] = useState<Tab>(bot ? 'run' : 'settings')
   const [original, setOriginal] = useState(() => bot?.config ?? imported?.config ?? defaultBot(providers[0]?.id))
   const [draft, setDraft] = useState(original)
@@ -88,10 +93,11 @@ export function BotView({ bot, workspace, workspaces, bots, imported, providers,
           ))}
         </nav>
       </header>
+      {bot && (bot.config.schedule || bot.config.trigger || bot.paused) && <PauseBar bot={bot} isWorkspacePaused={workspace.schedulesPaused} onChanged={onChanged} />}
       {isStale && dirty && <p className="warn">This bot was changed somewhere else. Saving replaces that change; discarding shows it.</p>}
       {bot && tab === 'run' && (
         <RunTab
-          bot={bot} runs={runs} approvals={approvals} ready={ready} shown={shownRun}
+          bot={bot} runs={runs} approvals={approvals} ready={ready} shown={shownRun} loadRuns={loadRuns}
           onTest={(task) => {
             setDraft((current) => ({ ...current, tests: [...current.tests, newTest(current.tests, task)] }))
             setTab('tests')
@@ -103,7 +109,7 @@ export function BotView({ bot, workspace, workspaces, bots, imported, providers,
       {tab !== 'run' && tab !== 'memory' && tab !== 'history' && (
         <EditorTabs
           key={version}
-          {...{ tab, draft, bot, workspace, workspaces, bots, providers, secrets, servers, imported, dirty, runs }}
+          {...{ tab, draft, bot, workspace, workspaces, bots, providers, secrets, servers, imported, dirty, runs, onCopied }}
           onOpenRun={(runId) => {
             setShownRun(runId)
             setTab('run')
@@ -134,13 +140,44 @@ export function BotView({ bot, workspace, workspaces, bots, imported, providers,
   )
 }
 
-type RunTabProps = { bot: Bot; runs: Run[]; approvals: Approval[]; ready: boolean; shown: string | null; onTest: (task: string) => void }
+const OLDER = '(older)'
 
-function RunTab({ bot, runs, approvals, ready, shown, onTest }: RunTabProps) {
+type RunTabProps = { bot: Bot; runs: Run[]; approvals: Approval[]; ready: boolean; shown: string | null; onTest: (task: string) => void; loadRuns: Props['loadRuns'] }
+
+/** Whether the bot starts by itself. Works right away, unlike the settings. */
+function PauseBar({ bot, isWorkspacePaused, onChanged }: { bot: Bot; isWorkspacePaused: boolean; onChanged: () => void }) {
+  const { busy, error, run: act } = useAction()
+  const { paused } = bot
+  const starts = bot.config.schedule && bot.config.trigger ? 'schedule and trigger' : bot.config.trigger ? 'trigger' : 'schedule'
+  return (
+    <div className="pause-bar">
+      <span className={paused || isWorkspacePaused ? 'warn' : 'hint'}>
+        {paused ? 'Paused. It does not start by itself, but you can start it.' : isWorkspacePaused ? 'Its workspace is paused, so it does not start by itself.' : `Starts by itself, by its ${starts}.`}
+      </span>
+      <button
+        type="button"
+        disabled={busy}
+        title={paused ? 'What came while it was paused is not made up for' : `Keeps the ${starts}. A run that is going on is not stopped`}
+        onClick={() =>
+          void act(async () => {
+            await call('bots:pause', { id: bot.id, paused: !paused })
+            onChanged()
+          })
+        }
+      >
+        {paused ? 'Resume bot' : 'Pause bot'}
+      </button>
+      <ErrorNote message={error} />
+    </div>
+  )
+}
+
+function RunTab({ bot, runs, approvals, ready, shown, onTest, loadRuns }: RunTabProps) {
   const [task, setTask] = useState('')
   const [files, setFiles] = useState<string[]>([])
   const [selectedId, setSelectedId] = useState(shown)
   const { busy, error, run: act } = useAction()
+  const { hasMore, isLoaded, loadOlder } = useRunPages({ botId: bot.id }, loadRuns)
   const selected = runs.find((run) => run.id === selectedId) ?? runs[0]
   const running = runs.some((run) => run.status === 'running')
   const waiting = runs.some((run) => run.status === 'waiting')
@@ -225,12 +262,13 @@ function RunTab({ bot, runs, approvals, ready, shown, onTest }: RunTabProps) {
       )}
       <ErrorNote message={error} />
       {runs.length > 1 && (
-        <select aria-label="Show run" value={selected?.id} onChange={(event) => setSelectedId(event.target.value)}>
-          {runs.map((run) => (
+        <select aria-label="Show run" value={selected?.id} onChange={(event) => (event.target.value === OLDER ? void act(loadOlder) : setSelectedId(event.target.value))}>
+          {runs.filter((run) => isLoaded(run) || run.id === selected?.id).map((run) => (
             <option key={run.id} value={run.id}>
               {new Date(run.startedAt).toLocaleString()}: {describeVerdict(run) ?? run.task.slice(0, 80)}
             </option>
           ))}
+          {hasMore && <option value={OLDER}>Load older runs…</option>}
         </select>
       )}
       {selected ? (
@@ -244,7 +282,7 @@ function RunTab({ bot, runs, approvals, ready, shown, onTest }: RunTabProps) {
 
 type Tab = 'run' | 'settings' | 'steps' | 'yaml' | 'tests' | 'memory' | 'history'
 
-function EditorTabs({ tab, draft, onDraft, dirty, onDiscard, bot, workspace, workspaces, bots, providers, secrets, servers, imported, runs, onOpenRun, onSaved, onDeleted, onValid }: EditorProps) {
+function EditorTabs({ tab, draft, onDraft, dirty, onDiscard, bot, workspace, workspaces, bots, providers, secrets, servers, imported, runs, onOpenRun, onSaved, onDeleted, onCopied, onValid }: EditorProps) {
   const [saved, setSaved] = useState(false)
   const [valid, setValid] = useState(true)
   const { busy, error, run: act } = useAction()
@@ -308,6 +346,15 @@ function EditorTabs({ tab, draft, onDraft, dirty, onDiscard, bot, workspace, wor
         {bot && tab === 'settings' && (
           <>
             <span className="spacer" />
+            <button
+              type="button"
+              className="quiet"
+              disabled={busy || dirty}
+              title="Makes another bot with these settings, and an empty computer and memory"
+              onClick={() => void act(async () => onCopied(await call('bots:duplicate', bot.id)))}
+            >
+              Duplicate
+            </button>
             {workspaces.length > 1 && (
               <select
                 className="move"

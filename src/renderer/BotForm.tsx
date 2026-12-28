@@ -6,11 +6,13 @@ import type { Provider } from '../shared/provider.ts'
 import type { ReferenceFile } from '../shared/reference.ts'
 import type { Secret } from '../shared/secret.ts'
 import { hasSoftware } from '../shared/software.ts'
+import { AheadFields } from './AheadFields.tsx'
+import { call } from './api.ts'
 import { ModelChoice, RoutingFields } from './ModelFields.tsx'
 import { ReferenceFields } from './ReferenceFields.tsx'
 import { ScheduleFields } from './ScheduleFields.tsx'
 import { TriggerFields } from './TriggerFields.tsx'
-import { Field, NumberField } from './ui.tsx'
+import { ErrorNote, Field, NumberField, useAction } from './ui.tsx'
 
 type Props = {
   config: BotConfig; providers: Provider[]; secrets: Secret[]; servers: McpServer[]; saved: Bot | null
@@ -196,7 +198,19 @@ export function BotForm({ config, providers, secrets, servers, saved, onChange, 
               onChange={(event) => setLimit({ maxAnswerTokens: Number.isNaN(event.target.valueAsNumber) ? null : event.target.valueAsNumber })}
             />
           </Field>
+          <Field label="Wait for an answer (hours)" hint="Then what it asked for counts as refused. Blank: it waits until you answer, and does nothing else meanwhile">
+            <input
+              type="number"
+              step="any"
+              value={config.limits.maxWaitHours ?? ''}
+              onChange={(event) => setLimit({ maxWaitHours: Number.isNaN(event.target.valueAsNumber) ? null : event.target.valueAsNumber })}
+            />
+          </Field>
         </div>
+      </fieldset>
+      <fieldset className="card">
+        <legend>Folder for files</legend>
+        <SaveToField value={config.saveTo} onChange={(saveTo) => update({ saveTo })} />
       </fieldset>
       <fieldset className="card">
         <legend>Schedule</legend>
@@ -206,21 +220,47 @@ export function BotForm({ config, providers, secrets, servers, saved, onChange, 
         <legend>Trigger</legend>
         <TriggerFields config={config} servers={servers} saved={saved} onChange={(trigger) => update({ trigger })} />
       </fieldset>
+      {(config.schedule || config.trigger) && <AheadFields config={config} saved={saved} servers={servers} secrets={secrets} onChange={onChange} />}
     </>
+  )
+}
+
+/** A folder that gets a copy of what the bot saves. */
+function SaveToField({ value, onChange }: { value: string | null; onChange: (value: string | null) => void }) {
+  const { busy, error, run: act } = useAction()
+  return (
+    <div className="stack">
+      <p className="hint">You can always download the files a bot saves from its run. Choose a folder to get a copy of each one there too. Nothing in it is replaced, and the bot cannot see it.</p>
+      <div className="actions">
+        <code className="path">{value ?? 'No folder'}</code>
+        {value !== null && (
+          <button type="button" className="quiet" onClick={() => onChange(null)}>
+            Stop copying
+          </button>
+        )}
+        <button type="button" disabled={busy} onClick={() => void act(async () => onChange((await call('workspaces:chooseFolder')) ?? value))}>
+          Choose where to save
+        </button>
+      </div>
+      <ErrorNote message={error} />
+    </div>
   )
 }
 
 /** A list edited as text. The text is kept as typed, so blank lines do not vanish while editing. */
 function LinesInput({ value, separator, placeholder, onChange }: { value: string[]; separator: RegExp; placeholder?: string; onChange: (value: string[]) => void }) {
   const [text, setText] = useState(() => value.join('\n'))
+  const read = (typed: string) => typed.split(separator).map((line) => line.trim()).filter(Boolean)
+  // Something else can add to the list, such as allowing things ahead of time.
+  const isCurrent = JSON.stringify(read(text)) === JSON.stringify(value)
   return (
     <textarea
       rows={3}
-      value={text}
+      value={isCurrent ? text : value.join('\n')}
       placeholder={placeholder}
       onChange={(event) => {
         setText(event.target.value)
-        onChange(event.target.value.split(separator).map((line) => line.trim()).filter(Boolean))
+        onChange(read(event.target.value))
       }}
     />
   )

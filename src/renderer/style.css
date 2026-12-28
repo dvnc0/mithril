@@ -286,3 +286,10 @@ progress { accent-color: var(--accent); vertical-align: middle; }
 .chat-choice { max-width: 280px; }
 .chat-model { max-width: 720px; padding-top: 10px; }
 .example { white-space: normal; text-align: left; }
+.overview { display: flex; flex-direction: column; gap: 8px; margin-bottom: 22px; }
+.overview h2 { color: var(--text); font-size: 15px; margin: 0; }
+.overview p { margin: 0; }
+.tools li.ahead { flex-direction: row; align-items: center; justify-content: space-between; gap: 12px; }
+.ahead > span { min-width: 0; overflow-wrap: anywhere; }
+.pause-bar { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+.side-icon.is-paused { opacity: 0.4; }

@@ -131,6 +131,12 @@ export function BotAccess({ config }: { config: BotConfig }) {
           <dd>{describeTrigger(config.trigger)}{config.trigger.type === 'folder' && ', which lets it read those files'}</dd>
         </>
       )}
+      {config.saveTo !== null && (
+        <>
+          <dt>Puts the files it saves into</dt>
+          <dd>{config.saveTo}</dd>
+        </>
+      )}
       {handoffTargets(config).length > 0 && (
         <>
           <dt>Hands work to</dt>

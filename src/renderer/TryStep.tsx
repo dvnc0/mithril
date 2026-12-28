@@ -89,7 +89,7 @@ function namesIn(step: Step): string[] {
 
 /** What the steps gave in the latest real run, as examples. */
 async function valuesOfLastRun(botId: string): Promise<Record<string, string>> {
-  const runs = (await call('runs:list')).filter((run) => run.botId === botId).slice(0, 5)
+  const runs = await call('runs:list', { botId, limit: 5 })
   for (const { id } of runs) {
     const events: AuditEvent[] = (await call('runs:events', id)).map(({ event }) => event)
     const started = events.find((event) => event.type === 'run.started')
