@@ -1,10 +1,10 @@
 import {
-  Background, Controls, Handle, MarkerType, Position, ReactFlow, ReactFlowProvider, useReactFlow,
+  Background, Controls, Handle, MarkerType, Position, ReactFlow, ReactFlowProvider, useReactFlow, useUpdateNodeInternals,
   type Edge as FlowEdge, type Node, type NodeChange, type NodeProps, type OnNodesChange,
 } from '@xyflow/react'
 import '@xyflow/react/dist/style.css'
 import { useEffect, useRef, useState } from 'react'
-import { firstStep, PORTS, workflowProblems, type Port, type Step, type StepType, type Workflow } from '../shared/workflow.ts'
+import { firstStep, portsOf, workflowProblems, type Port, type Step, type StepType, type Workflow } from '../shared/workflow.ts'
 import type { Bot, BotConfig } from '../shared/bot.ts'
 import type { McpServer } from '../shared/mcp.ts'
 import type { Provider } from '../shared/provider.ts'
@@ -28,7 +28,12 @@ const NO_WORKFLOW: Workflow = { steps: [], edges: [] }
 
 const DRAG_TYPE = 'application/x-mithril-step'
 const NODE_TYPES = { step: StepCard }
-const PORT_LABELS: Record<Port, string> = { next: '', true: 'yes', false: 'no', again: 'again', done: 'done', item: 'each item', error: 'if it fails' }
+const PORT_LABELS: Record<Exclude<Port, `is ${string}`>, string> = {
+  next: '', true: 'yes', false: 'no', again: 'again', done: 'done', item: 'each item', error: 'if it fails', denied: 'if you say no', limit: 'if it gives up', other: 'anything else',
+}
+const labelOf = (port: Port) => (port in PORT_LABELS ? PORT_LABELS[port as keyof typeof PORT_LABELS] : port.slice(3))
+/** The canvas looks for these in the page, where quotes in the text of a case would get in the way. */
+const handleOf = (port: Port) => encodeURIComponent(port)
 
 export const Canvas = (props: Props) => (
   <ReactFlowProvider>
@@ -68,7 +73,7 @@ function Editor({ config, bot, servers, botNames, providers, onChange, onOpenRun
   const edges = workflow.edges.map(({ from, to, when }): FlowEdge => {
     const id = `${from} ${when}`
     return {
-      id, source: from, target: to, sourceHandle: when, label: PORT_LABELS[when], selected: id === selectedEdge,
+      id, source: from, target: to, sourceHandle: handleOf(when), label: labelOf(when), selected: id === selectedEdge,
       type: 'smoothstep', markerEnd: { type: MarkerType.ArrowClosed },
     }
   })
@@ -146,7 +151,7 @@ function Editor({ config, bot, servers, botNames, providers, onChange, onOpenRun
               if (removed.length > 0) onChange((current) => ({ ...current, edges: current.edges.filter(({ from, when }) => !removed.includes(`${from} ${when}`)) }))
             }}
             onConnect={({ source, target, sourceHandle }) =>
-              onChange((current) => connect(current, { from: source, to: target, when: (sourceHandle ?? 'next') as Port }))
+              onChange((current) => connect(current, { from: source, to: target, when: decodeURIComponent(sourceHandle ?? 'next') as Port }))
             }
             deleteKeyCode={['Delete', 'Backspace']}
             forceColorMode="dark"
@@ -196,7 +201,11 @@ function Editor({ config, bot, servers, botNames, providers, onChange, onOpenRun
 }
 
 function StepCard({ data: { step, problem, first } }: NodeProps<StepNode>) {
-  const ports = PORTS[step.type].filter((port) => port !== 'error')
+  const all = portsOf(step)
+  const ports = all.filter((port) => port !== 'error')
+  const refresh = useUpdateNodeInternals()
+  // The canvas does not notice by itself when a step gets other ways out.
+  useEffect(() => refresh(step.id), [step.id, ports.join('\n')])
   return (
     <div className={`step-card${problem ? ' step-problem' : ''}`}>
       <Handle type="target" position={Position.Top} />
@@ -208,9 +217,9 @@ function StepCard({ data: { step, problem, first } }: NodeProps<StepNode>) {
       <strong>{step.id}</strong>
       <div className="step-summary">{problem ?? summary(step).split('\n')[0]}</div>
       {ports.map((port, index) => (
-        <Handle key={port} id={port} type="source" position={Position.Bottom} style={{ left: `${((index + 1) * 100) / (ports.length + 1)}%` }} title={PORT_LABELS[port]} />
+        <Handle key={port} id={handleOf(port)} type="source" position={Position.Bottom} style={{ left: `${((index + 1) * 100) / (ports.length + 1)}%` }} title={labelOf(port)} />
       ))}
-      {ports.length < PORTS[step.type].length && <Handle id="error" className="handle-error" type="source" position={Position.Right} title={PORT_LABELS.error} />}
+      {ports.length < all.length && <Handle id="error" className="handle-error" type="source" position={Position.Right} title={PORT_LABELS.error} />}
     </div>
   )
 }

@@ -179,33 +179,37 @@ export function BotForm({ config, providers, secrets, servers, saved, onChange, 
       </fieldset>
       <fieldset className="card">
         <legend>Limits per run</legend>
-        <div className="row">
-          <NumberField label="Agent turns" value={config.limits.maxTurns} step={1} onChange={(maxTurns) => setLimit({ maxTurns })} />
-          <NumberField label="Tokens" value={config.limits.maxTokens} step={1000} onChange={(maxTokens) => setLimit({ maxTokens })} />
-          <NumberField label="Minutes" value={config.limits.maxMinutes} step={1} onChange={(maxMinutes) => setLimit({ maxMinutes })} />
-          <Field label="Cost ($)" hint="Blank for no limit">
-            <input
-              type="number"
-              step="any"
-              value={config.limits.maxCostUsd ?? ''}
-              onChange={(event) => setLimit({ maxCostUsd: Number.isNaN(event.target.valueAsNumber) ? null : event.target.valueAsNumber })}
-            />
-          </Field>
-          <Field label="Longest answer (tokens)" hint="Blank: up to 16,000 on OpenRouter, no limit elsewhere">
-            <input
-              type="number"
-              value={config.limits.maxAnswerTokens ?? ''}
-              onChange={(event) => setLimit({ maxAnswerTokens: Number.isNaN(event.target.valueAsNumber) ? null : event.target.valueAsNumber })}
-            />
-          </Field>
-          <Field label="Wait for an answer (hours)" hint="Then what it asked for counts as refused. Blank: it waits until you answer, and does nothing else meanwhile">
-            <input
-              type="number"
-              step="any"
-              value={config.limits.maxWaitHours ?? ''}
-              onChange={(event) => setLimit({ maxWaitHours: Number.isNaN(event.target.valueAsNumber) ? null : event.target.valueAsNumber })}
-            />
-          </Field>
+        <div className="stack">
+          <div className="row">
+            <NumberField label="Agent turns" value={config.limits.maxTurns} step={1} onChange={(maxTurns) => setLimit({ maxTurns })} />
+            <NumberField label="Tokens" value={config.limits.maxTokens} step={1000} onChange={(maxTokens) => setLimit({ maxTokens })} />
+            <NumberField label="Minutes" value={config.limits.maxMinutes} step={1} onChange={(maxMinutes) => setLimit({ maxMinutes })} />
+          </div>
+          <div className="row">
+            <Field label="Cost ($)" hint="Blank for no limit">
+              <input
+                type="number"
+                step="any"
+                value={config.limits.maxCostUsd ?? ''}
+                onChange={(event) => setLimit({ maxCostUsd: Number.isNaN(event.target.valueAsNumber) ? null : event.target.valueAsNumber })}
+              />
+            </Field>
+            <Field label="Longest answer (tokens)" hint="Blank: up to 16,000 on OpenRouter, no limit elsewhere">
+              <input
+                type="number"
+                value={config.limits.maxAnswerTokens ?? ''}
+                onChange={(event) => setLimit({ maxAnswerTokens: Number.isNaN(event.target.valueAsNumber) ? null : event.target.valueAsNumber })}
+              />
+            </Field>
+            <Field label="Wait for an answer (hours)" hint="Then what it asked for counts as refused. Blank: it waits until you answer, and does nothing else meanwhile">
+              <input
+                type="number"
+                step="any"
+                value={config.limits.maxWaitHours ?? ''}
+                onChange={(event) => setLimit({ maxWaitHours: Number.isNaN(event.target.valueAsNumber) ? null : event.target.valueAsNumber })}
+              />
+            </Field>
+          </div>
         </div>
       </fieldset>
       <fieldset className="card">

@@ -1,3 +1,4 @@
+import { updateStep } from '../renderer/steps.ts'
 import { describe, expect, test } from 'vitest'
 import { botProblems, BotConfig, defaultBot, type Bot } from './bot.ts'
 import { fromYaml, toYaml } from './document.ts'
@@ -50,6 +51,10 @@ describe('workflow checks', () => {
     ['a secret it lacks', flow([ask('a', '{{secrets.KEY}}')], []), 'may not use'],
     ['a broken condition', flow([{ id: 'c', type: 'condition', if: '==' }], []), 'c:'],
     ['a loop that never repeats', flow([{ id: 'l', type: 'loop', until: 'true' }], []), 'again'],
+    ['a case that is not there', flow([{ id: 's', type: 'switch', value: 'x', cases: ['a'] }, ask('b')], [{ from: 's', to: 'b', when: 'is b' }]), 'no “is b”'],
+    ['two equal cases', flow([{ id: 's', type: 'switch', value: 'x', cases: ['a', 'A'] }], []), 'two cases'],
+    ['a step after a stop', flow([{ id: 's', type: 'stop', outcome: 'completed' }, ask('b')], [{ from: 's', to: 'b' }]), 'no “next”'],
+    ['a failure without a reason', flow([{ id: 's', type: 'stop', outcome: 'failed' }], []), 'Say why'],
   ])('reports %s', (_name, workflow, problem) => expect(workflowProblems(workflow).join()).toContain(problem))
 
   test('accepts loops, branches that join, and known values', () => {
@@ -121,4 +126,12 @@ test('a shell step needs shell access', () => {
   const config = { ...workflowBot('W'), workflow: flow([{ id: 's', type: 'shell', command: 'ls' }], []) }
   expect(BotConfig.safeParse(config).success).toBe(true)
   expect(BotConfig.safeParse({ ...config, policy: { ...config.policy, shell: 'deny' } }).success).toBe(false)
+})
+
+test('connections of a switch follow its cases', () => {
+  const step = (...cases: string[]) => ({ id: 's', type: 'switch' as const, value: 'x', cases })
+  const before = flow([step('a', 'b'), ask('x'), ask('y')], [{ from: 's', to: 'x', when: 'is a' }, { from: 's', to: 'y', when: 'is b' }])
+  expect(updateStep(before, step('c', 'b')).edges.map(({ when }) => when)).toEqual(['is c', 'is b'])
+  expect(updateStep(before, step('b')).edges.map(({ when }) => when)).toEqual(['is b'])
+  expect(updateStep(before, step('a', 'b', 'c')).edges).toEqual(before.edges)
 })

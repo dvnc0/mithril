@@ -708,3 +708,83 @@ test('the user can talk to the agent of a workflow, but not between steps', asyn
   await until(run, 'stopped')
   expect(() => runs.say(run.id, 'And now?')).toThrow(/Only agents/)
 })
+
+test('a loop that gives up takes its own way out, if there is one', async () => {
+  const steps = [shell('a'), { id: 'l', type: 'loop', until: 'false', maxTimes: 1 }, { id: 'fine', type: 'message', text: 'fine' }, { id: 'gave-up', type: 'message', text: 'gave up' }]
+  const edges = [...line('a', 'l'), { from: 'l', to: 'a', when: 'again' }, { from: 'l', to: 'fine', when: 'done' }, { from: 'l', to: 'gave-up', when: 'limit' }]
+  const run = runs.start(save('W', steps, edges), '')
+  await until(run, 'completed')
+  expect(commands).toHaveLength(2)
+  expect(finished(run).slice(-2)).toEqual(['l:limit:Stopped after repeating 1 times', 'gave-up:next:gave up'])
+  const met = runs.start(save('M', steps.with(1, { id: 'l', type: 'loop', until: 'true', maxTimes: 1 }), edges), '')
+  await until(met, 'completed')
+  expect(finished(met).at(-1)).toBe('fine:next:fine')
+})
+
+test('a switch goes the way of the matching case, or else the other way', async () => {
+  const bot = save('W', [
+    { id: 'sort', type: 'switch', value: ' {{task}} ', cases: ['Billing', 'a "bug"'] },
+    { id: 'pay', type: 'message', text: 'pay {{sort.output}}' }, { id: 'fix', type: 'message', text: 'fix' }, { id: 'rest', type: 'message', text: 'rest {{sort.output}}' },
+  ], [{ from: 'sort', to: 'pay', when: 'is Billing' }, { from: 'sort', to: 'fix', when: 'is a "bug"' }, { from: 'sort', to: 'rest', when: 'other' }])
+  for (const [task, last] of [['billing', 'pay:next:pay Billing'], ['a "bug"', 'fix:next:fix'], ['bill', 'rest:next:rest bill']] as const) {
+    const run = runs.start(bot, task)
+    await until(run, 'completed')
+    expect(finished(run).at(-1)).toBe(last)
+  }
+})
+
+test('a stop step ends the run as failed with its reason, and such a run is not continued', async () => {
+  respond = () => ({ exitCode: 1, output: 'boom' })
+  const bot = save('W', [shell('bad'), { id: 'end', type: 'stop', outcome: 'failed', message: 'No good: {{bad.output}}' }], [{ from: 'bad', to: 'end', when: 'error' }])
+  const run = runs.start(bot, '')
+  await until(run, 'failed')
+  expect(store.getRun(run.id)?.reason).toBe('No good: boom')
+  expect(() => runs.continueRun(run.id)).toThrow(/on purpose/)
+})
+
+test('a stop step ends a for-each early, and without a message the answer stays', async () => {
+  const bot = save('W', [
+    { id: 'all', type: 'each', items: 'a\nb\nc' }, { id: 'show', type: 'message', text: '{{all.item}}' },
+    { id: 'found', type: 'condition', if: 'all.item == "b"' }, { id: 'end', type: 'stop', outcome: 'completed' }, shell('after'),
+  ], [{ from: 'all', to: 'show', when: 'item' }, ...line('show', 'found'), { from: 'found', to: 'end', when: 'true' }, { from: 'all', to: 'after', when: 'done' }])
+  const run = runs.start(bot, '')
+  await until(run, 'completed')
+  expect(commands).toEqual([])
+  expect(finished(run).filter((entry) => entry.startsWith('show'))).toEqual(['show:next:a', 'show:next:b'])
+  const loud = runs.start(save('L', [{ id: 'hi', type: 'message', text: 'hi' }, { id: 'end', type: 'stop', outcome: 'completed', message: 'Bye' }], line('hi', 'end')), '')
+  await until(loud, 'completed')
+  expect(answerOf(store.runEvents(loud.id).map(({ event }) => event))).toBe('Bye')
+  const quiet = runs.start(save('Q', [{ id: 'hi', type: 'message', text: 'hi' }, { id: 'end', type: 'stop', outcome: 'completed' }], line('hi', 'end')), '')
+  await until(quiet, 'completed')
+  expect(answerOf(store.runEvents(quiet.id).map(({ event }) => event))).toBe('hi')
+})
+
+test('a refused approval goes its own way if there is one, also when nobody answered', async () => {
+  const bot = save('W', [{ id: 'ok', type: 'approval', message: 'Go?' }, shell('go'), { id: 'no', type: 'message', text: 'No: {{ok.output}}' }], [{ from: 'ok', to: 'go' }, { from: 'ok', to: 'no', when: 'denied' }],
+    { limits: { ...defaultBot(providerId).limits, maxWaitHours: 1 } })
+  const run = runs.start(bot, '')
+  await until(run, 'waiting')
+  answer(false)
+  await until(run, 'completed')
+  expect(finished(run)).toEqual(['ok:denied:denied', 'no:next:No: denied'])
+  const ignored = runs.start(bot, '')
+  await until(ignored, 'waiting')
+  runs.expire(Date.now() + 2 * 3_600_000)
+  await until(ignored, 'completed')
+  expect(finished(ignored).at(-1)).toBe('no:next:No: nobody answered')
+  expect(commands).toEqual([])
+})
+
+test('a question with choices takes only one of them', async () => {
+  const bot = save('W', [{ id: 'ask', type: 'question', question: 'Which?', choices: ['Red', '{{task}}', ' red2 '] }], [])
+  const run = runs.start(bot, 'Blue')
+  await until(run, 'waiting')
+  const [question] = store.pendingApprovals()
+  expect(question?.subject).toMatchObject({ choices: ['Red', 'Blue', 'red2'] })
+  expect(() => runs.decide(question?.id ?? '', true, 'Green')).toThrow('Red, Blue')
+  expect(() => runs.decide(question?.id ?? '', true)).toThrow('Red, Blue')
+  expect(statusOf(run)).toBe('waiting')
+  runs.decide(question?.id ?? '', true, 'blue ')
+  await until(run, 'completed')
+  expect(finished(run)).toEqual(['ask:next:Blue'])
+})

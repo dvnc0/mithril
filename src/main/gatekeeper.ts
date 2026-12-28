@@ -97,9 +97,9 @@ export class Gatekeeper {
    * The user's answer to an approval or question step. Each answer counts once, since a loop can come
    * back to the step.
    */
-  step(kind: 'step' | 'question', stepId: string, message: string): { status: 'approved' | 'denied' | 'pending'; answer: string } {
+  step(kind: 'step' | 'question', stepId: string, message: string, choices: string[] = []): { status: 'approved' | 'denied' | 'pending'; answer: string } {
     const approval = this.find((subject) => subject.kind === kind && subject.stepId === stepId)
-    if (!approval) this.request({ kind, stepId, message })
+    if (!approval) this.request(kind === 'question' ? { kind, stepId, message, choices } : { kind, stepId, message })
     if (approval?.status !== 'approved' && approval?.status !== 'denied') return { status: 'pending', answer: '' }
     this.store.setApprovalStatus(approval.id, 'used')
     return { status: approval.status, answer: approval.answer ?? '' }

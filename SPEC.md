@@ -130,7 +130,7 @@ workflow:
     - { from: check, to: publish }
 ```
 
-- **Step types:** `agent`, `shell`, `code` (TypeScript), `browser`, `http`, `mcp` (a connected tool), `condition`, `loop`, `approval`, `question`, `message`, `memory`,
+- **Step types:** `agent`, `shell`, `code` (TypeScript), `browser`, `http`, `mcp` (a connected tool), `condition`, `switch`, `loop`, `stop`, `approval`, `question`, `message`, `memory`,
   `wait`, `pick` (a value out of JSON), `file`, `handoff`.
 - **Handoff:** the target bot runs in its own sandbox with its own secrets and policy. Only declared
   inputs and files cross, and both sides are audited. Handoff cycles are rejected at save time.
@@ -301,7 +301,8 @@ Known limits:
 ### Milestone 4 notes
 
 - **Workflows run one step at a time.** Each bot has one computer, so steps do not run in parallel. Every step has
-  one way out, except conditions (`true`, `false`) and loops (`again`, `done`). Only a loop may lead backwards.
+  one way out, except conditions (`true`, `false`), switches (`is …` for each case, `other`), loops (`again`, `done`, `limit`)
+  and approvals (`next`, `denied`). `stop` has none. Only a loop may lead backwards.
 - **Mithril runs workflows itself** instead of using Strands' `Graph`, because steps such as approvals and
   handoffs belong to the main process. Each agent step is a fresh agent that sees only its prompt.
 - **The audit log is the workflow's state.** A resumed run finds its place from the steps the log says are done.
@@ -396,7 +397,7 @@ Known limits:
 - **The database is what runs.** Files are compared with it and with what both were when they last agreed, so a change on one
   side goes to the other, and a change on both is a conflict. Files go through the same checks as any save.
 - **Changes that add access wait.** `src/shared/review.ts` has one check per setting, and the compiler requires one for each new
-  setting. In a workflow with approvals, any change to approvals, conditions, loops or connections between steps waits.
+  setting. In a workflow with approvals, any change to approvals, conditions, switches, loops or connections between steps waits.
 - **The review setting is not in the folder,** so a commit cannot turn it off. A decision names the content it was made about and
   fails if the file has changed since.
 - **Links are refused** and writing replaces the name rather than following it, because a repository can contain links to anywhere.
@@ -468,7 +469,7 @@ Known limits:
 - **The plain checks come first.** Only if they pass does the bot's main model compare the answer with what was expected. That call is part of
   the run: logged, and within its cost and token limits. It gets no tools, and anything but PASS counts as not passed.
 - The answer that is checked can try to talk the model into passing it. A verdict is a hint for the user; nothing else depends on it.
-- A run that fails, hits a limit or is refused an approval step does not pass. One that the user stops, or that is cut off when Mithril closes,
+- A run that fails, hits a limit or is refused an approval step without a way on for that does not pass. One that the user stops, or that is cut off when Mithril closes,
   has no verdict.
 - Results belong to the settings a run had. They count for each version that differs only in its tests.
 - Tests that wait for their turn are forgotten when Mithril closes.
@@ -515,6 +516,10 @@ Known limits:
 - **For each** has no end marker: a step in its body without a way on returns to the innermost `each` around it. Nothing outside may lead into a body.
 - **Results of agents** are read from the log of the `give_result` call, not from the text of the answer.
 - **A tried step** runs as a workflow of one step, with examples as its scope. The stored settings leave out the unfinished workflow.
+
+- **Ways out that are not connected** keep the old meaning: without `limit` a loop that gives up goes to `done`, and without `denied` a refused
+  approval ends the run. So workflows from before these existed run as they did.
+- **A choice is checked where it is decided,** in the main process, so the window, the CLI and answers from elsewhere follow the same rule.
 
 ### Bots that run unattended
 

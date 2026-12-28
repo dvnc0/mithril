@@ -1,4 +1,4 @@
-import { PORTS, renameStep, Step, type Edge, type Port, type StepType, type Workflow } from '../shared/workflow.ts'
+import { casePort, portsOf, renameStep, Step, type Edge, type Port, type StepType, type Workflow } from '../shared/workflow.ts'
 
 export const STEP_LABELS: Record<StepType, { name: string; about: string }> = {
   agent: { name: 'Agent', about: 'The AI works on a prompt, using the bot’s computer' },
@@ -8,6 +8,8 @@ export const STEP_LABELS: Record<StepType, { name: string; about: string }> = {
   http: { name: 'API request', about: 'Call an API and use its answer' },
   mcp: { name: 'Connected tool', about: 'Call a tool from one of your connections' },
   condition: { name: 'Condition', about: 'Go one of two ways' },
+  switch: { name: 'Switch', about: 'Go one of several ways, depending on a value' },
+  stop: { name: 'Stop', about: 'End the run here, as completed or failed' },
   loop: { name: 'Loop', about: 'Go back and repeat until something is true' },
   each: { name: 'For each', about: 'Do steps for every item of a list' },
   approval: { name: 'Approval', about: 'Ask you before continuing' },
@@ -24,7 +26,7 @@ export const STEP_LABELS: Record<StepType, { name: string; about: string }> = {
 export const STEP_GROUPS: { name: string; types: StepType[] }[] = [
   { name: 'Bots', types: ['agent', 'handoff'] },
   { name: 'Actions', types: ['shell', 'code', 'browser', 'http', 'mcp', 'file'] },
-  { name: 'Flow', types: ['condition', 'loop', 'each', 'wait'] },
+  { name: 'Flow', types: ['condition', 'switch', 'loop', 'each', 'wait', 'stop'] },
   { name: 'You', types: ['approval', 'question', 'message'] },
   { name: 'Data', types: ['pick', 'memory'] },
 ]
@@ -37,12 +39,14 @@ const BLANK: { [T in StepType]: Omit<Extract<Step, { type: T }>, 'id'> } = {
   browser: { type: 'browser', action: 'open', url: 'https://', target: '', text: '', allowFailure: false },
   mcp: { type: 'mcp', server: '', tool: '', input: {}, allowFailure: false },
   condition: { type: 'condition', if: '' },
+  switch: { type: 'switch', value: '', cases: [] },
+  stop: { type: 'stop', outcome: 'failed', message: '' },
   loop: { type: 'loop', until: '', maxTimes: 5 },
   each: { type: 'each', items: '', maxItems: 50 },
   approval: { type: 'approval', message: '' },
   file: { type: 'file', action: 'write', path: '', content: '' },
   message: { type: 'message', text: '', notify: false },
-  question: { type: 'question', question: '' },
+  question: { type: 'question', question: '', choices: [] },
   memory: { type: 'memory', action: 'remember', key: '', value: '' },
   wait: { type: 'wait', minutes: 5 },
   pick: { type: 'pick', source: '', path: '' },
@@ -72,8 +76,11 @@ export function layout({ steps, edges }: Workflow): Map<string, Point> {
   )
 }
 
+/** Ways out that are only for when things do not go as planned, so a new step is not put there by itself. */
+const ASIDE: Port[] = ['again', 'error', 'denied', 'limit']
+
 const freePort = ({ edges }: Workflow, step: Step): Port | undefined =>
-  PORTS[step.type].find((port) => port !== 'again' && port !== 'error' && !edges.some(({ from, when }) => from === step.id && when === port))
+  portsOf(step).find((port) => !ASIDE.includes(port) && !edges.some(({ from, when }) => from === step.id && when === port))
 
 /** Adds a step. Without a position it goes below `after`, or the last step, and is connected to it. */
 export function addStep(workflow: Workflow, type: StepType, position: Point | null, after: string | null): { workflow: Workflow; id: string } {
@@ -84,7 +91,7 @@ export function addStep(workflow: Workflow, type: StepType, position: Point | nu
   const previous = position ? undefined : (workflow.steps.find((step) => step.id === after) ?? workflow.steps.at(-1))
   const port = previous && freePort(workflow, previous)
   const above = previous && places.get(previous.id)
-  const place = position ?? (above ? { x: above.x + (port === 'false' ? GAP.x : 0), y: above.y + GAP.y } : { x: 0, y: 0 })
+  const place = position ?? (above ? { x: above.x + (port === 'false' ? 1 : previous?.type === 'switch' && port ? portsOf(previous).indexOf(port) : 0) * GAP.x, y: above.y + GAP.y } : { x: 0, y: 0 })
   // Fixing every position keeps the other steps still when one is added.
   const steps = workflow.steps.map((step) => ({ ...step, position: step.position ?? places.get(step.id) }))
   const edges: Edge[] = previous && port ? [...workflow.edges, { from: previous.id, to: id, when: port }] : workflow.edges
@@ -103,9 +110,21 @@ export const connect = (workflow: Workflow, edge: Edge): Workflow => ({
 })
 
 export const updateStep = (workflow: Workflow, step: Step): Workflow => ({
-  ...workflow,
+  edges: followCases(workflow, step),
   steps: workflow.steps.map((other) => (other.id === step.id ? step : other)),
 })
+
+/** Keeps the connections of a switch when one of its cases is reworded, and drops those of a case that is gone. */
+function followCases({ steps, edges }: Workflow, step: Step): Edge[] {
+  const before = steps.find(({ id }) => id === step.id)
+  if (step.type !== 'switch' || before?.type !== 'switch') return edges
+  const ports = portsOf(step)
+  return edges.flatMap((edge) => {
+    if (edge.from !== step.id || ports.includes(edge.when)) return [edge]
+    const reworded = before.cases.length === step.cases.length ? step.cases[before.cases.findIndex((value) => casePort(value) === edge.when)] : undefined
+    return reworded === undefined ? [] : [{ ...edge, when: casePort(reworded) }]
+  })
+}
 
 /** Returns a message for the user when the name cannot be used. */
 export function tryRename(workflow: Workflow, from: string, to: string): Workflow | string {
@@ -142,6 +161,10 @@ export function summary(step: Step): string {
       return step.tool ? `${step.server}: ${step.tool}` : ''
     case 'condition':
       return `If ${step.if}`
+    case 'switch':
+      return `Depending on ${step.value}`
+    case 'stop':
+      return `${step.outcome === 'failed' ? 'As failed' : 'As completed'}${step.message ? `: ${step.message}` : ''}`
     case 'loop':
       return `Until ${step.until}`
     case 'each':

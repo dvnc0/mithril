@@ -44,9 +44,16 @@ export const ApprovalSubject = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('secret'), name: z.string(), host: z.string() }),
   z.object({ kind: z.literal('step'), stepId: z.string(), message: z.string() }),
   /** Approving a question means answering it. */
-  z.object({ kind: z.literal('question'), stepId: z.string(), message: z.string() }),
+  z.object({ kind: z.literal('question'), stepId: z.string(), message: z.string(), choices: z.array(z.string()).default([]) }),
 ])
 export type ApprovalSubject = z.infer<typeof ApprovalSubject>
+
+/** The answer as the bot gets it, or null if it is not one of the choices the question gives. */
+export function acceptedAnswer(subject: ApprovalSubject, answer: string): string | null {
+  if (subject.kind !== 'question' || subject.choices.length === 0) return answer
+  const same = (text: string) => text.trim().toLowerCase()
+  return subject.choices.find((choice) => same(choice) === same(answer)) ?? null
+}
 
 /** `used` is an approved tool call that has since run, so the approval cannot cover another call. */
 export const ApprovalStatus = z.enum(['pending', 'approved', 'denied', 'used', 'cancelled'])

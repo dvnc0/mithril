@@ -66,6 +66,13 @@ export const Step = z.discriminatedUnion('type', [
     allowFailure,
   }),
   step('condition', { if: z.string().min(1, 'Enter a condition') }),
+  /** Goes the way of the first case that is the same as the value, whatever its case, or else `other`. */
+  step('switch', {
+    value: Text.min(1, 'Choose the value to look at'),
+    cases: z.array(z.string().trim().min(1, 'Enter what the value can be').max(100).regex(/^[^\r\n]*$/, 'Use one line for each case')).min(1, 'Add at least one case').max(12),
+  }),
+  /** Ends the run here, wherever it is. What it says is the run's answer, or the reason it failed. */
+  step('stop', { outcome: z.enum(['completed', 'failed']), message: Text.default('') }),
   step('loop', { until: z.string().min(1, 'Enter a condition'), maxTimes: z.number().int().min(1).max(100).default(5) }),
   /** Does the steps after its `item` side once for each entry of a list, then goes on at `done`. */
   step('each', { items: Text.min(1, 'Choose the list'), maxItems: z.number().int().min(1).max(500).default(50) }),
@@ -73,7 +80,11 @@ export const Step = z.discriminatedUnion('type', [
   step('file', { action: z.enum(['read', 'write', 'save']), path: z.string().min(1, 'Enter a path').max(1000), content: Text.default('') }),
   /** Shown to the user, and the run's answer if nothing follows it. */
   step('message', { text: Text.min(1, 'Enter a message'), notify: z.boolean().default(false) }),
-  step('question', { question: z.string().min(1, 'Enter a question').max(2000) }),
+  step('question', {
+    question: z.string().min(1, 'Enter a question').max(2000),
+    /** If there are any, the answer has to be one of them. */
+    choices: z.array(z.string().trim().min(1).max(200)).max(10).default([]),
+  }),
   step('memory', {
     action: z.enum(['remember', 'recall', 'forget']),
     key: z.string().min(1, 'Enter a name for the memory').max(200),
@@ -86,18 +97,27 @@ export const Step = z.discriminatedUnion('type', [
 export type Step = z.infer<typeof Step>
 export type StepType = Step['type']
 
-/** The ways out of a step. Most have one, called `next`. */
-export const PORTS: Record<StepType, readonly Port[]> = {
-  agent: ['next', 'error'], shell: ['next', 'error'], http: ['next', 'error'], approval: ['next'], file: ['next', 'error'], handoff: ['next', 'error'],
+/** The ways out of each kind of step. Most have one, called `next`. */
+const PORTS: Record<StepType, readonly Port[]> = {
+  agent: ['next', 'error'], shell: ['next', 'error'], http: ['next', 'error'], approval: ['next', 'denied'], file: ['next', 'error'], handoff: ['next', 'error'],
   code: ['next', 'error'], browser: ['next', 'error'], mcp: ['next', 'error'],
   message: ['next'], question: ['next'], memory: ['next', 'error'], wait: ['next'], pick: ['next', 'error'],
   condition: ['true', 'false'],
-  loop: ['again', 'done'],
+  loop: ['again', 'done', 'limit'],
   each: ['item', 'done'],
+  switch: ['other'],
+  stop: [],
 }
-/** `error` is taken when a step fails. Without it, a failure ends the run. */
-const Port = z.enum(['next', 'true', 'false', 'again', 'done', 'item', 'error'])
+/**
+ * `error` is taken when a step fails. Without it, a failure ends the run. `denied` is taken when an approval is
+ * refused, which also ends the run without it. `limit` is taken when a loop gives up, which is `done` without it.
+ * `is …` is the way of one case of a switch.
+ */
+const Port = z.union([z.enum(['next', 'true', 'false', 'again', 'done', 'item', 'error', 'denied', 'limit', 'other']), z.templateLiteral(['is ', z.string().min(1)])])
 export type Port = z.infer<typeof Port>
+
+export const casePort = (value: string): Port => `is ${value}`
+export const portsOf = (step: Step): readonly Port[] => [...(step.type === 'switch' ? step.cases.map(casePort) : []), ...PORTS[step.type]]
 
 export const Edge = z.strictObject({ from: StepId, to: StepId, when: Port.default('next') })
 export type Edge = z.infer<typeof Edge>
@@ -108,7 +128,8 @@ export type Workflow = z.infer<typeof Workflow>
 /** Named values each kind of step leaves behind for later steps. */
 const VALUES: Record<StepType, readonly string[]> = {
   each: ['item', 'index', 'output'],
-  agent: ['output'], shell: ['output', 'exitCode'], http: ['output', 'status'], condition: ['output'], loop: ['output'],
+  agent: ['output'], shell: ['output', 'exitCode'], http: ['output', 'status'], condition: ['output'], switch: ['output'], loop: ['output'],
+  stop: [],
   code: ['output'], browser: ['output'], mcp: ['output'],
   approval: ['output'], file: ['output'], handoff: ['output'],
   message: ['output'], question: ['output'], memory: ['output'], wait: ['output'], pick: ['output'],
@@ -168,7 +189,7 @@ export function workflowProblems(workflow: Workflow, secrets: string[] = [], con
   for (const { from, to, when } of edges) {
     const source = byId.get(from)
     if (!source || !byId.has(to)) problems.push(`The connection from ${from} to ${to} leads to a step that does not exist`)
-    else if (!PORTS[source.type].includes(when)) problems.push(`${from} has no “${when}” connection`)
+    else if (!portsOf(source).includes(when)) problems.push(`${from} has no “${when}” connection`)
     if (used.has(`${from} ${when}`)) problems.push(`${from} has more than one “${when}” connection`)
     used.add(`${from} ${when}`)
   }
@@ -186,6 +207,8 @@ export function workflowProblems(workflow: Workflow, secrets: string[] = [], con
       const reserved = names.find((name) => name === 'output' || name === 'error')
       if (reserved) problems.push(`${item.id}: A result cannot be called ${reserved}`)
     }
+    if (item.type === 'switch' && new Set(item.cases.map((value) => value.toLowerCase())).size < item.cases.length) problems.push(`${item.id} has two cases that are the same`)
+    if (item.type === 'stop' && item.outcome === 'failed' && !item.message.trim()) problems.push(`${item.id}: Say why the run failed`)
     if ('allowFailure' in item && item.allowFailure && used.has(`${item.id} error`)) problems.push(`${item.id} continues when it fails, so its “if it fails” connection is never used. Remove one of them`)
     if (item.type !== 'browser') continue
     if (item.action === 'open' && !item.url) problems.push(`${item.id}: Enter an address`)
@@ -241,7 +264,11 @@ const texts = (item: Step): string[] => {
     case 'message':
       return [item.text]
     case 'question':
-      return [item.question]
+      return [item.question, ...item.choices]
+    case 'switch':
+      return [item.value]
+    case 'stop':
+      return [item.message]
     case 'memory':
       return [item.key, item.value]
     case 'pick':
@@ -315,7 +342,11 @@ export function renameStep({ steps, edges }: Workflow, from: string, to: string)
       case 'message':
         return { ...item, id, text: template(item.text) }
       case 'question':
-        return { ...item, id, question: template(item.question) }
+        return { ...item, id, question: template(item.question), choices: item.choices.map(template) }
+      case 'switch':
+        return { ...item, id, value: template(item.value) }
+      case 'stop':
+        return { ...item, id, message: template(item.message) }
       case 'memory':
         return { ...item, id, key: template(item.key), value: template(item.value) }
       case 'wait':

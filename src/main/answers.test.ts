@@ -83,7 +83,7 @@ const ask = (...subjects: ApprovalSubject[]) => {
   return { ids: approvals.map(({ id }) => id), codes: [...text.matchAll(/^\[(\w{6})\]/gm)].map(([, code]) => code ?? ''), text, logged }
 }
 const command = (text: string): ApprovalSubject => ({ kind: 'tool', toolUseId: 't', name: 'shell', input: { command: text } })
-const question: ApprovalSubject = { kind: 'question', stepId: 'q', message: 'Which colour?' }
+const question: ApprovalSubject = { kind: 'question', stepId: 'q', message: 'Which colour?', choices: [] }
 
 test('each request is decided by its own code, once', async () => {
   const { ids, codes, logged } = ask(command('make'), command('rm -r build'), question)
@@ -192,4 +192,16 @@ test('answering needs a message that carries the codes', () => {
   expect(problem({ via: { ...SETTINGS.via, body: '{{title}}' } })).toContain('codes for answering')
   expect(problem({ answers: web('https://ntfy.sh/{{title}}') })).toContain('cannot use parts of a message')
   expect(problem({ answers: web('http://ntfy.sh/x') })).toContain('https://')
+})
+
+test('a question with choices passes over other replies, and takes a better one later', async () => {
+  const { ids, codes, text } = ask({ ...question, choices: ['Red', 'Dark blue'] })
+  expect(text).toContain('Red / Dark blue')
+  channel.push(`answer ${codes[0]} green`)
+  await remote.look()
+  expect(decided).toEqual([])
+  channel.push(`answer ${codes[0]} dark BLUE`)
+  await remote.look()
+  expect(problems).toEqual([])
+  expect(decided).toEqual([[ids[0], true, 'Dark blue']])
 })
