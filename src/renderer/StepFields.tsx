@@ -258,11 +258,32 @@ function Details({ step, servers, connections, botNames, providers, secrets, onC
     }
     case 'condition':
       return <TextField label="Condition" rows={3} value={step.if} onChange={(value) => onChange({ ...step, if: value })} />
+    case 'switch':
+      return (
+        <>
+          <TextField label="Value" rows={3} value={step.value} onChange={(value) => onChange({ ...step, value })} />
+          <CaseFields cases={step.cases} onChange={(cases) => onChange({ ...step, cases })} />
+        </>
+      )
+    case 'stop':
+      return (
+        <>
+          <Field label="End the run as">
+            <select value={step.outcome} onChange={(event) => onChange({ ...step, outcome: event.target.value as typeof step.outcome })}>
+              <option value="failed">Failed</option>
+              <option value="completed">Completed</option>
+            </select>
+          </Field>
+          <TextField label={step.outcome === 'failed' ? 'Reason' : 'Answer (optional)'} rows={4} value={step.message} onChange={(message) => onChange({ ...step, message })} />
+          <p className="hint">Ends the whole run, also in the middle of a For each.</p>
+        </>
+      )
     case 'loop':
       return (
         <>
           <TextField label="Repeat until" rows={3} value={step.until} onChange={(value) => onChange({ ...step, until: value })} />
           <NumberField label="At most this many times" value={step.maxTimes} step={1} onChange={(maxTimes) => onChange({ ...step, maxTimes })} />
+          <p className="hint">Connect “if it gives up” to go elsewhere when it has repeated that often. Without it, the loop goes on at “done”.</p>
         </>
       )
     case 'each':
@@ -277,7 +298,12 @@ function Details({ step, servers, connections, botNames, providers, secrets, onC
         </>
       )
     case 'approval':
-      return <TextField label="Question for you" rows={4} value={step.message} onChange={(message) => onChange({ ...step, message })} />
+      return (
+        <>
+          <TextField label="Question for you" rows={4} value={step.message} onChange={(message) => onChange({ ...step, message })} />
+          <p className="hint">Connect “if you say no” to go on when you refuse, or do not answer in time. Without it, the run ends there.</p>
+        </>
+      )
     case 'file':
       return (
         <>
@@ -305,7 +331,12 @@ function Details({ step, servers, connections, botNames, providers, secrets, onC
         </>
       )
     case 'question':
-      return <TextField label="Question for you" rows={4} value={step.question} onChange={(question) => onChange({ ...step, question })} />
+      return (
+        <>
+          <TextField label="Question for you" rows={4} value={step.question} onChange={(question) => onChange({ ...step, question })} />
+          <LinesField label="Choices" hint="One per line, up to 10. Blank to answer in your own words." lines={step.choices} onChange={(choices) => onChange({ ...step, choices })} />
+        </>
+      )
     case 'memory':
       return (
         <>
@@ -355,6 +386,73 @@ function Details({ step, servers, connections, botNames, providers, secrets, onC
         </>
       )
   }
+}
+
+/** Cases name the connections, so a change counts only once it is whole. */
+function CaseFields({ cases, onChange }: { cases: string[]; onChange: (cases: string[]) => void }) {
+  const [added, setAdded] = useState('')
+  const [error, setError] = useState<string | null>(null)
+  const taken = (value: string, index: number) => cases.some((other, at) => at !== index && other.toLowerCase() === value.toLowerCase())
+  /** Says whether the value can be used. */
+  const save = (value: string, index: number) => {
+    if (value === (cases[index] ?? '')) return true
+    if (taken(value, index)) {
+      setError(`There is already a case for ${value}`)
+      return false
+    }
+    setError(null)
+    onChange(index < cases.length ? cases.with(index, value) : [...cases, value])
+    return true
+  }
+  const add = () => save(added.trim(), cases.length) && setAdded('')
+  return (
+    <div className="stack-tight" role="group" aria-label="Cases" onFocus={(event) => event.stopPropagation()}>
+      <span className="field-label">Cases</span>
+      <p className="hint">Each one gets its own way out. Capital letters make no difference. What matches none goes to “anything else”.</p>
+      {cases.map((value, index) => (
+        <div key={value} className="case-field">
+          <input
+            aria-label={`Case ${index + 1}`}
+            defaultValue={value}
+            maxLength={100}
+            onBlur={(event) => {
+              const typed = event.target.value.trim()
+              if (!typed || !save(typed, index)) event.target.value = value
+            }}
+            onKeyDown={(event) => {
+              if (event.key !== 'Enter') return
+              event.preventDefault()
+              event.currentTarget.blur()
+            }}
+          />
+          <button type="button" className="quiet" aria-label={`Remove ${value}`} onClick={() => onChange(cases.filter((other) => other !== value))}>
+            ×
+          </button>
+        </div>
+      ))}
+      {cases.length < 12 && (
+        <div className="case-field">
+          <input
+            aria-label="New case"
+            placeholder="billing"
+            value={added}
+            maxLength={100}
+            onChange={(event) => setAdded(event.target.value)}
+            onBlur={add}
+            onKeyDown={(event) => {
+              if (event.key !== 'Enter') return
+              event.preventDefault()
+              add()
+            }}
+          />
+          <button type="button" onClick={add}>
+            Add
+          </button>
+        </div>
+      )}
+      <ErrorNote message={error} />
+    </div>
+  )
 }
 
 function ResultFields({ fields, onChange }: { fields: ResultField[]; onChange: (fields: ResultField[]) => void }) {

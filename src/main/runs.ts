@@ -13,11 +13,11 @@ import { normalizeHost } from '../shared/hosts.ts'
 import { buildInput, toolsOf, type McpServer } from '../shared/mcp.ts'
 import { visibleIn } from '../shared/workspace.ts'
 import { answerLimit, condenseLimit, costOf, type ModelRef } from '../shared/model.ts'
-import { answerOf, withFiles } from '../shared/report.ts'
+import { answerOf, endedOnPurpose, withFiles } from '../shared/report.ts'
 import { JUDGE_INSTRUCTIONS, judgeTask, problemsWith, readJudge } from '../shared/test.ts'
-import { TOOL_NAMES } from '../shared/policy.ts'
+import { acceptedAnswer, TOOL_NAMES } from '../shared/policy.ts'
 import { hasSoftware } from '../shared/software.ts'
-import { type ResultField, type Workflow } from '../shared/workflow.ts'
+import { type Port, type ResultField, type Step, type Workflow } from '../shared/workflow.ts'
 import { Conversation, FromWorker, PausedState, type GateVerdict, type HostRequest, type ToWorker, type WorkerModel, type WorkerStart } from '../shared/worker.ts'
 import type { BlobStore } from './blobs.ts'
 import { referenceTokens, withReference, type ReferenceFile } from '../shared/reference.ts'
@@ -267,6 +267,7 @@ export class RunManager {
     if (this.isActive(bot.id)) throw new Error('This bot is already running or waiting for you')
     const refusal = this.deps.blocked?.()
     if (refusal) throw new Error(refusal)
+    if (endedOnPurpose(events)) throw new Error('A Stop step ended this run on purpose. Start a new run instead')
     const stepId = endedAt(config.workflow, run.task, events)
     if (stepId === null) throw new Error('Every step of this run is done')
     if (bot.config.kind !== 'workflow' || !bot.config.workflow?.steps.some(({ id }) => id === stepId)) throw new Error(`The bot no longer has the step ${stepId}. Start a new run instead`)
@@ -355,11 +356,13 @@ export class RunManager {
     const approval = store.getApproval(approvalId)
     if (approval?.status !== 'pending') throw new Error('This was already decided')
     const { runId, subject } = approval
+    const accepted = approved && answer !== null ? acceptedAnswer(subject, answer) : answer
+    if (approved && subject.kind === 'question' && accepted === null && subject.choices.length > 0) throw new Error(`Answer with one of these: ${subject.choices.join(', ')}`)
     const status = approved ? 'approved' : 'denied'
     const record = store.transaction(() => {
       store.setApprovalStatus(approvalId, status)
-      if (answer !== null) store.setApprovalAnswer(approvalId, answer)
-      return store.append(runId, { type: 'approval.decided', approvalId, subject, approved, answer, by })
+      if (accepted !== null) store.setApprovalAnswer(approvalId, accepted)
+      return store.append(runId, { type: 'approval.decided', approvalId, subject, approved, answer: accepted, by })
     })
     this.deps.publish({ type: 'record', record })
     this.deps.publish({ type: 'approval', approval: { ...approval, status } })
@@ -516,7 +519,15 @@ export class RunManager {
       if (!position) return this.conclude(active)
       const { step } = position
       if (!position.started) this.record(active, { type: 'step.started', stepId: step.id, kind: step.type })
-      const result = await this.perform(active, position, saved)
+      if (step.type === 'stop') {
+        const message = render(step.message, position.scope, active.placeholders)
+        const isFailure = step.outcome === 'failed'
+        // Without a message, the answer stays what the steps before gave.
+        this.record(active, { type: 'step.finished', stepId: step.id, status: isFailure ? 'error' : 'success', port: 'next', values: message.trim() ? { output: message } : {} })
+        if (isFailure) return this.finish(active, 'failed', message.trim() || `Stopped at ${step.id}`)
+        continue
+      }
+      const result = await this.perform(active, { ...position, step }, saved)
       saved = null
       if (result === 'later' || active.finished) return
       if (!this.finishStep(active, step.id, result)) return
@@ -525,7 +536,7 @@ export class RunManager {
 
   /** Logs how a step ended. False means that ended the run too. */
   private finishStep(active: ActiveRun, stepId: string, { status, port, values, reason }: StepResult): boolean {
-    if (reason !== undefined && this.hasErrorPath(active, stepId)) {
+    if (reason !== undefined && this.hasPath(active, stepId, 'error')) {
       this.record(active, { type: 'step.finished', stepId, status: 'error', port: 'error', values: { ...values, error: redactText(reason, active.hidden) } })
       return true
     }
@@ -535,24 +546,27 @@ export class RunManager {
     return false
   }
 
-  private hasErrorPath({ config, trial }: ActiveRun, stepId: string): boolean {
-    return workflowFor(config, trial)?.edges.some(({ from, when }) => from === stepId && when === 'error') ?? false
+  private hasPath({ config, trial }: ActiveRun, stepId: string, port: Port): boolean {
+    return workflowFor(config, trial)?.edges.some(({ from, when }) => from === stepId && when === port) ?? false
   }
 
   /** Does one step. 'later' means something else will continue the workflow. */
-  private async perform(active: ActiveRun, position: Position, resume: PausedState | null): Promise<StepResult | 'later'> {
+  private async perform(active: ActiveRun, position: Position & { step: Exclude<Step, { type: 'stop' }> }, resume: PausedState | null): Promise<StepResult | 'later'> {
     const { step, scope } = position
     const text = (template: string) => render(template, scope, active.placeholders)
-    if (step.type === 'condition' || step.type === 'loop' || step.type === 'each') return decide(step, position)
+    if (step.type === 'condition' || step.type === 'switch' || step.type === 'loop' || step.type === 'each') return decide(step, position, this.hasPath(active, step.id, 'limit'))
     if (step.type === 'approval') {
       const { status } = active.gatekeeper.step('step', step.id, text(step.message))
       if (status === 'approved') return succeeded('approved')
+      if (status === 'denied' && this.hasPath(active, step.id, 'denied')) return succeeded(this.ranOut(active, step.id) ? 'nobody answered' : 'denied', 'denied')
       if (status === 'denied') await this.finish(active, 'stopped', this.ranOut(active, step.id) ? `Nobody answered at ${step.id} in time` : `You said no at ${step.id}`)
       else this.pause(active, null)
       return 'later'
     }
     if (step.type === 'question') {
-      const { status, answer } = active.gatekeeper.step('question', step.id, text(step.question))
+      const choices = [...new Set(step.choices.map((choice) => text(choice).trim()).filter(Boolean))]
+      if (step.choices.length > 0 && choices.length === 0) return failed('every choice of the question is empty')
+      const { status, answer } = active.gatekeeper.step('question', step.id, text(step.question), choices)
       if (status === 'approved') return succeeded(answer)
       if (status === 'denied') await this.finish(active, 'stopped', this.ranOut(active, step.id) ? `Nobody answered ${step.id} in time` : `You did not answer ${step.id}`)
       else this.pause(active, null)
@@ -1028,7 +1042,7 @@ export class RunManager {
           const inWorkflow = workflowFor(active.config, active.trial) !== null
           if (active.judging && message.status === 'completed') return this.settleTest(active, readJudge(this.lastReply(active)))
           if (inWorkflow && message.status === 'completed') return this.finishAgentStep(active, worker)
-          if (inWorkflow && message.status === 'failed' && this.hasErrorPath(active, this.stepInProgress(active))) return this.finishAgentStep(active, worker, message.reason ?? 'the agent failed')
+          if (inWorkflow && message.status === 'failed' && this.hasPath(active, this.stepInProgress(active), 'error')) return this.finishAgentStep(active, worker, message.reason ?? 'the agent failed')
           if (message.status === 'completed') return this.track(active, () => this.conclude(active))
           return void this.finish(active, message.status, message.reason)
         }

@@ -103,11 +103,13 @@ Click a step to add it below the selected one, or drag it onto the canvas. Drag 
 | | Connected tool | Calls a tool from one of your [connections](#connections-mcp) |
 | | File | Reads or writes a file, or saves it for you to download |
 | Flow | Condition | Goes one of two ways |
+| | Switch | Goes one of several ways, depending on a value |
 | | Loop | Goes back and repeats until something is true, up to a limit you set |
 | | For each | Does steps for every item of a list, one after another |
 | | Wait | Pauses, for up to a day |
+| | Stop | Ends the run, as completed or failed, with a message |
 | You | Approval | Asks you before continuing |
-| | Question | Asks you something and uses your answer |
+| | Question | Asks you something and uses your answer. Can give you choices to pick from |
 | | Message | Shows you a result, with a desktop notification if you like |
 | Data | Pick a value | Takes one value out of JSON |
 | | Memory | Keeps a fact for later runs, looks one up, or forgets it |
@@ -116,6 +118,17 @@ Steps run one at a time. If a step fails, the run stops, unless you do one of th
 
 - Drag from the yellow dot on its side to another step. The run goes there if the step fails, and `{{fetch.error}}` says why.
 - Turn on **Continue even if this fails**, for command, code, browser, API and connected tool steps.
+
+**Switch** compares a value with its cases, ignoring capital letters, and goes the way of the one that matches. **anything else** is for
+all other values. In a file, the connection of a case is `when: "is billing"`, and the last one `when: other`.
+
+**A loop that gives up** goes on at **done**, as if its condition were met. Connect **if it gives up** (`when: limit`) to go elsewhere instead.
+
+**Saying no** to an approval ends the run, unless you connect **if you say no** (`when: denied`). That way is also taken when nobody answers in
+time, and `{{approval.output}}` is then `nobody answered` instead of `denied`.
+
+**Stop** ends the whole run, also in the middle of a For each. Use it as failed after an error path, or a run that handled an error counts as
+completed. A run that a Stop step ended cannot be continued.
 
 **For each** takes a JSON list, or text with one item per line. Connect **each item** to the first step to do for every item,
 which finds it in `{{each.item}}` and its number in `{{each.index}}`. Those steps return by themselves when they run out. Then
@@ -416,7 +429,7 @@ be running to send them.
 reads the latest messages of the same place. Each request then comes with a code:
 
 - `yes K7QF2M` or `no K7QF2M` decides it. Several codes can follow one yes or no.
-- `answer K7QF2M use the blue one` replies to a question.
+- `answer K7QF2M use the blue one` replies to a question. If it lists choices, only one of them counts.
 
 Mithril looks about every 20 seconds while a bot waits, and less often after an hour. **Read answers now** looks right away and
 shows what it finds. A code works once, for a day.

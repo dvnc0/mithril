@@ -34,6 +34,7 @@ export function describeSubject(subject: ApprovalSubject): string {
     case 'tool':
       return describeCall(subject.name, subject.input)
     case 'question':
+      return `“${subject.message}”${subject.choices.length > 0 ? ` (${subject.choices.join(' / ')})` : ''}`
     case 'step':
       return `“${subject.message}”`
     case 'network':

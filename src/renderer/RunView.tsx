@@ -9,6 +9,7 @@ import { describeVerdict } from '../shared/test.ts'
 import { describeCall, SOURCE_NAMES } from '../shared/describe.ts'
 import { Desktop } from './Desktop.tsx'
 import { Icon } from './Icon.tsx'
+import { endedOnPurpose } from '../shared/report.ts'
 import { Markdown } from './Markdown.tsx'
 import { Timeline } from './Timeline.tsx'
 import { ErrorNote, OpenRun, StatusBadge, useAction } from './ui.tsx'
@@ -54,7 +55,7 @@ export function RunView({ run, approvals, onRepeat, onTest, onFollow }: { run: R
   const isWorkflow = config?.kind === 'workflow'
   const isAgentWorking = !isOver && (isWorkflow || isTrial ? lastStep?.type === 'step.started' && lastStep.kind === 'agent' : config !== null)
   const canTalk = !isVisit && (isAgentWorking || (isOver && run.hasConversation && !isWorkflow))
-  const canContinue = isOver && isWorkflow && !isTrial && run.status !== 'completed' && run.test === null && !parent
+  const canContinue = isOver && isWorkflow && !isTrial && run.status !== 'completed' && run.test === null && !parent && !endedOnPurpose(records.map(({ event }) => event))
   const follow = onFollow ?? openRun
 
   return (
@@ -274,8 +275,9 @@ function TalkForm({ run, isOver, onSent }: { run: Run; isOver: boolean; onSent: 
 function QuestionCard({ approval }: { approval: Approval }) {
   const { busy, error, run: act } = useAction()
   const [answer, setAnswer] = useState('')
-  const decide = (approved: boolean) =>
-    act(async () => void (await call('approvals:decide', { id: approval.id, approved, ...(approved && { answer }) })))
+  const choices = approval.subject.kind === 'question' ? approval.subject.choices : []
+  const decide = (approved: boolean, reply = answer) =>
+    act(async () => void (await call('approvals:decide', { id: approval.id, approved, ...(approved && { answer: reply }) })))
   return (
     <form
       className="approval"
@@ -287,15 +289,27 @@ function QuestionCard({ approval }: { approval: Approval }) {
     >
       <div className="approval-text">
         {approval.subject.kind === 'question' && <Markdown text={approval.subject.message} />}
-        <textarea aria-label="Your answer" rows={2} autoFocus value={answer} onChange={(event) => setAnswer(event.target.value)} />
+        {choices.length > 0 ? (
+          <div className="actions" role="group" aria-label="Your answer">
+            {choices.map((choice) => (
+              <button key={choice} type="button" className="choice" disabled={busy} onClick={() => void decide(true, choice)}>
+                {choice}
+              </button>
+            ))}
+          </div>
+        ) : (
+          <textarea aria-label="Your answer" rows={2} autoFocus value={answer} onChange={(event) => setAnswer(event.target.value)} />
+        )}
         <ErrorNote message={error} />
       </div>
       <button type="button" disabled={busy} onClick={() => void decide(false)}>
         Stop the run
       </button>
-      <button className="primary" disabled={busy || !answer.trim()}>
-        Answer
-      </button>
+      {choices.length === 0 && (
+        <button className="primary" disabled={busy || !answer.trim()}>
+          Answer
+        </button>
+      )}
     </form>
   )
 }

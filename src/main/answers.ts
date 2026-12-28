@@ -6,7 +6,7 @@ import { errorMessage } from '../shared/errors.ts'
 import { fill } from '../shared/expression.ts'
 import { matchesHost } from '../shared/hosts.ts'
 import { describeAsks, makeNotice, type NoticeSettings, type NoticeVia } from '../shared/notice.ts'
-import type { Approval } from '../shared/policy.ts'
+import { acceptedAnswer, type Approval } from '../shared/policy.ts'
 import { visibleIn } from '../shared/workspace.ts'
 import { noticesOf } from './notices.ts'
 import { targetOf, type Reach } from './reach.ts'
@@ -104,7 +104,11 @@ export class RemoteAnswers {
       // Things may have changed while waiting for the answer.
       if (this.closed || JSON.stringify(noticesOf(store, workspaceId)) !== JSON.stringify(settings) || rivalOf(store, workspaceId, settings)) return
       const offers = this.offers().filter((offer) => offer.workspaceId === workspaceId)
-      for (const [code, { approved, text }] of findAnswers(output, offers.map((offer) => offer.code))) {
+      const accept = (code: string, text: string) => {
+        const subject = store.getApproval(offers.find((offer) => offer.code === code)?.approvalId ?? '')?.subject
+        return subject ? acceptedAnswer(subject, text) : null
+      }
+      for (const [code, { approved, text }] of findAnswers(output, offers.map((offer) => offer.code), accept)) {
         // Looked up again, since the timer and the user can both be looking.
         const approval = store.getApproval(this.offers().find((offer) => offer.code === code)?.approvalId ?? '')
         // A question needs words, and only a question takes them.

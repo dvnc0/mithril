@@ -82,7 +82,7 @@ function newModels(before: BotConfig, after: BotConfig): string[] {
 function weakenedApprovals(before: BotConfig, after: BotConfig): string[] {
   const deciding = ({ workflow, kind }: BotConfig) => {
     if (kind !== 'workflow' || !workflow) return null
-    const steps = workflow.steps.filter(({ type }) => type === 'approval' || type === 'condition' || type === 'loop' || type === 'each').map((step) => canonical({ ...step, position: undefined }))
+    const steps = workflow.steps.filter(({ type }) => type === 'approval' || type === 'condition' || type === 'switch' || type === 'loop' || type === 'each').map((step) => canonical({ ...step, position: undefined }))
     return { steps: steps.toSorted(), edges: workflow.edges.map(canonical).toSorted() }
   }
   const hasApproval = before.kind === 'workflow' && before.workflow?.steps.some(({ type }) => type === 'approval')

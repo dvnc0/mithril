@@ -204,6 +204,8 @@ function StepOutcome({ record, records }: { record: AuditRecord; records: AuditR
   if (['question', 'memory', 'wait', 'pick'].includes(kind) && output) return <div className="entry prose">{output}</div>
   if (kind === 'handoff') return <div className="entry"><Markdown text={output} /></div>
   if (event.status === 'success' && kind === 'condition') return <Note record={record}>{output === 'true' ? 'Yes' : 'No'}</Note>
+  if (kind === 'stop') return output ? <div className="entry message"><Markdown text={output} /></div> : null
+  if (event.status === 'success' && kind === 'switch') return <Note record={record}>{event.port === 'other' ? `“${output.slice(0, 200)}” is none of the cases` : `It is ${output}`}</Note>
   if (event.port === 'error') return <Note record={record}>It failed, so the run took the “if it fails” way: {event.values['error']}</Note>
   if (event.port === 'item') return <Note record={record}>Item {event.values['index']}: {event.values['item']?.slice(0, 200)}</Note>
   if (event.status === 'success' && kind === 'each') return <Note record={record}>Every item is done</Note>

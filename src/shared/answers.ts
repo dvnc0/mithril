@@ -10,9 +10,10 @@ export type RemoteAnswer = { approved: boolean; text: string | null }
 
 /**
  * Finds answers such as “yes K7QF2M” in whatever a tool or site returned. Mithril reads its own messages
- * back too, so those must never match: they show a code in brackets, which no answer has.
+ * back too, so those must never match: they show a code in brackets, which no answer has. Replies that
+ * `accept` turns down are passed over, so that a better one can follow.
  */
-export function findAnswers(output: string, codes: string[]): Map<string, RemoteAnswer> {
+export function findAnswers(output: string, codes: string[], accept: (code: string, text: string) => string | null = (_code, text) => text): Map<string, RemoteAnswer> {
   const found = new Map<string, RemoteAnswer>()
   const known = new Set(codes)
   for (const text of textsIn(output)) {
@@ -27,7 +28,9 @@ export function findAnswers(output: string, codes: string[]): Map<string, Remote
       const code = (match[1] ?? '').toUpperCase()
       const before = found.get(code)
       // Someone may write yes to a question first, and then the answer.
-      if (known.has(code) && (!before || (before.approved && before.text === null))) found.set(code, { approved: true, text: (match[2] ?? '').trim().slice(0, 5000) })
+      if (!known.has(code) || (before && !(before.approved && before.text === null))) continue
+      const reply = accept(code, (match[2] ?? '').trim().slice(0, 5000))
+      if (reply !== null) found.set(code, { approved: true, text: reply })
     }
   }
   return found
@@ -79,9 +82,10 @@ export function fitting<T extends { subject: ApprovalSubject }>(items: T[]): T[]
 export function askWithCodes(asks: { subject: ApprovalSubject; code: string }[], others: number): string {
   const lines = asks.map(({ subject, code }) => `[${code}] ${ASKS[subject.kind]}${describeSubject(subject)}`)
   const hasQuestion = asks.some(({ subject }) => subject.kind === 'question')
-  const hasChoice = asks.some(({ subject }) => subject.kind !== 'question')
+  const hasChoices = asks.some(({ subject }) => subject.kind === 'question' && subject.choices.length > 0)
+  const hasDecision = asks.some(({ subject }) => subject.kind !== 'question')
   return [
-    [hasChoice && 'To decide, write yes or no, a space, and the code.', hasQuestion && 'To reply to a question, write the word answer, the code, and your reply.'].filter(Boolean).join(' '),
+    [hasDecision && 'To decide, write yes or no, a space, and the code.', hasQuestion && 'To reply to a question, write the word answer, the code, and your reply.', hasChoices && 'Where choices are listed, reply with one of them.'].filter(Boolean).join(' '),
     ...lines,
     ...(others > 0 ? [`${others} more ${others === 1 ? 'request is' : 'requests are'} too long to show here. Open Mithril to see ${others === 1 ? 'it' : 'them'}.`] : []),
   ].join('\n')

@@ -10,6 +10,8 @@ const PATHS = {
   mcp: 'M9 3v5M15 3v5M6 8h12v3a6 6 0 0 1-12 0zM12 17v4',
   file: 'M7 3h7l4 4v14H7zM14 3v4h4',
   condition: 'M12 3v5M12 8l-6 6v7M12 8l6 6v7',
+  switch: 'M12 3v5M12 8L5 14v7M12 8v13M12 8l7 6v7',
+  stop: 'M8 3h8l5 5v8l-5 5H8l-5-5V8zM9 9h6v6H9z',
   loop: 'M4 11a7 7 0 0 1 12-4l3 3M19 5v5h-5M20 13a7 7 0 0 1-12 4l-3-3M5 19v-5h5',
   each: 'M4 6h.01M4 12h.01M4 18h.01M8 6h12M8 12h12M8 18h12',
   wait: 'M12 4a8 8 0 1 0 0 16 8 8 0 0 0 0-16zM12 8v4l3 2',

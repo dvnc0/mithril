@@ -20,9 +20,15 @@ export function answerOf(all: AuditEvent[]): string {
   // What the model says when it checks a test is not the bot's answer.
   const judging = all.findIndex(({ type }) => type === 'test.judging')
   const events = judging < 0 ? all : all.slice(0, judging)
-  const last = events.findLast((event) => (event.type === 'model.result' && event.purpose === 'work' && event.text !== '') || event.type === 'step.finished')
+  const last = events.findLast((event) => (event.type === 'model.result' && event.purpose === 'work' && event.text !== '') || (event.type === 'step.finished' && 'output' in event.values))
   if (last?.type === 'step.finished') return last.values['output'] ?? ''
   return last?.type === 'model.result' ? last.text : ''
+}
+
+/** Whether the last step a run came to was one that ends it on purpose. */
+export function endedOnPurpose(events: AuditEvent[]): boolean {
+  const last = events.findLast(({ type }) => type === 'step.started' || type === 'run.reopened')
+  return last?.type === 'step.started' && last.kind === 'stop'
 }
 
 export const isOver = ({ status }: Run) => status !== 'running' && status !== 'waiting'

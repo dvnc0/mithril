@@ -1,6 +1,6 @@
 import type { AuditEvent } from '../shared/events.ts'
 import { evaluate, fill, type Scope } from '../shared/expression.ts'
-import { bodiesOf, eachAround, firstStep, type Step, type Workflow } from '../shared/workflow.ts'
+import { bodiesOf, casePort, eachAround, firstStep, type Step, type Workflow } from '../shared/workflow.ts'
 
 export type Position = {
   step: Step
@@ -37,6 +37,10 @@ export function locate(workflow: Workflow, task: string, events: AuditEvent[], e
       for (const [name, value] of Object.entries(values)) scope.set(`${stepId}.${name}`, value)
       before = { stepId, results: new Map(results), repeats: repeats.get(stepId) ?? 0 }
       repeats.set(stepId, port === 'again' ? (repeats.get(stepId) ?? 0) + 1 : 0)
+      if (workflow.steps.find(({ id }) => id === stepId)?.type === 'stop') {
+        step = undefined
+        continue
+      }
       const edge = workflow.edges.find(({ from, when }) => from === stepId && when === port)
       let next = edge?.to
       if (bodies.has(stepId) && port === 'item') results.set(stepId, results.get(stepId) ?? [])
@@ -86,14 +90,19 @@ export const succeeded = (output: string, port = 'next'): StepResult => ({ statu
 export const failed = (reason: string): StepResult => ({ status: 'error', port: 'next', values: { output: reason }, reason })
 
 /** Steps that only decide where to go next. */
-export function decide(step: Extract<Step, { type: 'condition' | 'loop' | 'each' }>, { scope, repeats, done }: Position): StepResult {
+export function decide(step: Extract<Step, { type: 'condition' | 'switch' | 'loop' | 'each' }>, { scope, repeats, done }: Position, hasLimitPath = false): StepResult {
   if (step.type === 'each') return nextItem(step, scope, done)
   if (step.type === 'condition') {
     const answer = String(evaluate(step.if, scope))
     return succeeded(answer, answer)
   }
+  if (step.type === 'switch') {
+    const value = render(step.value, scope, new Map()).trim()
+    const match = step.cases.find((item) => item.toLowerCase() === value.toLowerCase())
+    return succeeded(match ?? value, match === undefined ? 'other' : casePort(match))
+  }
   if (evaluate(step.until, scope)) return succeeded('The condition was met', 'done')
-  if (repeats >= step.maxTimes) return succeeded(`Stopped after repeating ${step.maxTimes} times`, 'done')
+  if (repeats >= step.maxTimes) return succeeded(`Stopped after repeating ${step.maxTimes} times`, hasLimitPath ? 'limit' : 'done')
   return succeeded(`Repeat ${repeats + 1} of up to ${step.maxTimes}`, 'again')
 }
 

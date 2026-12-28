@@ -483,8 +483,8 @@ export const OPERATIONS: Operation[] = [
     'write',
     {
       approval: z.string().describe('The id of the approval'),
-      decision: z.enum(['approve', 'deny']).describe('Denying a question or an approval step stops the run'),
-      answer: z.string().optional().describe('The answer, when approving a question'),
+      decision: z.enum(['approve', 'deny']).describe('Denying a question stops the run. So does denying an approval step, unless the workflow has a “denied” connection'),
+      answer: z.string().optional().describe('The answer, when approving a question. If it lists choices, one of them'),
       always: z.boolean().default(false).describe('Also stop asking for exactly this, by adding it to the bot’s settings. Only if the user said so'),
     },
     ['approval', 'decision'],
