@@ -1,8 +1,9 @@
 import { z } from 'zod'
 import { templateReferences } from './expression.ts'
 import { secretsIn, ViaTool, ViaWeb, viaProblem } from './notice.ts'
+import { Retries } from './schedule.ts'
 
-const task = z.string().max(100_000).default('')
+const common = { task: z.string().max(100_000).default(''), retries: Retries }
 const often = {
   minutes: z.number().int().min(1).max(10_080).default(5),
   /** Where the answer lists things, and what tells them apart. Null: any change to the answer counts. */
@@ -17,10 +18,10 @@ export const Trigger = z
       folder: z.string().trim().max(4000).regex(/^(\/|~\/)/, 'Give the full path of the folder'),
       /** `*` stands for any text. */
       match: z.string().trim().min(1).max(200).default('*'),
-      task,
+      ...common,
     }),
-    z.strictObject({ type: z.literal('tool'), connection: ViaTool.shape.connection, tool: ViaTool.shape.tool, input: ViaTool.shape.input.default({}), ...often, task }),
-    z.strictObject({ type: z.literal('web'), url: ViaWeb.shape.url, headers: ViaWeb.shape.headers.default({}), ...often, task }),
+    z.strictObject({ type: z.literal('tool'), connection: ViaTool.shape.connection, tool: ViaTool.shape.tool, input: ViaTool.shape.input.default({}), ...often, ...common }),
+    z.strictObject({ type: z.literal('web'), url: ViaWeb.shape.url, headers: ViaWeb.shape.headers.default({}), ...often, ...common }),
   ])
   .superRefine((trigger, context) => {
     if (trigger.type === 'folder') return

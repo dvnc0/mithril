@@ -337,8 +337,9 @@ Known limits:
 - **Schedules** run while the app is running, with or without its window. The next times are saved, so a time missed while it was
   closed is noticed: it is skipped with a notification, or run once if the schedule says so. More than five minutes late counts
   as missed.
-- **Failed scheduled runs** can be tried again, but not ones that were stopped or reached a limit. A new try starts from the
-  beginning, so what the bot already did may happen twice.
+- **Failed runs** of a schedule or trigger can be tried again, but not ones that were stopped or reached a limit. A new
+  try starts from the beginning, so what the bot already did may happen twice. Pausing the bot or changing the trigger cancels
+  another try without a message. The failed run stays in the overview.
 - **In the background,** closing the window hides it and leaves a tray icon. Starting Mithril again shows the window, which also
   works on desktops without a tray. Starting at login uses `~/.config/autostart`, as Electron has no support for it on Linux.
 
@@ -461,7 +462,9 @@ Known limits:
 - **Web addresses** must be https and on the public internet, since a bot file may have chosen them. The address that was checked
   is the one connected to. Redirects are not followed.
 - **What was seen is saved**, so a restart neither repeats nor misses anything. The first check only takes note of what is there.
-  An entry leaves the queue once its run has started. At most 20 can wait; more are left out, with a message.
+  An entry stays saved until its run has ended and will not be tried again. At most 20 can wait, for a first or another try; more are
+  left out, with a message.
+- **Another try** of a file copies it again, so it needs the file to be there still. A newer version of the file takes its place.
 - What a trigger finds is text from elsewhere and may try to mislead the bot, like anything else it reads. The bot's rules hold.
 
 ### Bot tests

@@ -1,11 +1,13 @@
 import { z } from 'zod'
 
+/** Tries again this often if a run fails. */
+export const Retries = z.number().int().min(0).max(3).default(0)
+
 const common = {
   task: z.string().max(100_000).default(''),
   /** Run as soon as possible if the time passed while Mithril was closed or the bot was busy. Otherwise that run is skipped. */
   catchUp: z.boolean().default(false),
-  /** Tries again this often if a run fails. */
-  retries: z.number().int().min(0).max(3).default(0),
+  retries: Retries,
 }
 
 export const Schedule = z.discriminatedUnion('type', [
