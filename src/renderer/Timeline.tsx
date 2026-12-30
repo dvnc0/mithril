@@ -273,9 +273,10 @@ function Entry({ record, records, live }: { record: AuditRecord; records: AuditR
       return (
         <details className="entry note">
           <summary>Idea for its setup: {event.title}</summary>
-          <div className="entry prose">Why: {event.why}</div>
-          {vote?.type === 'idea.voted' && <div className="entry prose">What happened: {vote.reason}</div>}
+          {/* First, or a long reason could look like a change and push the real one out of sight. */}
           <div className="entry prose">{describeChange(event.change)}</div>
+          <div className="entry prose">Why, in the bot’s words: {event.why}</div>
+          {vote?.type === 'idea.voted' && <div className="entry prose">What happened, in the bot’s words: {vote.reason}</div>}
         </details>
       )
     }

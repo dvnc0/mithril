@@ -553,8 +553,8 @@ Known limits:
   model could work towards the number. Titles are quoted, as they can come from a web page.
 - **A change is checked against the current settings,** not those the run began with, by the function that makes it (`applyChange`). Known secret values are
   removed first, and an idea is refused if checking it brings one back. Another bot's idea looks like one that does not exist.
-- **Nothing in an idea is hidden:** control characters and characters that are invisible or reorder text are refused, except in a passage to replace, which has to be
-  copied exactly. Changes that do the same count as one, whatever the spelling of a Python package.
+- **Nothing in an idea is hidden:** control characters, private use characters and known ones that are invisible or reorder text are refused. U+200C, U+200D and U+FE0F stay
+  allowed, since emoji and several languages need them. So does everything in a passage to replace, which has to be copied exactly. Changes that do the same count as one, whatever the spelling of a Python package.
 - **Limits:** 3 new ideas for each run, counted like votes, and 30 open ideas for each bot. The briefing lists up to 30 open and 30 denied ones.
 - Ideas belong to the bot and are deleted with it. The log keeps `idea.suggested`, `idea.voted` and `idea.proposed`.
 

@@ -89,7 +89,10 @@ test('changes that do the same are the same', () => {
 test('an idea cannot hide characters from the user', () => {
   const idea = { action: 'suggest', title: 'T', why: 'w', happened: 'h', change: { kind: 'note', text: 'n' } }
   const allows = (input: object) => ImproveInput.safeParse(input).success
-  for (const hidden of ['\u0007', '\u200b', '\u202e', '\u2066', '\ufeff', '\u{e0041}']) {
+  for (const hidden of [
+    '\u0007', '\u00ad', '\u034f', '\u061c', '\u115f', '\u1160', '\u17b4', '\u17b5', '\u180b', '\u180f', '\u200b', '\u200e', '\u200f', '\u202e', '\u2066', '\u2800', '\u3164',
+    '\ufe00', '\ufe0e', '\ufeff', '\uffa0', '\ufff9', '\ufffb', '\ue000', '\u{e0041}', '\u{f0000}',
+  ]) {
     const text = `a${hidden}b`
     const code = hidden.codePointAt(0)?.toString(16)
     for (const wrong of [{ title: text }, { why: text }, { happened: text }, { change: { kind: 'note', text } }, { change: { kind: 'instructions', text } }]) {
@@ -100,7 +103,7 @@ test('an idea cannot hide characters from the user', () => {
     // What is stored already still loads.
     expect(IdeaChange.safeParse({ kind: 'note', text }).success, code).toBe(true)
   }
-  const fine = 'Family \u{1f468}\u200d\u{1f469}\u200d\u{1f467}, \u0645\u06cc\u200c\u062e\u0648\u0627\u0647\u0645'
+  const fine = '\u2764\ufe0f Family \u{1f468}\u200d\u{1f469}\u200d\u{1f467}, \u0645\u06cc\u200c\u062e\u0648\u0627\u0647\u0645'
   expect(allows({ ...idea, title: fine, why: `${fine}\n\tmore`, happened: fine, change: { kind: 'note', text: fine } })).toBe(true)
   expect(allows({ action: 'vote', id: 'x', how: fine })).toBe(true)
 })

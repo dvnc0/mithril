@@ -10,5 +10,7 @@ test('an idea in the log can be opened to see all of it', () => {
   ]
   const html = renderToStaticMarkup(<Timeline records={events.map((event, seq) => ({ seq, runId: 'r', ts: '2026-01-01T00:00:00Z', event }))} live={{ text: '', output: {} }} />)
   expect(html).toMatch(/<details class="entry note"><summary>[^<]*Allow owls<\/summary>/)
-  for (const text of ['Has the data', 'It was blocked', 'Allow these sites: owls.dev']) expect(html).toContain(text)
+  const places = ['</summary>', 'Allow these sites: owls.dev', 'in the bot’s words: Has the data', 'in the bot’s words: It was blocked'].map((text) => html.indexOf(text))
+  expect(places).not.toContain(-1)
+  expect(places).toEqual(places.toSorted((a, b) => a - b))
 })

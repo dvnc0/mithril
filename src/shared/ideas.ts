@@ -16,10 +16,10 @@ const Text = z.string().max(MAX_TEXT)
 const sorted = (items: string[]) => [...new Set(items)].sort()
 
 /**
- * Control characters, and what shows nothing or reorders text, so that the user sees all that an idea says. The joiners that emoji and
- * some languages need are fine.
+ * Control characters, and what shows nothing or reorders text, so that the user sees all that an idea says. U+200C, U+200D and
+ * U+FE0F are fine, since emoji and some languages need them.
  */
-const HIDDEN = /[^\P{Cc}\n\r\t]|[\u200b\u2028-\u202e\u2060-\u206f\ufeff\u{e0000}-\u{e0fff}]/u
+const HIDDEN = /[^\P{Cc}\n\r\t]|[\p{Co}\u00ad\u034f\u061c\u115f\u1160\u17b4\u17b5\u180b-\u180f\u200b\u200e\u200f\u2028-\u202e\u2060-\u206f\u2800\u3164\ufe00-\ufe0e\ufeff\uffa0\ufff9-\ufffb\u{e0000}-\u{e0fff}]/u
 const HIDDEN_PROBLEM = 'Leave out control characters and invisible characters'
 const isPlain = (text: string) => !HIDDEN.test(text)
 
