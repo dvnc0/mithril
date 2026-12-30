@@ -1,4 +1,5 @@
 import type { Run } from './events.ts'
+import type { Idea } from './ideas.ts'
 import type { Approval } from './policy.ts'
 
 /** A bot that starts by itself, and what it is up to. */
@@ -17,6 +18,8 @@ export type Upcoming = {
 export type Overview = {
   /** What waits for the user, oldest first. */
   needs: { approval: Approval; run: Run }[]
+  /** Improvements that bots suggested and that have enough votes, for the user to decide. */
+  ideas: Pick<Idea, 'id' | 'botId' | 'title' | 'votes'>[]
   active: Run[]
   upcoming: Upcoming[]
   /** Runs of the last week that went wrong, newest first. */

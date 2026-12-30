@@ -89,6 +89,16 @@ export const DenyReason = z.string().trim().max(MAX_DENY_REASON).regex(/^[^\r\n]
 /** In the place of what an idea for instructions would write. */
 export const EditedText = Text.refine(isPlain, HIDDEN_PROBLEM)
 
+/** The change with the user's own text in the place of the bot's. The window previews what this gives, so it is what gets saved. */
+export function editedChange(change: IdeaChange, text: string | undefined): IdeaChange {
+  if (text === undefined) return change
+  if (change.kind !== 'instructions') throw new Error('Only instructions can be edited before accepting. Accept or deny this idea as it is')
+  const own = EditedText.safeParse(text)
+  const checked = own.success ? IdeaChange.safeParse({ ...change, text: own.data }) : own
+  if (!checked.success) throw new Error(describeIssues(checked.error))
+  return checked.data
+}
+
 /** The user has not decided about it yet. */
 export const isOpen = ({ status }: Pick<Idea, 'status'>) => status === 'collecting' || status === 'proposed'
 

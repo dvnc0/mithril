@@ -12,11 +12,13 @@ import type { Workspace } from '../shared/workspace.ts'
 import { call } from './api.ts'
 import { BotForm } from './BotForm.tsx'
 import { HistoryTab } from './HistoryTab.tsx'
+import { ImprovementsTab, type IdeaTexts } from './ImprovementsTab.tsx'
 import { MemoryView } from './MemoryView.tsx'
 import { Canvas } from './Canvas.tsx'
 import { Icon } from './Icon.tsx'
 import { RunView } from './RunView.tsx'
 import { ErrorNote, StatusBadge, useAction } from './ui.tsx'
+import { useIdeas } from './useIdeas.ts'
 import { useRunPages } from './useRunPages.ts'
 import { newTest, TestsTab } from './TestsTab.tsx'
 import { ImportReview, YamlEditor } from './YamlEditor.tsx'
@@ -29,6 +31,8 @@ type Props = {
   workspaces: Workspace[]
   bots: Bot[]
   imported: ImportedBot | null
+  /** One to show. Each time it is another object, its tab opens. */
+  idea: { id: string } | null
   providers: Provider[]
   secrets: Secret[]
   servers: McpServer[]
@@ -47,7 +51,7 @@ type Props = {
 
 type EditorProps = Pick<Props, 'bot' | 'workspace' | 'workspaces' | 'bots' | 'providers' | 'secrets' | 'servers' | 'imported' | 'runs' | 'onSaved' | 'onDeleted' | 'onCopied'> & {
   onOpenRun: (runId: string) => void
-  tab: Exclude<Tab, 'run' | 'memory' | 'history'>
+  tab: Exclude<Tab, 'run' | 'improvements' | 'memory' | 'history'>
   draft: BotConfig
   onDraft: Dispatch<SetStateAction<BotConfig>>
   onValid: (valid: boolean) => void
@@ -55,11 +59,11 @@ type EditorProps = Pick<Props, 'bot' | 'workspace' | 'workspaces' | 'bots' | 'pr
   onDiscard: () => void
 }
 
-const TAB_LABELS: Record<Tab, string> = { run: 'Run', settings: 'Settings', steps: 'Steps', yaml: 'YAML', tests: 'Tests', memory: 'Memory', history: 'History' }
+const TAB_LABELS: Record<Tab, string> = { run: 'Run', settings: 'Settings', steps: 'Steps', yaml: 'YAML', tests: 'Tests', improvements: 'Improvements', memory: 'Memory', history: 'History' }
 
 /** The form, the canvas, and the YAML all edit one draft, so switching between them loses nothing. */
-export function BotView({ bot, workspace, workspaces, bots, imported, providers, secrets, servers, approvals, runs, ready, loadRuns, onChanged, onCopied, onSaved, onDeleted, onDirty }: Props) {
-  const [tab, setTab] = useState<Tab>(bot ? 'run' : 'settings')
+export function BotView({ bot, workspace, workspaces, bots, imported, idea, providers, secrets, servers, approvals, runs, ready, loadRuns, onChanged, onCopied, onSaved, onDeleted, onDirty }: Props) {
+  const [tab, setTab] = useState<Tab>(!bot ? 'settings' : idea ? 'improvements' : 'run')
   const [original, setOriginal] = useState(() => bot?.config ?? imported?.config ?? defaultBot(providers[0]?.id))
   const [draft, setDraft] = useState(original)
   const [version, setVersion] = useState(0)
@@ -79,16 +83,31 @@ export function BotView({ bot, workspace, workspaces, bots, imported, providers,
     setDraft(bot.config)
     setVersion((count) => count + 1)
   }, [bot])
-  const tabs: Tab[] = [...(bot ? (['run'] as const) : []), 'settings', ...(draft.kind === 'workflow' ? (['steps'] as const) : []), 'yaml', 'tests', ...(bot ? (['memory', 'history'] as const) : [])]
+  const { loaded: improvements, error: ideasError, reload: reloadIdeas } = useIdeas(bot)
+  const proposed = improvements?.ideas.filter(({ status }) => status === 'proposed').length ?? 0
+  const [ideaTexts, setIdeaTexts] = useState<IdeaTexts>({})
+  const [wantedIdea, setWantedIdea] = useState<string | null>(null)
+  useEffect(() => {
+    // Leaving the YAML tab would lose text that is not valid yet.
+    if (!idea || !valid) return
+    setTab('improvements')
+    setWantedIdea(idea.id)
+  }, [idea])
+  const tabs: Tab[] = [...(bot ? (['run'] as const) : []), 'settings', ...(draft.kind === 'workflow' ? (['steps'] as const) : []), 'yaml', 'tests', ...(bot ? (['improvements', 'memory', 'history'] as const) : [])]
   return (
     <>
       <header className="page-head">
         <h1>{bot?.config.name ?? (imported ? 'Import bot' : 'New bot')}</h1>
         <nav className="tabs">
           {tabs.map((name) => (
-            <button key={name} aria-pressed={tab === name} disabled={!valid && tab !== name} onClick={() => setTab(name)}>
+            <button
+              key={name} aria-pressed={tab === name} disabled={!valid && tab !== name}
+              aria-label={name === 'improvements' && proposed > 0 ? `${TAB_LABELS[name]}, ${proposed} to decide` : undefined}
+              onClick={() => setTab(name)}
+            >
               {TAB_LABELS[name]}
               {dirty && bot && tab !== name && name === 'settings' && <span className="dot dot-waiting" title="Unsaved changes" />}
+              {name === 'improvements' && proposed > 0 && <span className="count">{proposed}</span>}
             </button>
           ))}
         </nav>
@@ -106,7 +125,13 @@ export function BotView({ bot, workspace, workspaces, bots, imported, providers,
       )}
       {bot && tab === 'memory' && <MemoryView botId={bot.id} />}
       {bot && tab === 'history' && <HistoryTab bot={bot} providers={providers} dirty={dirty} />}
-      {tab !== 'run' && tab !== 'memory' && tab !== 'history' && (
+      {bot && tab === 'improvements' && (
+        <ImprovementsTab
+          loaded={improvements} loadError={ideasError} providers={providers} dirty={dirty} wanted={wantedIdea} texts={ideaTexts} onTexts={setIdeaTexts}
+          onShown={() => setWantedIdea(null)} onReload={reloadIdeas} onOpenSettings={() => setTab('settings')}
+        />
+      )}
+      {tab !== 'run' && tab !== 'improvements' && tab !== 'memory' && tab !== 'history' && (
         <EditorTabs
           key={version}
           {...{ tab, draft, bot, workspace, workspaces, bots, providers, secrets, servers, imported, dirty, runs, onCopied }}
@@ -280,7 +305,7 @@ function RunTab({ bot, runs, approvals, ready, shown, onTest, loadRuns }: RunTab
   )
 }
 
-type Tab = 'run' | 'settings' | 'steps' | 'yaml' | 'tests' | 'memory' | 'history'
+type Tab = 'run' | 'settings' | 'steps' | 'yaml' | 'tests' | 'improvements' | 'memory' | 'history'
 
 function EditorTabs({ tab, draft, onDraft, dirty, onDiscard, bot, workspace, workspaces, bots, providers, secrets, servers, imported, runs, onOpenRun, onSaved, onDeleted, onCopied, onValid }: EditorProps) {
   const [saved, setSaved] = useState(false)

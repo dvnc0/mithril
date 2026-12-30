@@ -18,6 +18,7 @@ import { checkBot } from './checks.ts'
 import { createDispatch, type Handlers } from './dispatch.ts'
 import { FolderSync } from './folders.ts'
 import { ideaHandlers } from './ideas.ts'
+import { overviewOf } from './overview.ts'
 import { RunManager } from './runs.ts'
 import { Store } from './store.ts'
 
@@ -502,17 +503,33 @@ test('of two ideas accepted at the same time for the same settings, one has to b
   expect(configOf(bot).network.allow).toEqual([results[0]?.ok ? 'a.dev' : 'b.dev'])
 })
 
-test('only a proposed idea can be accepted, and only an open one denied', async () => {
+test('other programs can accept only a proposed idea, and only an open one can be denied', async () => {
   const bot = save('Bot', { ideaVotes: 2 })
   await once(bot, site('a.dev'))
   const [idea] = ideas(bot)
   const id = idea?.id ?? ''
-  expect(await accept(id)).toMatchObject(refused(/not have enough votes/))
+  for (const source of ['cli', 'mcp'] as const) expect(await accept(id, {}, source)).toMatchObject(refused(/not have enough votes/))
+  expect(ideaOf(id)?.status).toBe('collecting')
   expect(await decide('ideas:accept', { id: 'nothing', seen: 1 })).toMatchObject(refused(/no idea nothing/))
   expect(await decide('ideas:deny', { id })).toMatchObject({ ok: true })
   expect(await decide('ideas:deny', { id })).toMatchObject(refused(/already denied/))
   expect(await accept(id)).toMatchObject(refused(/already denied/))
   expect(ideaOf(id)).toMatchObject({ status: 'denied', denyReason: null, decidedBy: 'user' })
+})
+
+test('in the window, the user can accept an idea that is still collecting votes, once', async () => {
+  const bot = save('Bot', { ideaVotes: 3 })
+  await once(bot, site('a.dev'))
+  await once(bot, site('', { title: 'Token', change: { kind: 'note', text: 'Needs a token' } }))
+  const [id = '', note = ''] = ideas(bot).map((idea) => idea.id)
+  const seen = await seenOf(bot)
+  const results = await Promise.all([decide('ideas:accept', { id, seen }), decide('ideas:accept', { id, seen })])
+  expect(results.filter(({ ok }) => ok)).toHaveLength(1)
+  expect(results.find(({ ok }) => !ok)).toMatchObject(refused(/already accepted/))
+  expect(configOf(bot).network.allow).toEqual(['a.dev'])
+  expect(ideaOf(id)).toMatchObject({ status: 'accepted', votes: 1, decidedBy: 'user', version: versionsOf(bot)[0]?.seq })
+  expect(await accept(note)).toMatchObject({ ok: true, value: { version: null } })
+  expect(store.verify()).toMatchObject({ ok: true })
 })
 
 test('accepting changes the settings the bot has now, so that other changes stay', async () => {
@@ -658,6 +675,10 @@ test('the list shows the ideas of every bot with their votes, and the settings t
   expect(first?.votesFrom.map(({ reason }) => reason)).toEqual(['It was blocked', 'Blocked again'])
   expect(first?.votesFrom.every(({ runId }) => store.getRun(runId)?.botId === bot.id)).toBe(true)
   expect(await listed(bot)).toMatchObject({ bots: [{ botId: bot.id }], ideas: [{ id }] })
+  const overview = () => overviewOf({ store, runs, scheduler: { upcoming: () => [] }, triggers: { waitingFor: () => 0 } }).ideas
+  expect(overview()).toEqual([])
+  await once(bot, vote(id))
+  expect(overview()).toEqual([{ id, botId: bot.id, title: 'Allow a.dev', votes: 3 }])
   expect(await decide('ideas:list', { botId: 'nobody' })).toMatchObject(refused(/no longer exists/))
 })
 

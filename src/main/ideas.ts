@@ -1,6 +1,5 @@
 import type { BotConfig } from '../shared/bot.ts'
-import { describeIssues } from '../shared/document.ts'
-import { applyChange, IdeaChange } from '../shared/ideas.ts'
+import { applyChange, editedChange } from '../shared/ideas.ts'
 import { canonical } from '../shared/review.ts'
 import type { Handlers } from './dispatch.ts'
 import type { Store } from './store.ts'
@@ -30,8 +29,8 @@ export function ideaHandlers({ store, check, changed }: Deps): Pick<Handlers, 'i
       }
     },
     'ideas:accept': async ({ id, seen, text }, by) => {
-      const idea = store.ideaToDecide(id, 'proposed')
-      const change = edited(idea.change, text)
+      const idea = store.ideaToAccept(id, by)
+      const change = editedChange(idea.change, text)
       // A note only asks the user to do something, so it is done once they say so, whatever the settings are.
       if (change.kind === 'note') return { idea: store.acceptIdea(id, change, null, by), version: null }
       const bot = store.getBot(idea.botId)
@@ -45,7 +44,7 @@ export function ideaHandlers({ store, check, changed }: Deps): Pick<Handlers, 'i
       await check(bot.id, bot.workspaceId, config)
       const accepted = store.transaction(() => {
         // Checking takes a moment, in which another click may have decided it or the bot may have changed.
-        store.ideaToDecide(id, 'proposed')
+        store.ideaToAccept(id, by)
         if (store.settingsSeq(bot.id) !== seen) throw new Error(STALE)
         store.saveBot(bot.id, config, { from: 'idea', ideaId: id })
         const version = store.settingsSeq(bot.id)
@@ -57,13 +56,4 @@ export function ideaHandlers({ store, check, changed }: Deps): Pick<Handlers, 'i
     'ideas:deny': ({ id, reason }, by) => store.denyIdea(id, reason || null, by),
     'ideas:reopen': ({ id }, by) => store.reopenIdea(id, by),
   }
-}
-
-/** The change with the user's own text in the place of the bot's. */
-function edited(change: IdeaChange, text: string | undefined): IdeaChange {
-  if (text === undefined) return change
-  if (change.kind !== 'instructions') throw new Error('Only instructions can be edited before accepting. Accept or deny this idea as it is')
-  const checked = IdeaChange.safeParse({ ...change, text })
-  if (!checked.success) throw new Error(describeIssues(checked.error))
-  return checked.data
 }

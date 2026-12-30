@@ -158,7 +158,7 @@ inside the container, so they cannot lead to host files.
 
 ### Screens
 
-Bots · Bot editor (Form / Canvas / YAML tabs) · Live run (desktop, transcript, approvals, stop,
+Overview · Bots · Bot editor (Form / Canvas / YAML tabs) · Improvements (ideas from the bot) · Live run (desktop, transcript, approvals, stop,
 take control) · Runs and audit · Connections · Secrets · Providers
 
 ## Commands
@@ -558,14 +558,18 @@ Known limits:
 - **Limits:** 3 new ideas for each run, counted like votes, and 30 open ideas for each bot. The briefing lists up to 30 open and 30 denied ones.
 - **The user decides** with `ideas:list`, `ideas:accept`, `ideas:deny` and `ideas:reopen` (`src/main/ideas.ts`), from the window, the CLI or MCP. Bots cannot
   reach these: the `improve` tool only suggests and votes, and the control socket is never mounted into a container.
-- **Accepting** is for proposed ideas only. It applies the change to the bot's current settings with `applyChange`, runs the checks of any save, and saves
+- **Accepting** is for proposed ideas. Only the user in the window (`by: user`) can also accept one that is still collecting votes; the CLI and MCP are refused. It applies the change to the bot's current settings with `applyChange`, runs the checks of any save, and saves
   a version with `from: idea` and the idea's id, which `bots:restore` can undo. Linked folders follow. Runs that already started keep their settings.
 - **Stale decisions are refused.** `ideas:list` gives each bot's `seen`: the log number of its last save, which every save makes larger. Accepting needs it,
-  and does nothing if the bot was saved since. After the checks, which can wait, one transaction checks again that the idea is still proposed and `seen`
+  and does nothing if the bot was saved since. After the checks, which can wait, one transaction checks again that the idea can still be accepted and `seen`
   still current, then saves, marks the idea and logs it. So two accepts apply once, and the second is told the idea was already accepted.
 - **Nothing is saved** if the change no longer fits the current settings, such as a passage to replace that is gone, or if the checks fail. The idea stays
   proposed. If the bot already has what the idea asks for, the idea is accepted without a new version.
 - **Accept with edits:** for `instructions`, the user's `text` takes the place of the bot's, and is checked like an idea's. Other kinds take no edits.
+- **The window previews what accepting does** with the same functions (`editedChange`, `applyChange`), as a diff of the saved settings, next to the change word for
+  word as plain text and the `reviewReasons`. It asks for the settings after `seen`, so `seen` never stands for newer settings than those shown. Accept is off
+  while the bot has unsaved edits, except for a note, and when the change no longer fits.
+- **The overview** lists proposed ideas of all bots, and a row opens that idea in the bot's Improvements tab.
 - **A note** is accepted by marking it done. It changes no settings, so `seen` is required but not compared.
 - **Denying** is for open ideas, with an optional reason of one line, up to 500 characters and nothing hidden. The briefing quotes it next to the title.
   **Reopening** a denied idea deletes its votes and reason, and it collects votes from none.

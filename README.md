@@ -233,18 +233,21 @@ or a note for anything else, such as a missing secret. In a workflow, a change c
 idea if it would have helped them too. An idea is proposed once enough runs voted for it: 5, unless you set another number from 1 to 100.
 The run that suggests an idea is the first vote.
 
-- Nothing changes by itself: you decide. You see an idea in the log of the run it comes from, where you can open it to read the whole change.
-  To decide, use `mithril idea list`, `idea accept`, `idea deny` and `idea reopen`, or ask an assistant.
+- Nothing changes by itself: you decide, on the bot's **Improvements** tab. The Overview page lists the proposed ideas of all bots, and leads to them.
+  Each idea shows the whole change, what it would change in the settings, any access it adds, and the runs that voted for it.
+- From the command line, use `mithril idea list`, `idea accept`, `idea deny` and `idea reopen`, or ask an assistant.
 - **Accept** makes the change to the bot's settings as they are now, so what you changed since the idea came up stays. It saves a new
   version, marked "from an idea" in the History tab, so restoring the version before it undoes the change. Runs that already started
   keep the settings they began with.
 - `idea accept` needs the bot's `seen` from `idea list`. If the bot changed after you looked, nothing happens, and you are asked to look again.
   Nothing happens either if the change no longer fits, such as when the passage it would replace is gone, or if the bot would not work with it.
-- To accept an idea for instructions with your own words, give them with `--text`. Other kinds are accepted as they are.
-- If the bot already has what an idea asks for, accepting it saves no version. Accepting a note marks it as done.
+- To accept an idea for instructions with your own words, choose **Edit the text**, or give them with `--text`. Other kinds are accepted as they are.
+- If the bot already has what an idea asks for, accepting it saves no version. A note has **Mark as done** instead.
+- While the bot's settings have unsaved changes, save or discard those before you accept an idea.
 - **Deny** works on any open idea, with a reason of one line if you like. Later runs are told not to suggest it again, along with your reason.
 - **Reopen** lets a denied idea collect votes again, starting from none.
-- Only a proposed idea can be accepted, and each idea is decided once. The log keeps who decided: you in the window, the command line,
+- In the window, you can also accept an idea that is still collecting votes. The command line and assistants can accept only a proposed one.
+- Each idea is decided once. The log keeps who decided: you in the window, the command line,
   or an assistant.
 - A run counts once for each idea, also after a pause or when you go on with its conversation. Tests and tried steps do not count,
   nor do bots they hand work to.
@@ -366,8 +369,8 @@ addresses and short texts. Opening a result still follows the bot's list of site
 - **Attach files** to a task; the bot finds them in `/workspace/uploads`.
 - **Watch the screen** as it works. **Enlarge** makes it bigger, and **Take control** pauses the bot while you use its
   mouse and keyboard.
-- **See everything at once** on the Overview page: what needs you, what is running, what starts next, and what went wrong in the last week,
-  in all workspaces.
+- **See everything at once** on the Overview page: what needs you, which improvements bots suggest, what is running, what starts next, and what went
+  wrong in the last week, in all workspaces.
 - **Answer requests** as they come up. A run waiting for you survives closing the app. **Always allow** also stops the bot from
   asking for the same thing again.
 - **Tell the bot something** while it works, like "skip that site". It reads this before its next step. In a workflow, this

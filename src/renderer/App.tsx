@@ -28,7 +28,7 @@ import { useRunPages } from './useRunPages.ts'
 import { ErrorNote, OpenRun, useAction } from './ui.tsx'
 
 type View =
-  | { page: 'overview' } | { page: 'bot'; id: string | null; imported?: ImportedBot } | { page: 'build' } | { page: 'runs'; runId: string | null } | { page: 'providers' } | { page: 'secrets' } | { page: 'connections' } | { page: 'help' } | { page: 'preferences' } | { page: 'spending' } | { page: 'workspace'; id: string | null }
+  | { page: 'overview' } | { page: 'bot'; id: string | null; imported?: ImportedBot; /** To show in its Improvements tab. */ idea?: { id: string } } | { page: 'build' } | { page: 'runs'; runId: string | null } | { page: 'providers' } | { page: 'secrets' } | { page: 'connections' } | { page: 'help' } | { page: 'preferences' } | { page: 'spending' } | { page: 'workspace'; id: string | null }
 
 export function App() {
   const [allBots, setBots] = useState<Bot[]>([])
@@ -46,6 +46,11 @@ export function App() {
   const [view, showView] = useState<View | null>(null)
   const dirty = useRef(false)
   const setView = (next: View) => {
+    // The same bot stays open with its draft, and only shows another tab.
+    if (view?.page === 'bot' && next.page === 'bot' && next.idea && next.id === view.id) {
+      showView(next)
+      return true
+    }
     if (dirty.current && !confirm('Leave without saving your changes?')) return false
     dirty.current = false
     showView(next)
@@ -235,7 +240,7 @@ export function App() {
         {status && <SetupNotice status={status} onRefresh={refreshStatus} />}
         {view?.page === 'providers' && <ProvidersView providers={providers} onChanged={refreshProviders} />}
         {view?.page === 'help' && <HelpView />}
-        {view?.page === 'overview' && <OverviewView bots={allBots} workspaces={workspaces} onOpenBot={({ id, workspaceId }) => openWorkspace(workspaceId, { page: 'bot', id })} />}
+        {view?.page === 'overview' && <OverviewView bots={allBots} workspaces={workspaces} onOpenBot={({ id, workspaceId }, ideaId) => openWorkspace(workspaceId, { page: 'bot', id, ...(ideaId !== undefined && { idea: { id: ideaId } }) })} />}
         {view?.page === 'build' && workspace && (
           <BuildView
             key={workspace.id}
@@ -279,6 +284,7 @@ export function App() {
             bot={activeBot}
             bots={bots}
             imported={view.imported ?? null}
+            idea={view.idea ?? null}
             providers={providers}
             secrets={visibleIn(secrets, workspace.id)}
             servers={visibleIn(servers, workspace.id)}

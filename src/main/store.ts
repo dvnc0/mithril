@@ -523,10 +523,10 @@ export class Store {
     }))
   }
 
-  /** Marks a proposed idea as accepted. `version` is the one of the bot that this saved, if any, and `change` what was made. */
+  /** Marks an idea as accepted. `version` is the one of the bot that this saved, if any, and `change` what was made. */
   acceptIdea(id: string, change: IdeaChange, version: number | null, by: Source): Idea {
     return this.transaction(() => {
-      const idea = this.ideaToDecide(id, 'proposed')
+      const idea = this.ideaToAccept(id, by)
       this.db.prepare("UPDATE ideas SET status = 'accepted', decided_at = ?, decided_by = ?, version = ? WHERE id = ?").run(new Date().toISOString(), by, version === null ? null : String(version), id)
       this.append(null, { type: 'idea.accepted', ideaId: id, botId: idea.botId, title: idea.title, change, version, by })
       return this.getIdea(id) as Idea
@@ -554,8 +554,13 @@ export class Store {
     })
   }
 
+  /** In the window, the user can accept an idea before it has enough votes. Other programs have to wait for them. */
+  ideaToAccept(id: string, by: Source): Idea {
+    return this.ideaToDecide(id, by === 'user' ? 'open' : 'proposed')
+  }
+
   /** Throws unless the idea can be decided that way. */
-  ideaToDecide(id: string, wanted: 'proposed' | 'open' | 'denied'): Idea {
+  private ideaToDecide(id: string, wanted: 'proposed' | 'open' | 'denied'): Idea {
     const idea = this.getIdea(id)
     if (!idea) throw new Error(`There is no idea ${id}`)
     if (wanted === 'denied') {

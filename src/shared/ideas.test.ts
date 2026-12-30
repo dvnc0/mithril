@@ -2,7 +2,7 @@ import { expect, test } from 'vitest'
 import { BotConfig, defaultBot } from './bot.ts'
 import { fromShortYaml, fromYaml, toYaml, updateYaml } from './document.ts'
 import { describeCall, describeChange } from './describe.ts'
-import { applyChange, IdeaChange, ImproveInput, isSameChange } from './ideas.ts'
+import { applyChange, editedChange, IdeaChange, ImproveInput, isSameChange } from './ideas.ts'
 
 const PROVIDERS = [{ id: 'p1', name: 'Mock', baseUrl: 'https://x.test', api: 'chat' as const, hasKey: false }]
 const bot = (extra: object = {}) => BotConfig.parse({ ...defaultBot('p1'), name: 'Bot', model: { providerId: 'p1', modelId: 'm' }, ...extra })
@@ -118,6 +118,19 @@ test('the log shows a call in one line, and a change word for word', () => {
   expect(shown({ kind: 'instructions', text: 'New' })).toBe('In the instructions, add:\nNew')
   expect(shown({ kind: 'site', hosts: ['b.dev', 'a.dev'] })).toBe('Allow these sites: a.dev, b.dev')
   expect(shown({ kind: 'software', apt: ['jq'], pip: ['pandas'] })).toBe('Install: jq, pandas (Python)')
+})
+
+test('the user’s own text takes the place of the bot’s, by the same rules', () => {
+  const added = IdeaChange.parse({ kind: 'instructions', text: 'New' })
+  const replaced = IdeaChange.parse({ kind: 'instructions', replace: ' Old ', text: 'New' })
+  expect(editedChange(added, undefined)).toBe(added)
+  expect(editedChange(added, '  Newer\n')).toMatchObject({ text: 'Newer' })
+  // Blanks matter around a passage that is replaced.
+  expect(editedChange(replaced, ' Newer ')).toMatchObject({ replace: ' Old ', text: ' Newer ' })
+  expect(editedChange(replaced, '')).toMatchObject({ text: '' })
+  expect(() => editedChange(added, ' ')).toThrow(/Give the text to add/)
+  expect(() => editedChange(added, 'a\u200bb')).toThrow(/invisible/)
+  expect(() => editedChange(IdeaChange.parse({ kind: 'site', hosts: ['a.dev'] }), 'b.dev')).toThrow(/Only instructions/)
 })
 
 test('an idea has a short title and short reasons', () => {

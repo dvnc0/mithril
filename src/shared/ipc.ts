@@ -114,8 +114,8 @@ export const IPC_INPUTS = {
   /** Those of one bot, or of all. Oldest first. */
   'ideas:list': z.strictObject({ botId: Id.optional() }),
   /**
-   * Makes the change of a proposed idea to the bot's settings as they are now. `seen` is the bot's from `ideas:list` when the user looked;
-   * if the bot changed since, nothing happens. `text` takes the place of the new text of an idea for instructions.
+   * Makes the change of an idea to the bot's settings as they are now. Only the window can accept one that is not proposed yet.
+   * `seen` is the bot's from `ideas:list` when the user looked; if the bot changed since, nothing happens. `text` takes the place of the new text of an idea for instructions.
    */
   'ideas:accept': z.strictObject({ id: Id, seen: z.number().int().nonnegative(), text: EditedText.optional() }),
   /** Of an idea that is still open. The bot is told the reason. */

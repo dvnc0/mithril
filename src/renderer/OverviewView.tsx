@@ -8,8 +8,9 @@ import { describeTrigger } from '../shared/trigger.ts'
 import type { Workspace } from '../shared/workspace.ts'
 import { call, onDataChanged, onRunUpdate } from './api.ts'
 import { ErrorNote, OpenRun, StatusBadge, useAction } from './ui.tsx'
+import { countVotes, isAboutIdea } from './useIdeas.ts'
 
-type Props = { bots: Bot[]; workspaces: Workspace[]; onOpenBot: (bot: Bot) => void }
+type Props = { bots: Bot[]; workspaces: Workspace[]; /** With an idea, at that idea. */ onOpenBot: (bot: Bot, ideaId?: string) => void }
 
 const REFRESH_MS = 10_000
 
@@ -23,8 +24,8 @@ export function OverviewView({ bots, workspaces, onOpenBot }: Props) {
     const refresh = () => void load().catch(() => {})
     let soon: ReturnType<typeof setTimeout> | undefined
     void act(load)
-    const unsubscribe = onRunUpdate(({ type }) => {
-      if (type !== 'run' && type !== 'approval') return
+    const unsubscribe = onRunUpdate((update) => {
+      if (update.type !== 'run' && update.type !== 'approval' && !(update.type === 'record' && isAboutIdea(update.record.event))) return
       // Several of these come at once.
       clearTimeout(soon)
       soon = setTimeout(refresh, 100)
@@ -40,7 +41,7 @@ export function OverviewView({ bots, workspaces, onOpenBot }: Props) {
     }
   }, [])
   if (!overview) return <ErrorNote message={error} />
-  const { needs, active, upcoming, problems, running, maxRunning } = overview
+  const { needs, ideas, active, upcoming, problems, running, maxRunning } = overview
   const placeOf = (botId: string) => {
     const bot = bots.find(({ id }) => id === botId)
     return workspaces.length > 1 ? workspaces.find(({ id }) => id === bot?.workspaceId)?.name : undefined
@@ -62,6 +63,12 @@ export function OverviewView({ bots, workspaces, onOpenBot }: Props) {
             text={describeSubject(approval.subject)} time={approval.createdAt} onOpen={() => openRun(run.id)}
           />
         ))}
+      </Section>
+      <Section title="Suggested improvements" empty="No idea of a bot has enough votes yet.">
+        {ideas.flatMap(({ id, botId, title, votes }) => {
+          const bot = bots.find((other) => other.id === botId)
+          return bot ? [<Row key={id} name={bot.config.name} place={placeOf(botId)} badge={<span className="badge badge-waiting">{countVotes(votes)}</span>} text={title} time={null} onOpen={() => onOpenBot(bot, id)} />] : []
+        })}
       </Section>
       <Section title="Now" empty="No bots are running." note={maxRunning !== null && running >= maxRunning ? `${running} running. Bots that start by themselves wait for room.` : undefined}>
         {active.map((run) => runRow(run, run.task))}
