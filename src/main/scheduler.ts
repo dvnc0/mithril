@@ -9,6 +9,9 @@ const MINUTE = 60_000
 const GRACE_MS = 5 * MINUTE
 /** How long to wait before each new attempt. */
 const RETRY_MS = [1 * MINUTE, 5 * MINUTE, 15 * MINUTE]
+export const retryDelay = (retries: number) => RETRY_MS[retries] ?? RETRY_MS[RETRY_MS.length - 1] ?? 0
+/** Whether a run ended in a way that another try may mend. One that was stopped or reached a limit did not. */
+export const isWorthRetry = (run: Run | null) => run?.status === 'failed' || run?.status === 'interrupted'
 
 /** Times are milliseconds. Kept between starts of the app, so that a missed run is noticed. */
 export const Planned = z.object({
@@ -72,9 +75,8 @@ export class Scheduler {
   /** Whether a run that failed is about to be tried again. */
   willRetry(runId: string): boolean {
     const plan = [...this.plans.values()].find((other) => other.runId === runId)
-    const status = this.deps.runOf(runId)?.status
     const bot = plan && this.deps.bots().find(({ id }) => id === plan.botId)
-    return (status === 'failed' || status === 'interrupted') && plan !== undefined && plan.retries < (bot?.config.schedule?.retries ?? 0)
+    return isWorthRetry(this.deps.runOf(runId)) && plan !== undefined && plan.retries < (bot?.config.schedule?.retries ?? 0)
   }
 
   /** Call when the user continues a run by hand, so that it is not tried again as well. */
@@ -138,9 +140,9 @@ export class Scheduler {
     const run = this.deps.runOf(plan.runId)
     if (run && !isOver(run)) return
     plan.runId = null
-    if (!run || (run.status !== 'failed' && run.status !== 'interrupted')) return
+    if (!run || !isWorthRetry(run)) return
     if (plan.retries < maxRetries) {
-      plan.retryAt = now.getTime() + (RETRY_MS[plan.retries] ?? RETRY_MS[RETRY_MS.length - 1] ?? 0)
+      plan.retryAt = now.getTime() + retryDelay(plan.retries)
       plan.retries += 1
       plan.failedRunId = run.id
     } else this.deps.failed(bot, run)

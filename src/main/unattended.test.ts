@@ -143,7 +143,7 @@ test('a delivered file never replaces one, follows a link, or hides', async () =
 
 test('a bot cannot save into the folder that starts it', async () => {
   const { config } = save()
-  const check = (saveTo: string) => checkBot(store, async () => {}, undefined, 'personal', { ...config, name: 'Other', saveTo, trigger: { type: 'folder', folder: '/data/in', match: '*', task: 'go' } })
+  const check = (saveTo: string) => checkBot(store, async () => {}, undefined, 'personal', { ...config, name: 'Other', saveTo, trigger: { type: 'folder', folder: '/data/in', match: '*', task: 'go', retries: 0 } })
   await expect(check('/data/in/')).rejects.toThrow('start it again')
   await expect(check('/data/out')).resolves.toBeUndefined()
 })

@@ -308,8 +308,8 @@ after 1, 5 and 15 minutes. You get a notification when a scheduled run fails for
 
 `{{new}}` in the task stands for the file's path or the new entry. **Check now** shows what a saved trigger finds. If the bot is
 busy, up to 20 new things wait. What arrives while Mithril is closed is handled when it starts again; what arrives while the
-workspace is paused is not. Failed runs are not tried again. If a bot changes what it watches, it can start itself over and
-over, so set a cost limit.
+workspace is paused is not. A failed run can be tried again like one on a schedule, and other new things may go first meanwhile.
+If a bot changes what it watches, it can start itself over and over, so set a cost limit.
 
 **Allow ahead of time** appears once a bot has a schedule or trigger. It lists what the bot would probably stop to ask for, going by its
 settings and by what it asked in earlier runs, so that you can allow it while you are there. Each entry is as narrow as **Always allow**. It cannot

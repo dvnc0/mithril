@@ -4,6 +4,7 @@ import type { McpServer } from '../shared/mcp.ts'
 import type { Trigger } from '../shared/trigger.ts'
 import { call } from './api.ts'
 import { ToolFields } from './NoticeFields.tsx'
+import { RetriesField } from './ScheduleFields.tsx'
 import { PairsField } from './StepFields.tsx'
 import { ErrorNote, Field, NumberField, useAction } from './ui.tsx'
 
@@ -28,11 +29,11 @@ export function TriggerFields({ config, servers, saved, onChange }: Props) {
         <select
           value={trigger?.type ?? 'off'}
           onChange={(event) => {
-            const task = trigger?.task ?? ''
+            const { task = '', retries = 0 } = trigger ?? {}
             const type = event.target.value
-            if (type === 'folder') change({ type, folder: '', match: '*', task })
-            else if (type === 'tool') change({ type, connection: '', tool: '', input: {}, minutes: 5, each: null, task })
-            else change(type === 'web' ? { type, url: '', headers: {}, minutes: 5, each: null, task } : null)
+            if (type === 'folder') change({ type, folder: '', match: '*', task, retries })
+            else if (type === 'tool') change({ type, connection: '', tool: '', input: {}, minutes: 5, each: null, task, retries })
+            else change(type === 'web' ? { type, url: '', headers: {}, minutes: 5, each: null, task, retries } : null)
           }}
         >
           <option value="off">Off</option>
@@ -99,6 +100,7 @@ export function TriggerFields({ config, servers, saved, onChange }: Props) {
           >
             <textarea rows={3} value={trigger.task} onChange={(event) => change({ ...trigger, task: event.target.value })} />
           </Field>
+          <RetriesField retries={trigger.retries} onChange={(retries) => change({ ...trigger, retries })} />
           {trigger.type !== 'folder' && <p className="hint">If the bot changes what it watches, it can start itself again and again. A cost limit helps keep that in check.</p>}
           <div className="actions">
             <button type="button" disabled={busy || !isSaved} onClick={() => void act(async () => setFound(await call('triggers:look', saved?.id ?? '')))}>
