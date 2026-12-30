@@ -543,7 +543,7 @@ export class Store {
     })
   }
 
-  /** A denied idea collects votes again. The votes it had are gone, so that only new runs can propose it. */
+  /** A denied idea collects votes again. The votes it had are gone, so runs that voted before can vote again too. */
   reopenIdea(id: string, by: Source): Idea {
     return this.transaction(() => {
       const idea = this.ideaToDecide(id, 'denied')

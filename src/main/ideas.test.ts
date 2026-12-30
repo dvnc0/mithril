@@ -489,6 +489,19 @@ test('an idea is decided once, also when two accept it at the same time', async 
   expect(store.verify()).toMatchObject({ ok: true })
 })
 
+test('of two ideas accepted at the same time for the same settings, one has to be looked at again', async () => {
+  const bot = save('Bot', { ideaVotes: 1 })
+  const ids = [await propose(bot, site('a.dev')), await propose(bot, site('b.dev'))]
+  const seen = await seenOf(bot)
+  const count = versionsOf(bot).length
+  const results = await Promise.all(ids.map((id) => decide('ideas:accept', { id, seen })))
+  expect(results.filter(({ ok }) => ok)).toHaveLength(1)
+  expect(results.find(({ ok }) => !ok)).toMatchObject(refused(/changed since you looked/))
+  expect(ids.map((id) => ideaOf(id)?.status)).toEqual(results.map(({ ok }) => (ok ? 'accepted' : 'proposed')))
+  expect(versionsOf(bot)).toHaveLength(count + 1)
+  expect(configOf(bot).network.allow).toEqual([results[0]?.ok ? 'a.dev' : 'b.dev'])
+})
+
 test('only a proposed idea can be accepted, and only an open one denied', async () => {
   const bot = save('Bot', { ideaVotes: 2 })
   await once(bot, site('a.dev'))
@@ -515,6 +528,17 @@ test('accepting changes the settings the bot has now, so that other changes stay
   const changed = eventsOf('config.changed').map(({ event }) => JSON.parse(String(event)) as Record<string, unknown>).at(-1)
   expect(changed).toMatchObject({ from: 'idea', ideaId: id })
   expect(JSON.parse(String(eventsOf('idea.accepted')[0]?.['event']))).toMatchObject({ ideaId: id, botId: bot.id, by: 'user', version: latest?.seq })
+})
+
+test('accepting an idea for software changes only the software', async () => {
+  const bot = save('Bot', { ideaVotes: 1 })
+  const id = await propose(bot, site('', { title: 'Tools', change: { kind: 'software', apt: ['jq'], pip: ['pandas==2.3.1'] } }))
+  const before = configOf(bot)
+  const count = versionsOf(bot).length
+  expect(await accept(id)).toMatchObject({ ok: true })
+  expect(versionsOf(bot)).toHaveLength(count + 1)
+  expect(versionsOf(bot)[0]?.from).toBe('idea')
+  expect(configOf(bot)).toEqual({ ...before, sandbox: { ...before.sandbox, software: { apt: ['jq'], pip: ['pandas==2.3.1'], npm: [] } } })
 })
 
 test('a change that no longer fits, or that leaves a bot that cannot work, is refused and saves nothing', async () => {
