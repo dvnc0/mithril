@@ -60,7 +60,7 @@ access to the loop, the policy, the audit log, or provider keys.
 - Processes inside use a loopback forwarder to the egress socket. VNC also uses a Unix socket, so no
   ports are published.
 - Tools: `shell`, `file_*`, `computer` (screenshot, click, type, key, scroll), `browser`
-  (Playwright over CDP in the same visible Chromium), `save_artifact`.
+  (Playwright over CDP in the same visible Chromium), `save_artifact`, `improve`.
 
 Validated in a spike: a container with these restrictions (default seccomp) cannot open direct
 connections (`ENETUNREACH`), but reaches the host proxy through the mounted socket.
@@ -120,6 +120,7 @@ connections: [{ server: tracker, tools: [create_issue] }]   # tools: null means 
 policy: { shell: allow, browser: allow, computer: deny, secrets.use: ask, network.newDomain: ask, mcp.use: ask }
 commands: { only: [], never: ["*.env"] }   # narrows the shell policy
 limits: { maxTurns: 60, maxTokens: 500000, maxMinutes: 30, maxCostUsd: 2 }
+ideaVotes: 5   # votes before an idea of the bot is proposed; null turns ideas off
 workflow:
   steps:
     - { id: fetch, type: agent, prompt: "Collect PRs merged since the last tag" }
@@ -148,7 +149,7 @@ inside the container, so they cannot lead to host files.
 
 - Append-only SQLite events: run, step, model call (model, tokens, cost, routing reason), tool call
   (arguments, result, duration), approval, secret use (name and host only), network request, file
-  transfer, and config change.
+  transfer, idea and vote, and config change.
 - Each event stores the hash of the previous one; "Verify log" detects edits. This is tamper-evident,
   not tamper-proof: someone controlling the host account could rebuild the chain.
 - Screenshots and large outputs are stored as content-addressed blobs.
@@ -537,6 +538,23 @@ Known limits:
   files are created exclusively, so nothing is replaced and no link is followed. A change to `saveTo` in a file waits for review. It cannot be the folder
   the bot's own trigger watches.
 
+### Ideas from bots
+
+- **A bot suggests changes to its own setup** with the `improve` tool, for agents and agent steps. An idea holds one change: `instructions` (add text, or
+  replace an exact passage, also in the prompt of a named agent step), `site`, `software`, or `note` for what only the user can do. So far ideas and
+  votes are only collected. Nothing applies them.
+- **Votes are for runs, not calls.** The key is the idea and the first run of a conversation, so a pause, a restart or a follow-up cannot vote again. The
+  suggesting run is the first vote. Suggesting the change of an open idea again is a vote for it. Tests, bots they hand work to, and tried steps
+  store nothing, and their briefing lists no ideas.
+- **Status:** `collecting`, `proposed`, `accepted` or `denied`. An idea is proposed when its votes reach `ideaVotes`, which is checked with each vote and each time the bot is
+  saved, by whatever saves it. It never goes back. Only open ideas take votes, and a change the user denied cannot be suggested again.
+- **The bot does not learn the numbers.** The briefing lists ids and titles, and neither it nor the tool says how many votes there are or are needed, since a
+  model could work towards the number. Titles are quoted, as they can come from a web page.
+- **A change is checked against the current settings,** not those the run began with, by the function that makes it (`applyChange`). Known secret values are
+  removed first. Another bot's idea looks like one that does not exist.
+- **Limits:** 3 new ideas for each run, counted like votes, and 30 open ideas for each bot. The briefing lists up to 30 open and 30 denied ones.
+- Ideas belong to the bot and are deleted with it. The log keeps `idea.suggested`, `idea.voted` and `idea.proposed`.
+
 ### Build chat
 
 - **The assistant only proposes.** It runs in the same kind of worker process as a bot, but with no container and five tools of its own: propose a
@@ -557,6 +575,7 @@ Known limits:
 | Bots can create user namespaces, for Chromium's sandbox | Other namespace types stay blocked; a microVM backend would remove the risk |
 | Web pages can prompt-inject a bot | Assume it happens: egress, secret, and export controls sit outside the LLM |
 | A misled bot can store misleading memories that affect later runs | Memory grants no access; policies still apply; the user can change and delete entries |
+| A misled bot can suggest a harmful change to itself, and later runs can vote for it | Votes grant nothing: an idea never changes the bot by itself, and a note never can |
 | A connected tool's description or answer can mislead a bot | Calls ask first by default; tools are chosen per bot; other policies still apply |
 | A bot can leak data to a domain it is allowed to use | Narrow allowlists and audit; cannot be fully prevented |
 | Someone who can change a linked folder can change its bots | Added access waits for review; a workspace can review everything |

@@ -228,6 +228,17 @@ them. For each file, choose how the bot uses it:
 - The log keeps the texts. Do not put passwords or keys in them; use [Secrets](#secrets).
 - To give a bot a file for one task only, attach it to the run instead.
 
+**Ideas from the bot.** When something about its setup holds a bot back, it can suggest one change: other instructions, a site, software,
+or a note for anything else, such as a missing secret. In a workflow, a change can be for the prompt of one agent step. Later runs vote for an
+idea if it would have helped them too. An idea is proposed once enough runs voted for it: 5, unless you set another number from 1 to 100.
+The run that suggests an idea is the first vote.
+
+- Nothing changes by itself. For now Mithril only collects ideas and votes, and you see them in the log of the run they come from.
+- A run counts once for each idea, also after a pause or when you go on with its conversation. Tests and tried steps do not count.
+- A run can suggest 3 new ideas, and a bot can have 30 open ones.
+- If you ask for fewer votes, ideas that already have enough are proposed at once. Asking for more takes none back.
+- To turn this off, clear **Let the bot suggest improvements to its own setup**, or write `ideaVotes: null` in YAML.
+
 **Computer.** Memory (2048 MB at first), CPUs (2) and disk (20 GB). Disk use is measured once a minute, and a run stops when it is over.
 
 **Software.** Packages from Debian, Python (pip) and Node (npm) that the bot's computer comes with, such as `ffmpeg`, `pandas` or
@@ -487,6 +498,7 @@ network: { allow: [api.github.com] }
 secrets: [GITHUB_TOKEN]
 policy: { shell: allow, network.newDomain: ask, secrets.use: ask }
 commands: { only: [], never: ["*.env"] }
+ideaVotes: 5 # null: the bot may not suggest improvements
 schedule: { type: times, at: "09:00", days: [1, 2, 3, 4, 5] } # 0 is Sunday
 tests:
   - { name: Short, judge: "At most five lines, and every issue has a link", avoids: ["I cannot"] }
