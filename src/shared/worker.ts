@@ -21,6 +21,8 @@ export const HostRequest = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('artifact'), path: z.string() }),
   z.object({ kind: z.literal('search'), query: z.string().min(1).max(400) }),
   z.object({ kind: z.literal('mcp'), id: z.string(), input: z.record(z.string(), z.unknown()) }),
+  /** Checked by the main process, which can say what is wrong with it. */
+  z.object({ kind: z.literal('improve'), input: z.record(z.string(), z.unknown()) }),
   z.object({ kind: z.literal('memory'), action: z.enum(['remember', 'recall', 'forget']), key: z.string().max(200), value: z.string().max(50_000) }),
 ])
 export type HostRequest = z.infer<typeof HostRequest>
@@ -40,6 +42,8 @@ export type WorkerStart = {
   /** What the agent has to hand over besides its answer. */
   fields?: ResultField[]
   canSearch?: boolean
+  /** May suggest changes to its own setup. */
+  canImprove?: boolean
   /** Only answers: no tools, and no word about a computer. */
   plain?: boolean
   /** Helps the user build bots: has the tools for that and no computer. */

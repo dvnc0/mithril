@@ -14,13 +14,13 @@ const MAX_TIMEOUT_SEC = 600
 type ToolDeps = Pick<EngineDeps, 'exec' | 'host' | 'onDelta' | 'signal'>
 
 /** Every tool acts through `exec`, inside the bot's container, or through the main process. */
-export function createTools(enabled: ToolName[], deps: ToolDeps, gateNotes: Map<string, string>, { connected = [], fields = [], canSearch = false }: Partial<Pick<WorkerStart, 'connected' | 'fields' | 'canSearch'>> = {}): Tool[] {
+export function createTools(enabled: ToolName[], deps: ToolDeps, gateNotes: Map<string, string>, { connected = [], fields = [], canSearch = false, canImprove = false }: Partial<Pick<WorkerStart, 'connected' | 'fields' | 'canSearch' | 'canImprove'>> = {}): Tool[] {
   const optional: Record<ToolName, () => Tool> = {
     shell: () => shellTool(deps),
     browser: () => browserTool(deps),
     computer: () => computerTool(deps),
   }
-  return [...enabled.map((name) => optional[name]()), requestSitesTool(gateNotes), saveArtifactTool(deps), memoryTool(deps), ...(canSearch ? [searchTool(deps)] : []), ...(fields.length > 0 ? [resultTool(fields)] : []), ...connected.map((item) => connectedTool(item, deps))]
+  return [...enabled.map((name) => optional[name]()), requestSitesTool(gateNotes), saveArtifactTool(deps), memoryTool(deps), ...(canSearch ? [searchTool(deps)] : []), ...(canImprove ? [improveTool(deps)] : []), ...(fields.length > 0 ? [resultTool(fields)] : []), ...connected.map((item) => connectedTool(item, deps))]
 }
 
 /** For the assistant that helps to build bots. The main process does all of it. */
@@ -139,6 +139,41 @@ function memoryTool({ host }: ToolDeps): Tool {
       value: z.string().max(50_000).optional(),
     }),
     callback: ({ action, key, value = '' }) => host({ kind: 'memory', action, key, value }),
+  })
+}
+
+/** One flat shape, since not every model can work with alternatives. The main process checks what belongs together. */
+function improveTool({ host }: ToolDeps): Tool {
+  return tool({
+    name: 'improve',
+    description: [
+      'Help the user improve your own setup. This only collects ideas: nothing changes in this run. Your briefing lists the open ideas.',
+      'Actions: vote (id, how) for a listed idea, only if its change would really have helped in this run.',
+      'suggest (title, why, happened, change) for a new idea, only if no listed one matches. Give one change, of one of these kinds:',
+      'instructions (text to add, or replace = an exact passage of the current text and text = what takes its place; step = the agent step whose prompt to change, if any),',
+      'site (hosts), software (apt, pip, npm), or note (text) for anything else, such as a missing secret, connection or rule. Never include passwords or other secrets.',
+    ].join(' '),
+    inputSchema: z.object({
+      action: z.enum(['suggest', 'vote']),
+      id: z.string().optional().describe('vote: the id of the idea'),
+      how: z.string().optional().describe('vote: how the change would have helped in this run'),
+      title: z.string().optional().describe('suggest: one short line'),
+      why: z.string().optional().describe('suggest: why it would help'),
+      happened: z.string().optional().describe('suggest: what happened in this run that shows it'),
+      change: z
+        .object({
+          kind: z.enum(['instructions', 'site', 'software', 'note']),
+          text: z.string().optional(),
+          replace: z.string().optional(),
+          step: z.string().optional(),
+          hosts: z.array(z.string()).optional().describe('Names like example.com or *.example.com'),
+          apt: z.array(z.string()).optional(),
+          pip: z.array(z.string()).optional(),
+          npm: z.array(z.string()).optional(),
+        })
+        .optional(),
+    }),
+    callback: (input) => host({ kind: 'improve', input }),
   })
 }
 

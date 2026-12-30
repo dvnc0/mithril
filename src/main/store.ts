@@ -4,6 +4,7 @@ import { BotConfig, type Bot } from '../shared/bot.ts'
 import type { Chat } from '../shared/chat.ts'
 import { AuditEvent, RunStatus, type AuditRecord, type Memory, type Run, type VerifyResult } from '../shared/events.ts'
 import type { Asked } from '../shared/ahead.ts'
+import { IdeaChange, IdeaStatus, isOpen, type Idea, type ImproveInput } from '../shared/ideas.ts'
 import type { RunQuery } from '../shared/ipc.ts'
 import { ApprovalStatus, ApprovalSubject, type Approval } from '../shared/policy.ts'
 import { McpAuth, McpTool, type McpServer } from '../shared/mcp.ts'
@@ -11,6 +12,7 @@ import { Verdict } from '../shared/test.ts'
 import { ModelInfo, ModelRef } from '../shared/model.ts'
 import type { Provider } from '../shared/provider.ts'
 import type { Secret } from '../shared/secret.ts'
+import { canonical } from '../shared/review.ts'
 import { ReviewChoice, visibleIn, type BotVersion, type Workspace } from '../shared/workspace.ts'
 
 // A null workspace means shared. Names are unique within each, which an index sees to.
@@ -54,6 +56,14 @@ const SCHEMA = `
   CREATE TABLE IF NOT EXISTS memories (
     bot_id TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL, updated_at TEXT NOT NULL, PRIMARY KEY (bot_id, key)
   ) STRICT;
+  CREATE TABLE IF NOT EXISTS ideas (
+    id TEXT PRIMARY KEY, bot_id TEXT NOT NULL, first_run_id TEXT NOT NULL, title TEXT NOT NULL, why TEXT NOT NULL, change TEXT NOT NULL,
+    status TEXT NOT NULL, created_at TEXT NOT NULL
+  ) STRICT;
+  CREATE INDEX IF NOT EXISTS ideas_bot ON ideas (bot_id);
+  CREATE TABLE IF NOT EXISTS idea_votes (
+    idea_id TEXT NOT NULL, first_run_id TEXT NOT NULL, run_id TEXT NOT NULL, reason TEXT NOT NULL, created_at TEXT NOT NULL, PRIMARY KEY (idea_id, first_run_id)
+  ) STRICT;
   CREATE TABLE IF NOT EXISTS models (
     provider_id TEXT NOT NULL, model_id TEXT NOT NULL, info TEXT NOT NULL, PRIMARY KEY (provider_id, model_id)
   ) STRICT;
@@ -84,6 +94,9 @@ const SCHEMA = `
 const MODEL_CALLS = "event ->> 'type' = 'model.result'"
 const MAX_MEMORIES = 500
 const MAX_VERSIONS = 100
+/** So that a misled bot cannot bury the user in ideas. */
+const MAX_NEW_IDEAS = 3
+const MAX_OPEN_IDEAS = 30
 /** For each bot, so that they do not fill the disk. */
 const MAX_CONVERSATIONS = 20
 const RUNS = 'SELECT *, EXISTS (SELECT 1 FROM conversations WHERE run_id = runs.id) AS has_conversation'
@@ -184,6 +197,7 @@ export class Store {
         .run(bot.id, JSON.stringify(config), bot.updatedAt, home, bot.paused ? '1' : null)
       this.append(null, { ...change('bot', bot.id, id ? 'updated' : 'created', config), workspaceId: home, ...(from && { from }) })
       if (before && before.config.name !== config.name) this.renameHandoffs(home, before.config.name, config.name)
+      this.proposeIdeas(bot.id, config.ideaVotes, null)
     })
     return bot
   }
@@ -298,6 +312,8 @@ export class Store {
       this.db.prepare('DELETE FROM bots WHERE id = ?').run(id)
       this.db.prepare('DELETE FROM memories WHERE bot_id = ?').run(id)
       this.db.prepare('DELETE FROM conversations WHERE bot_id = ?').run(id)
+      this.db.prepare('DELETE FROM idea_votes WHERE idea_id IN (SELECT id FROM ideas WHERE bot_id = ?)').run(id)
+      this.db.prepare('DELETE FROM ideas WHERE bot_id = ?').run(id)
       this.append(null, change('bot', id, 'deleted', null))
     })
   }
@@ -475,6 +491,65 @@ export class Store {
 
   forget(botId: string, key: string): void {
     this.db.prepare('DELETE FROM memories WHERE bot_id = ? AND key = ?').run(botId, key)
+  }
+
+  /** Oldest first. */
+  listIdeas(botId: string): Idea[] {
+    return this.db.prepare('SELECT *, (SELECT count(*) FROM idea_votes WHERE idea_id = ideas.id) AS votes FROM ideas WHERE bot_id = ? ORDER BY rowid').all(botId).map(toIdea)
+  }
+
+  /** Keeps an idea of the bot whose run this is, with the run's vote. An open idea for the same change gets the vote instead. */
+  suggestIdea(run: Run, { title, why, happened, change }: Omit<Extract<ImproveInput, { action: 'suggest' }>, 'action'>): { ideaId: string; isNew: boolean; records: AuditRecord[] } {
+    return this.transaction(() => {
+      const { id: runId, botId } = run
+      const ideas = this.listIdeas(botId)
+      const same = ideas.filter((idea) => canonical(idea.change) === canonical(change))
+      const known = same.find(isOpen)
+      if (known) return { ideaId: known.id, isNew: false, records: this.voteForIdea(run, known.id, happened) }
+      if (same.some(({ status }) => status === 'denied')) throw new Error('The user turned this change down. Do not suggest it again')
+      const firstRunId = this.firstRunOf(run)
+      const count = Number(this.db.prepare('SELECT count(*) AS n FROM ideas WHERE bot_id = ? AND first_run_id = ?').get(botId, firstRunId)?.['n'])
+      if (count >= MAX_NEW_IDEAS) throw new Error(`A run can suggest at most ${MAX_NEW_IDEAS} new ideas`)
+      if (ideas.filter(isOpen).length >= MAX_OPEN_IDEAS) throw new Error('This bot has too many open ideas for another one. Vote for one of them if it would have helped')
+      const ideaId = shortId()
+      this.db
+        .prepare("INSERT INTO ideas (id, bot_id, first_run_id, title, why, change, status, created_at) VALUES (?, ?, ?, ?, ?, ?, 'collecting', ?)")
+        .run(ideaId, botId, firstRunId, title, why, JSON.stringify(change), new Date().toISOString())
+      const suggested = this.append(runId, { type: 'idea.suggested', ideaId, botId, title, why, change })
+      return { ideaId, isNew: true, records: [suggested, ...this.voteForIdea(run, ideaId, happened)] }
+    })
+  }
+
+  /** Counts once for a run and all that go on with its conversation. Without records, it had voted before. */
+  voteForIdea(run: Run, ideaId: string, reason: string): AuditRecord[] {
+    return this.transaction(() => {
+      const { id: runId, botId } = run
+      const idea = this.listIdeas(botId).find(({ id }) => id === ideaId)
+      if (!idea) throw new Error(`There is no idea ${ideaId}. Your briefing lists the ideas you can vote for`)
+      if (!isOpen(idea)) throw new Error(`The user already ${idea.status} idea ${ideaId}, so it takes no more votes`)
+      const { changes } = this.db
+        .prepare('INSERT OR IGNORE INTO idea_votes (idea_id, first_run_id, run_id, reason, created_at) VALUES (?, ?, ?, ?, ?)')
+        .run(ideaId, this.firstRunOf(run), runId, reason, new Date().toISOString())
+      if (changes === 0) return []
+      const voted = this.append(runId, { type: 'idea.voted', ideaId, botId, reason })
+      return [voted, ...this.proposeIdeas(botId, this.getBot(botId)?.config.ideaVotes ?? null, runId)]
+    })
+  }
+
+  /** Marks the ideas that have enough votes. They stay proposed if the user asks for more later. */
+  private proposeIdeas(botId: string, needed: number | null, runId: string | null): AuditRecord[] {
+    if (needed === null) return []
+    return this.listIdeas(botId).filter(({ status, votes }) => status === 'collecting' && votes >= needed).map(({ id, title, votes }) => {
+      this.db.prepare("UPDATE ideas SET status = 'proposed' WHERE id = ?").run(id)
+      return this.append(runId, { type: 'idea.proposed', ideaId: id, botId, title, votes })
+    })
+  }
+
+  /** The run that began the conversation which this one goes on with. */
+  private firstRunOf({ id, continues }: Run): string {
+    if (continues === null) return id
+    const earlier = this.getRun(continues)
+    return earlier ? this.firstRunOf(earlier) : continues
   }
 
   /** Remembers what a provider says about its models, for costs and checks. */
@@ -905,6 +980,17 @@ const toSecret = (row: Row): Secret => ({
   name: String(row['name']),
   workspaceId: row['workspace_id'] === null ? null : String(row['workspace_id']),
   hosts: JSON.parse(String(row['hosts'])) as string[],
+})
+
+const toIdea = (row: Row): Idea => ({
+  id: String(row['id']),
+  botId: String(row['bot_id']),
+  title: String(row['title']),
+  why: String(row['why']),
+  change: IdeaChange.parse(JSON.parse(String(row['change']))),
+  status: IdeaStatus.parse(row['status']),
+  votes: Number(row['votes']),
+  createdAt: String(row['created_at']),
 })
 
 const toApproval = (row: Row): Approval => ({
