@@ -233,8 +233,19 @@ or a note for anything else, such as a missing secret. In a workflow, a change c
 idea if it would have helped them too. An idea is proposed once enough runs voted for it: 5, unless you set another number from 1 to 100.
 The run that suggests an idea is the first vote.
 
-- Nothing changes by itself. For now Mithril only collects ideas and votes, and you see them in the log of the run they come from.
-  Open an idea there to read the whole change.
+- Nothing changes by itself: you decide. You see an idea in the log of the run it comes from, where you can open it to read the whole change.
+  To decide, use `mithril idea list`, `idea accept`, `idea deny` and `idea reopen`, or ask an assistant.
+- **Accept** makes the change to the bot's settings as they are now, so what you changed since the idea came up stays. It saves a new
+  version, marked "from an idea" in the History tab, so restoring the version before it undoes the change. Runs that already started
+  keep the settings they began with.
+- `idea accept` needs the bot's `seen` from `idea list`. If the bot changed after you looked, nothing happens, and you are asked to look again.
+  Nothing happens either if the change no longer fits, such as when the passage it would replace is gone, or if the bot would not work with it.
+- To accept an idea for instructions with your own words, give them with `--text`. Other kinds are accepted as they are.
+- If the bot already has what an idea asks for, accepting it saves no version. Accepting a note marks it as done.
+- **Deny** works on any open idea, with a reason of one line if you like. Later runs are told not to suggest it again, along with your reason.
+- **Reopen** lets a denied idea collect votes again, starting from none.
+- Only a proposed idea can be accepted, and each idea is decided once. The log keeps who decided: you in the window, the command line,
+  or an assistant.
 - A run counts once for each idea, also after a pause or when you go on with its conversation. Tests and tried steps do not count,
   nor do bots they hand work to.
 - Each handoff is a run of the bot that receives the work. If a bot hands work to another three times, that one can vote for the same idea three times.
@@ -480,8 +491,9 @@ Then ask it for what you want, such as "build a Mithril bot that sums up my open
 - Values of secrets and API keys are read from a file, or piped in with `-`, so they stay out of chats and command history:
   `mithril secret save GITHUB_TOKEN --hosts api.github.com --value-file -`
 - An assistant can also approve what a bot asks for, and change what a bot may do. To keep those decisions to yourself, have
-  your assistant ask before it uses `approval_decide`, `run_allow_site`, `bot_save`, `folder_resolve`, `workspace_save` and `notify_set`. In Claude Code, add
-  `mcp__mithril__approval_decide` and the others to `permissions.ask` in its settings.
+  your assistant ask before it uses `approval_decide`, `idea_accept`, `idea_deny`, `idea_reopen`, `run_allow_site`, `bot_save`,
+  `folder_resolve`, `workspace_save` and `notify_set`. In Claude Code, add `mcp__mithril__approval_decide` and the others to
+  `permissions.ask` in its settings.
 - Only your own user account can reach the app this way. Bots cannot.
 
 ## Bots as YAML
