@@ -119,6 +119,13 @@ const reopen = async () => {
   runs = manager()
   runs.recover()
 }
+/** Makes a bot that has to ask for commands wait for the user. */
+const pause = (run: Run, { emit }: FakeWorker, toolUseId: string) => {
+  emit({ type: 'gate', id: 900, request: { kind: 'tool', toolUseId, name: 'shell', input: { command: 'ls' } } })
+  emit({ type: 'paused', state: STATE })
+  expect(store.getRun(run.id)?.status).toBe('waiting')
+}
+const approve = () => runs.decide(store.pendingApprovals()[0]?.id ?? '', true)
 const eventsOf = (type: string) => sql(`SELECT event FROM audit WHERE event ->> 'type' = '${type}'`)
 
 test('an idea is proposed on its fifth vote, and nobody tells the bot how many there are', async () => {
@@ -145,21 +152,15 @@ test('a run counts once, also after a pause, a restart, and when it is continued
   const { run, agent } = await begin(() => runs.start(bot, 'task'))
   expect(await improve(agent, vote(id))).toBe('Your vote is noted.')
   expect(await improve(agent, vote(id))).toMatch(/counts once/)
-  await improve(agent, site('a.dev'))
+  expect(await improve(agent, site('a.dev'))).toMatch(/counts once/)
   expect(seen(bot)).toEqual(['collecting 2'])
 
-  const pause = (from: FakeWorker, toolUseId: string) => {
-    from.emit({ type: 'gate', id: 900, request: { kind: 'tool', toolUseId, name: 'shell', input: { command: 'ls' } } })
-    from.emit({ type: 'paused', state: STATE })
-    expect(store.getRun(run.id)?.status).toBe('waiting')
-  }
-  const approve = () => runs.decide(store.pendingApprovals()[0]?.id ?? '', true)
-  pause(agent, 't1')
+  pause(run, agent, 't1')
   approve()
   const resumed = await worker(3)
   expect(await improve(resumed, vote(id))).toMatch(/counts once/)
 
-  pause(resumed, 't2')
+  pause(run, resumed, 't2')
   await reopen()
   expect(seen(bot)).toEqual(['collecting 2'])
   approve()
@@ -234,6 +235,32 @@ test('tests, what they hand work to, and tried steps change nothing', async () =
   expect(seen(helper)).toEqual(['collecting 2'])
 })
 
+test('a bot that a tried step hands work to changes nothing, also after a restart', async () => {
+  const helper = save('Helper', { policy: { ...defaultBot().policy, shell: 'ask' } })
+  await once(helper, site('a.dev'))
+  const id = ideas(helper)[0]?.id
+  const step = Step.parse({ id: 'pass', type: 'handoff', bot: 'Helper', task: 'go' })
+  const flow = save('Flow', { kind: 'workflow', workflow: Workflow.parse({ steps: [step], edges: [] }) })
+  const tried = await begin(() => runs.start({ ...flow, config: trialConfig(flow.config) }, 'Try', { trial: { step, values: {} } }))
+  const child = store.openChildren(tried.run.id)[0] as Run
+  expect(child).toMatchObject({ botId: helper.id })
+  const check = async (agent: FakeWorker) => {
+    expect(startOf(agent).briefing).not.toContain('a.dev')
+    for (const input of [site('b.dev'), vote(id)]) expect(await improve(agent, input)).toMatch(/only a test/)
+    expect(seen(helper)).toEqual(['collecting 1'])
+  }
+  await check(tried.agent)
+  pause(child, tried.agent, 't1')
+  await reopen()
+  const count = workers.length + 1
+  approve()
+  const restarted = await worker(count)
+  await check(restarted)
+  restarted.emit({ type: 'done', status: 'completed', reason: null })
+  await ended(tried.run)
+  expect(eventsOf('idea.voted')).toHaveLength(1)
+})
+
 test('only open ideas of the bot itself take votes', async () => {
   const [bot, other] = [save('Bot'), save('Other')]
   await once(other, site('theirs.dev'))
@@ -289,6 +316,23 @@ test('secret values are not kept in ideas or reasons', async () => {
   await once(bot, { action: 'suggest', title: 'T', why: 'w', happened: 'h', change: { kind: 'note', text } })
   expect(ideas(bot)).toMatchObject([{ title: 'Use [redacted]', why: 'Use [redacted]', change: { text: 'Use [redacted]' }, votes: 3 }])
   expect(JSON.stringify([sql('SELECT * FROM ideas'), sql('SELECT * FROM idea_votes'), sql('SELECT * FROM audit')])).not.toContain(SECRET)
+})
+
+test('a secret cannot come back when a host is written in small letters', async () => {
+  const bot = save('Bot', { secrets: ['TOKEN'] })
+  expect(await once(bot, site('x', { title: 'T', change: { kind: 'site', hosts: [`CANARY-value-1.evil.dev`] } }))).toMatch(/holds a secret value/)
+  expect(ideas(bot)).toEqual([])
+  expect(JSON.stringify(sql('SELECT * FROM audit'))).not.toContain(SECRET)
+})
+
+test('a denied change cannot come back in another spelling', async () => {
+  const bot = save('Bot')
+  const change = (pip: string) => site('x', { title: 'T', change: { kind: 'software', pip: [pip] } })
+  await once(bot, change('Typing_Extensions'))
+  expect(await once(bot, change('typing-extensions'))).toMatch(/counts as your vote/)
+  sql("UPDATE ideas SET status = 'denied'")
+  expect(await once(bot, change('typing.extensions'))).toMatch(/turned this change down/)
+  expect(ideas(bot)).toHaveLength(1)
 })
 
 test('ideas survive a restart and go with their bot, while the log keeps them', async () => {

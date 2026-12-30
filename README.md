@@ -234,7 +234,10 @@ idea if it would have helped them too. An idea is proposed once enough runs vote
 The run that suggests an idea is the first vote.
 
 - Nothing changes by itself. For now Mithril only collects ideas and votes, and you see them in the log of the run they come from.
-- A run counts once for each idea, also after a pause or when you go on with its conversation. Tests and tried steps do not count.
+  Open an idea there to read the whole change.
+- A run counts once for each idea, also after a pause or when you go on with its conversation. Tests and tried steps do not count,
+  nor do bots they hand work to.
+- Each handoff is a run of the bot that receives the work. If a bot hands work to another three times, that one can vote for the same idea three times.
 - A run can suggest 3 new ideas, and a bot can have 30 open ones.
 - If you ask for fewer votes, ideas that already have enough are proposed at once. Asking for more takes none back.
 - To turn this off, clear **Let the bot suggest improvements to its own setup**, or write `ideaVotes: null` in YAML.

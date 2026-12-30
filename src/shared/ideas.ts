@@ -2,6 +2,7 @@ import { z } from 'zod'
 import { BotConfig } from './bot.ts'
 import { describeIssues } from './document.ts'
 import { HostPattern, matchesHost } from './hosts.ts'
+import { canonical } from './review.ts'
 import { Software } from './software.ts'
 
 const MAX_TITLE = 120
@@ -14,12 +15,22 @@ const Text = z.string().max(MAX_TEXT)
 /** So that the same change is written the same way each time. */
 const sorted = (items: string[]) => [...new Set(items)].sort()
 
+/**
+ * Control characters, and what shows nothing or reorders text, so that the user sees all that an idea says. The joiners that emoji and
+ * some languages need are fine.
+ */
+const HIDDEN = /[^\P{Cc}\n\r\t]|[\u200b\u2028-\u202e\u2060-\u206f\ufeff\u{e0000}-\u{e0fff}]/u
+const HIDDEN_PROBLEM = 'Leave out control characters and invisible characters'
+const isPlain = (text: string) => !HIDDEN.test(text)
+
 /** One change to a bot's setup. A blank `step` or `replace` counts as left out. */
 export const IdeaChange = z.discriminatedUnion('kind', [
   /** Adds `text`, or puts it in the place of the passage `replace`. With `step`, in the prompt of that agent step. */
   z
-    .object({ kind: z.literal('instructions'), step: z.string().max(40).default(''), replace: Text.default(''), text: Text.default('') })
-    .refine(({ replace, text }) => replace !== '' || text.trim() !== '', { path: ['text'], message: 'Give the text to add' }),
+    .object({ kind: z.literal('instructions'), step: z.string().trim().max(40).default(''), replace: Text.default('').transform((passage) => (passage.trim() === '' ? '' : passage)), text: Text.default('') })
+    .refine(({ replace, text }) => replace !== '' || text.trim() !== '', { path: ['text'], message: 'Give the text to add' })
+    // Around a passage that is replaced, blanks matter.
+    .transform((change) => (change.replace === '' ? { ...change, text: change.text.trim() } : change)),
   z.object({ kind: z.literal('site'), hosts: z.array(HostPattern).min(1).max(MAX_ENTRIES).transform(sorted) }),
   z
     .object({ kind: z.literal('software'), apt: Software.shape.apt.transform(sorted), pip: Software.shape.pip.transform(sorted), npm: Software.shape.npm.transform(sorted) })
@@ -30,15 +41,23 @@ export const IdeaChange = z.discriminatedUnion('kind', [
 ])
 export type IdeaChange = z.infer<typeof IdeaChange>
 
+/** Whether two changes do the same, although a package can be spelled differently. */
+export const isSameChange = (a: IdeaChange, b: IdeaChange) => canonical(comparable(a)) === canonical(comparable(b))
+const comparable = (change: IdeaChange) => (change.kind === 'software' ? { ...change, pip: sorted(change.pip.map((entry) => canonical(packageIn('pip', entry)))) } : change)
+
+/** Checked only for what a bot gives now, so that ideas from before a rule still load. */
+const VisibleReason = Reason.refine(isPlain, HIDDEN_PROBLEM)
+
 /** What a bot gives the `improve` tool. */
 export const ImproveInput = z.discriminatedUnion('action', [
   z.object({
-    action: z.literal('suggest'), title: z.string().trim().min(1).max(MAX_TITLE).regex(/^[^\r\n]*$/, 'Use one line'), why: Reason,
+    action: z.literal('suggest'), title: z.string().trim().min(1).max(MAX_TITLE).regex(/^[^\r\n]*$/, 'Use one line').refine(isPlain, HIDDEN_PROBLEM), why: VisibleReason,
     /** What happened in the run that shows it. */
-    happened: Reason,
-    change: IdeaChange,
+    happened: VisibleReason,
+    // A passage to replace is copied from the current text, so it may hold such characters.
+    change: IdeaChange.refine((change) => !('text' in change) || isPlain(change.text), { path: ['text'], message: HIDDEN_PROBLEM }),
   }),
-  z.object({ action: z.literal('vote'), id: z.string().trim().min(1).max(40), /** How it would have helped in the run. */ how: Reason }),
+  z.object({ action: z.literal('vote'), id: z.string().trim().min(1).max(40), /** How it would have helped in the run. */ how: VisibleReason }),
 ])
 export type ImproveInput = z.infer<typeof ImproveInput>
 
@@ -100,7 +119,7 @@ function withPrompt(config: BotConfig, change: TextChange): BotConfig | string {
 }
 
 function textProblem(current: string, { replace, text }: TextChange, where: string): string | null {
-  if (replace === '') return `\n${current}\n`.includes(`\n${text.trim()}\n`) ? `This text is already in ${where}` : null
+  if (replace === '') return `\n${current}\n`.includes(`\n${text}\n`) ? `This text is already in ${where}` : null
   const at = current.indexOf(replace)
   if (at === -1) return `The passage to replace is not in ${where}. Copy it exactly, or leave out the passage to add text instead`
   if (current.lastIndexOf(replace) !== at) return `The passage to replace is more than once in ${where}. Give a longer one that is there only once`
@@ -109,29 +128,34 @@ function textProblem(current: string, { replace, text }: TextChange, where: stri
 
 // A function, because in a plain text `$&` and the like would mean something.
 const edited = (current: string, { replace, text }: TextChange) =>
-  replace === '' ? [current.trimEnd(), text.trim()].filter(Boolean).join('\n\n') : current.replace(replace, () => text)
+  replace === '' ? [current.trimEnd(), text].filter(Boolean).join('\n\n') : current.replace(replace, () => text)
 
 function withSoftware(config: BotConfig, change: Extract<IdeaChange, { kind: 'software' }>): BotConfig | string {
   const software = { ...config.sandbox.software }
   let isNew = false
   for (const kind of ['apt', 'pip', 'npm'] as const) {
-    for (const name of change[kind]) {
-      const known = software[kind].find((other) => packageOf(kind, other) === packageOf(kind, name))
-      // Two versions of one package cannot be installed together.
-      if (known !== undefined && known !== name && VERSION.test(name)) return `The bot already has ${known}, so ${name} cannot be added. To ask for another version, suggest a note`
-      if (known !== undefined) continue
-      software[kind] = [...software[kind], name]
+    const wanted = change[kind].map((entry) => ({ entry, ...packageIn(kind, entry) }))
+    for (const { entry, name, extras, version } of wanted) {
+      const twice = wanted.find((other) => other.name === name && other.version !== version)
+      if (twice) return `This idea lists one package twice, as ${entry} and ${twice.entry}. Give it once`
+      const known = software[kind].map((other) => ({ entry: other, ...packageIn(kind, other) })).filter((other) => other.name === name)
+      // Two versions of one package cannot be installed together, whatever extras they come with.
+      if (known[0] && version !== '' && !known.some((other) => other.version === version)) return `The bot already has ${known[0].entry}, so ${entry} cannot be added. To ask for another version, suggest a note`
+      if (known.length > 0 && extras.every((extra) => known.some((other) => other.extras.includes(extra)))) continue
+      software[kind] = [...software[kind], entry]
       isNew = true
     }
   }
   return isNew ? { ...config, sandbox: { ...config.sandbox, software } } : 'The bot already has this software'
 }
 
-/** The @ of a scope comes first, and the one of a version does not. */
-const VERSION = /(?<=.)(==|@).*$/
-
-function packageOf(kind: keyof Software, name: string): string {
-  const plain = name.replace(VERSION, '')
-  // To pip, these are spellings of one name.
-  return kind === 'pip' ? plain.toLowerCase().replace(/[-_.]+/g, '-') : plain
+/** Takes an entry like `pandas[excel]==2.3.1` or `@scope/name@1.2.3` apart. */
+function packageIn(kind: keyof Software, entry: string): { name: string; extras: string[]; version: string } {
+  // The @ of a scope comes first, and the one of a version does not.
+  const at = kind === 'apt' ? -1 : entry.indexOf(kind === 'pip' ? '==' : '@', 1)
+  const [plain, version] = at === -1 ? [entry, ''] : [entry.slice(0, at), entry.slice(at)]
+  if (kind !== 'pip') return { name: plain, extras: [], version }
+  // To pip, `Typing_Extensions` and `typing-extensions` are one name. The same goes for extras.
+  const [name = '', extras = ''] = plain.toLowerCase().replace(/[-_.]+/g, '-').replace(']', '').split('[')
+  return { name, extras: sorted(extras.split(',').filter(Boolean)), version }
 }

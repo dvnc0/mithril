@@ -340,6 +340,15 @@ test('page parts from unlisted sites are blocked without asking, until requested
   expect(policy.network('cdn.dev', true)).toEqual({ allow: true })
 })
 
+test('tools that only keep something for later need no permission', async () => {
+  configure({ policy: ASK_SHELL })
+  await started()
+  for (const name of ['memory', 'improve']) {
+    emit({ type: 'gate', id: 1, request: { kind: 'tool', toolUseId: 'c', name, input: {} } })
+    expect(verdict(), name).toBe('proceed')
+  }
+})
+
 test('odd addresses cannot be opened, and tools a bot lacks are refused', async () => {
   await started()
   for (const url of ['chrome://settings', 'http://192.168.1.1/', 'ftp://new.dev', 'nonsense']) {

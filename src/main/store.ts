@@ -4,7 +4,7 @@ import { BotConfig, type Bot } from '../shared/bot.ts'
 import type { Chat } from '../shared/chat.ts'
 import { AuditEvent, RunStatus, type AuditRecord, type Memory, type Run, type VerifyResult } from '../shared/events.ts'
 import type { Asked } from '../shared/ahead.ts'
-import { IdeaChange, IdeaStatus, isOpen, type Idea, type ImproveInput } from '../shared/ideas.ts'
+import { IdeaChange, IdeaStatus, isOpen, isSameChange, type Idea, type ImproveInput } from '../shared/ideas.ts'
 import type { RunQuery } from '../shared/ipc.ts'
 import { ApprovalStatus, ApprovalSubject, type Approval } from '../shared/policy.ts'
 import { McpAuth, McpTool, type McpServer } from '../shared/mcp.ts'
@@ -12,7 +12,6 @@ import { Verdict } from '../shared/test.ts'
 import { ModelInfo, ModelRef } from '../shared/model.ts'
 import type { Provider } from '../shared/provider.ts'
 import type { Secret } from '../shared/secret.ts'
-import { canonical } from '../shared/review.ts'
 import { ReviewChoice, visibleIn, type BotVersion, type Workspace } from '../shared/workspace.ts'
 
 // A null workspace means shared. Names are unique within each, which an index sees to.
@@ -503,7 +502,7 @@ export class Store {
     return this.transaction(() => {
       const { id: runId, botId } = run
       const ideas = this.listIdeas(botId)
-      const same = ideas.filter((idea) => canonical(idea.change) === canonical(change))
+      const same = ideas.filter((idea) => isSameChange(idea.change, change))
       const known = same.find(isOpen)
       if (known) return { ideaId: known.id, isNew: false, records: this.voteForIdea(run, known.id, happened) }
       if (same.some(({ status }) => status === 'denied')) throw new Error('The user turned this change down. Do not suggest it again')

@@ -1,7 +1,8 @@
 import { expect, test } from 'vitest'
 import { BotConfig, defaultBot } from './bot.ts'
 import { fromShortYaml, fromYaml, toYaml, updateYaml } from './document.ts'
-import { applyChange, IdeaChange, ImproveInput } from './ideas.ts'
+import { describeCall, describeChange } from './describe.ts'
+import { applyChange, IdeaChange, ImproveInput, isSameChange } from './ideas.ts'
 
 const PROVIDERS = [{ id: 'p1', name: 'Mock', baseUrl: 'https://x.test', api: 'chat' as const, hasKey: false }]
 const bot = (extra: object = {}) => BotConfig.parse({ ...defaultBot('p1'), name: 'Bot', model: { providerId: 'p1', modelId: 'm' }, ...extra })
@@ -50,6 +51,9 @@ test.each([
   ['a site it has', bot({ network: { allow: ['a.dev'] } }), { kind: 'site', hosts: ['A.dev'] }, /already reach/],
   ['software it has', bot({ sandbox: { ...defaultBot().sandbox, software: { apt: [], pip: ['pandas==2.3.1'], npm: [] } } }), { kind: 'software', pip: ['pandas'] }, /already has/],
   ['another version', bot({ sandbox: { ...defaultBot().sandbox, software: { apt: [], pip: ['pandas==2.3.1'], npm: [] } } }), { kind: 'software', pip: ['pandas==2.4'] }, /pandas==2\.3\.1.*note/],
+  ['another version with an extra', bot({ sandbox: { ...defaultBot().sandbox, software: { apt: [], pip: ['pandas==2.3.1'], npm: [] } } }), { kind: 'software', pip: ['Pandas[excel]==2.4'] }, /pandas==2\.3\.1.*note/],
+  ['an extra it has', bot({ sandbox: { ...defaultBot().sandbox, software: { apt: [], pip: ['pandas[excel,html]==2.3.1'], npm: [] } } }), { kind: 'software', pip: ['pandas[Excel]'] }, /already has/],
+  ['two versions of a package', bot(), { kind: 'software', pip: ['pandas==1.0', 'pandas==2.0'] }, /lists one package twice/],
   ['a note', bot(), { kind: 'note', text: 'Needs a token' }, /Only the user/],
 ])('%s cannot be applied', (_name, config, change, problem) => {
   expect(apply(config, change)).toEqual({ config: null, problem: expect.stringMatching(problem) as string })
@@ -59,6 +63,58 @@ test.each([
   { kind: 'instructions', text: '  ' }, { kind: 'instructions', text: 'x'.repeat(4001) }, { kind: 'site', hosts: ['https://a.dev'] }, { kind: 'site', hosts: [] },
   { kind: 'software' }, { kind: 'software', apt: ['x; rm -rf /'] }, { kind: 'software', apt: Array.from({ length: 21 }, (_, index) => `p${index}`) }, { kind: 'note', text: '' }, { kind: 'policy' },
 ])('a change like %j is not valid', (change) => expect(IdeaChange.safeParse(change).success).toBe(false))
+
+test('a new extra of a package it has is a real change', () => {
+  const config = bot({ sandbox: { ...defaultBot().sandbox, software: { apt: [], pip: ['pandas==2.3.1'], npm: [] } } })
+  for (const pip of ['pandas[excel]', 'pandas[excel]==2.3.1']) expect(apply(config, { kind: 'software', pip: [pip] }).config?.sandbox.software.pip).toEqual(['pandas==2.3.1', pip])
+})
+
+test('a blank passage or step counts as left out', () => {
+  const change = IdeaChange.parse({ kind: 'instructions', step: ' ', replace: ' \n', text: 'Be kind.' })
+  expect(change).toEqual({ kind: 'instructions', step: '', replace: '', text: 'Be kind.' })
+  expect(applyChange(bot({ instructions: 'Be brief.' }), change).config?.instructions).toBe('Be brief.\n\nBe kind.')
+})
+
+test('changes that do the same are the same', () => {
+  const same = (a: object, b: object) => isSameChange(IdeaChange.parse(a), IdeaChange.parse(b))
+  const text = (value: string, replace = '') => ({ kind: 'instructions', text: value, replace })
+  const pip = (...names: string[]) => ({ kind: 'software', pip: names })
+  expect(same(text(' Be kind.\n'), text('Be kind.'))).toBe(true)
+  expect(same(text(' Be kind.', 'Be brief.'), text('Be kind.', 'Be brief.'))).toBe(false)
+  expect(same(pip('Typing_.Extensions==1.0', 'b'), pip('b', 'typing-extensions==1.0'))).toBe(true)
+  expect(same(pip('a==1.0'), pip('a==2.0'))).toBe(false)
+  expect(same(pip('a[x]'), pip('a'))).toBe(false)
+})
+
+test('an idea cannot hide characters from the user', () => {
+  const idea = { action: 'suggest', title: 'T', why: 'w', happened: 'h', change: { kind: 'note', text: 'n' } }
+  const allows = (input: object) => ImproveInput.safeParse(input).success
+  for (const hidden of ['\u0007', '\u200b', '\u202e', '\u2066', '\ufeff', '\u{e0041}']) {
+    const text = `a${hidden}b`
+    const code = hidden.codePointAt(0)?.toString(16)
+    for (const wrong of [{ title: text }, { why: text }, { happened: text }, { change: { kind: 'note', text } }, { change: { kind: 'instructions', text } }]) {
+      expect(ImproveInput.safeParse({ ...idea, ...wrong }).error?.issues[0]?.message, `${code} in ${Object.keys(wrong)[0]}`).toMatch(/invisible/)
+    }
+    expect(allows({ action: 'vote', id: 'x', how: text }), code).toBe(false)
+    expect(allows({ ...idea, change: { kind: 'instructions', replace: text, text: 'ab' } }), code).toBe(true)
+    // What is stored already still loads.
+    expect(IdeaChange.safeParse({ kind: 'note', text }).success, code).toBe(true)
+  }
+  const fine = 'Family \u{1f468}\u200d\u{1f469}\u200d\u{1f467}, \u0645\u06cc\u200c\u062e\u0648\u0627\u0647\u0645'
+  expect(allows({ ...idea, title: fine, why: `${fine}\n\tmore`, happened: fine, change: { kind: 'note', text: fine } })).toBe(true)
+  expect(allows({ action: 'vote', id: 'x', how: fine })).toBe(true)
+})
+
+test('the log shows a call in one line, and a change word for word', () => {
+  expect(describeCall('improve', { action: 'vote', id: 'x', how: 'One\ntwo' })).toBe('Vote for idea x: One two')
+  expect(describeCall('improve', { action: 'suggest', title: 'One\ntwo' })).toBe('Suggest an improvement: One two')
+  const shown = (change: object) => describeChange(IdeaChange.parse(change))
+  expect(shown({ kind: 'instructions', step: 'write', replace: 'Old  one', text: 'New\none' })).toBe('In the prompt of write, replace:\nOld  one\n\nwith:\nNew\none')
+  expect(shown({ kind: 'instructions', replace: 'Old' })).toBe('In the instructions, remove:\nOld')
+  expect(shown({ kind: 'instructions', text: 'New' })).toBe('In the instructions, add:\nNew')
+  expect(shown({ kind: 'site', hosts: ['b.dev', 'a.dev'] })).toBe('Allow these sites: a.dev, b.dev')
+  expect(shown({ kind: 'software', apt: ['jq'], pip: ['pandas'] })).toBe('Install: jq, pandas (Python)')
+})
 
 test('an idea has a short title and short reasons', () => {
   const idea = { action: 'suggest', title: 'T', why: 'w', happened: 'h', change: { kind: 'note', text: 'n' } }

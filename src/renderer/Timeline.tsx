@@ -3,7 +3,7 @@ import type { AuditEvent, AuditRecord } from '../shared/events.ts'
 import { errorMessage } from '../shared/errors.ts'
 import { formatCost } from '../shared/model.ts'
 import { call } from './api.ts'
-import { describeCall, describeSubject, SOURCE_NAMES } from '../shared/describe.ts'
+import { describeCall, describeChange, describeSubject, SOURCE_NAMES } from '../shared/describe.ts'
 import { softwareList } from '../shared/software.ts'
 import { Icon } from './Icon.tsx'
 import { Markdown } from './Markdown.tsx'
@@ -265,10 +265,20 @@ function Entry({ record, records, live }: { record: AuditRecord; records: AuditR
     case 'run.paused':
     case 'config.changed':
     case 'file.uploaded':
-    // The call of the tool shows these.
-    case 'idea.suggested':
+    // The call of the tool shows it.
     case 'idea.voted':
       return null
+    case 'idea.suggested': {
+      const vote = records.find(({ seq, event: other }) => seq > record.seq && other.type === 'idea.voted' && other.ideaId === event.ideaId)?.event
+      return (
+        <details className="entry note">
+          <summary>Idea for its setup: {event.title}</summary>
+          <div className="entry prose">Why: {event.why}</div>
+          {vote?.type === 'idea.voted' && <div className="entry prose">What happened: {vote.reason}</div>}
+          <div className="entry prose">{describeChange(event.change)}</div>
+        </details>
+      )
+    }
     case 'idea.proposed':
       return <Note record={record}>The idea “{event.title}” now has enough votes</Note>
     case 'model.result': {

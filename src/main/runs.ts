@@ -115,6 +115,7 @@ const MAX_BLOCKED = 20
 /** How long a stopped agent gets to hand over its conversation. */
 const LAST_WORDS_MS = 500
 const STEP_TIMEOUT_SEC = 600
+const ALREADY_VOTED = 'You already voted for this idea in this run, which counts once.'
 const MAX_STEP_FILE_BYTES = 100_000
 const MAX_ARTIFACT_BYTES = 200 * 1024 * 1024
 
@@ -905,14 +906,20 @@ export class RunManager {
     publish({ type: 'record', record })
   }
 
-  /** Bots that a test hands work to are part of the test. */
-  private testOf(run: Run): string | null {
+  /** The run that began the handoffs which led to this one, or the run itself. */
+  private rootOf(run: Run): Run {
     let root = run
     while (root.parentRunId !== null) {
       const parent = this.deps.store.getRun(root.parentRunId)
       if (!parent) break
       root = parent
     }
+    return root
+  }
+
+  /** Bots that a test hands work to are part of the test. */
+  private testOf(run: Run): string | null {
+    const root = this.rootOf(run)
     return root.test === null ? null : root.id
   }
 
@@ -1093,9 +1100,10 @@ export class RunManager {
     return { ideas: this.keepsIdeas(active) ? store.listIdeas(bot.id) : [], stepId: workflowFor(config, trial) && this.stepInProgress(active) }
   }
 
-  /** What happens in a test or a tried step says nothing about the bot's real work. */
-  private keepsIdeas({ run, trial }: ActiveRun): boolean {
-    return !trial && !this.isTest(run)
+  /** What happens in a test or a tried step says nothing about real work, also for bots they hand work to. */
+  private keepsIdeas({ run }: ActiveRun): boolean {
+    const root = this.rootOf(run)
+    return root.test === null && settingsIn(this.deps.store.runEvents(root.id).map(({ event }) => event)).trial === null
   }
 
   /** Keeps an idea of the bot for its own setup, or a vote for one. Like the briefing, the answer does not say how many votes there are or are needed. */
@@ -1108,16 +1116,19 @@ export class RunManager {
     const checked = ImproveInput.safeParse(redactDeep(given, hidden))
     if (!checked.success) throw new Error(describeIssues(checked.error))
     const input = checked.data
+    // Checking also rewrites, such as hosts in small letters, which can bring a secret back.
+    if (JSON.stringify(redactDeep(input, hidden)) !== JSON.stringify(input)) throw new Error('This holds a secret value. Leave it out')
     if (input.action === 'vote') {
       const records = store.voteForIdea(run, input.id, input.how)
       for (const record of records) publish({ type: 'record', record })
-      return records.length > 0 ? 'Your vote is noted.' : 'You already voted for this idea in this run, which counts once.'
+      return records.length > 0 ? 'Your vote is noted.' : ALREADY_VOTED
     }
     // A run can use older settings, but the user would change the current ones.
     const { problem } = applyChange(bot.config, input.change)
     if (problem !== null && input.change.kind !== 'note') throw new Error(problem)
     const { ideaId, isNew, records } = store.suggestIdea(run, input)
     for (const record of records) publish({ type: 'record', record })
+    if (records.length === 0) return ALREADY_VOTED
     return isNew ? `Your idea is noted as ${ideaId}.` : `Idea ${ideaId} already asks for this change, so this counts as your vote for it.`
   }
 
