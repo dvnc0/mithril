@@ -9,7 +9,7 @@ const MAX_LISTED = 30
 export function writeBriefing(
   config: BotConfig, secrets: { name: string; hosts: string[] }[], approvals: Approval[], newComputer: boolean, memories: string[] = [],
   /** The bot's ideas for its own setup, and the workflow step it works on. Null if it may not suggest any. */
-  improving: { ideas: Pick<Idea, 'id' | 'title' | 'status'>[]; stepId: string | null } | null = null,
+  improving: { ideas: (Pick<Idea, 'id' | 'title' | 'status'> & Partial<Pick<Idea, 'denyReason'>>)[]; stepId: string | null } | null = null,
 ): string {
   const lines: string[] = []
   const { allow } = config.network
@@ -50,7 +50,8 @@ export function writeBriefing(
     lines.push('If something about your setup held you back in this run, tell the user with the improve tool. First look for an idea below that matches, and vote for it only if its change would really have helped in this run. Suggest a new one only if none matches.')
     if (improving.stepId !== null) lines.push(`You work on the step ${improving.stepId} of a workflow. An idea can change the prompt of that step, or the instructions that all agent steps share.`)
     if (open.length > 0) lines.push(`Open ideas: ${open.map(({ id, title }) => `${id} ${JSON.stringify(title)}`).join(', ')}.`)
-    if (denied.length > 0) lines.push(`The user turned these ideas down, so do not suggest them again: ${denied.map(({ title }) => JSON.stringify(title)).join(', ')}.`)
+    const deniedOne = ({ title, denyReason }: (typeof denied)[number]) => `${JSON.stringify(title)}${denyReason ? ` (the user said: ${JSON.stringify(denyReason)})` : ''}`
+    if (denied.length > 0) lines.push(`The user turned these ideas down, so do not suggest them again: ${denied.map(deniedOne).join(', ')}.`)
   }
   if (newComputer) lines.push('Your computer restarted during this run: /tmp was cleared and background processes ended. /workspace is intact.')
   return lines.map((line) => `- ${line}`).join('\n')

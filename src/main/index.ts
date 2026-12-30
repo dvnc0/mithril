@@ -20,6 +20,7 @@ import { isRead } from '../shared/control.ts'
 import { startControl } from './control.ts'
 import { createDispatch, type Dispatch } from './dispatch.ts'
 import { FolderSync } from './folders.ts'
+import { ideaHandlers } from './ideas.ts'
 import { registerIpc } from './ipc.ts'
 import { RunReports } from './reports.ts'
 import { fetchModels } from './models.ts'
@@ -582,6 +583,13 @@ async function main(): Promise<void> {
       store.deleteSecret(id)
       return null
     },
+    ...ideaHandlers({
+      store, check,
+      changed: async () => {
+        await folders.sync()
+        send('data:changed')
+      },
+    }),
     'approvals:pending': () => store.pendingApprovals(),
     'approvals:decide': async ({ id, approved, answer, always }, source) => {
       await ready()

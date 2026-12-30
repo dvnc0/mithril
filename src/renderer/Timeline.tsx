@@ -267,6 +267,10 @@ function Entry({ record, records, live }: { record: AuditRecord; records: AuditR
     case 'file.uploaded':
     // The call of the tool shows it.
     case 'idea.voted':
+    // The user's own decisions belong to no run.
+    case 'idea.accepted':
+    case 'idea.denied':
+    case 'idea.reopened':
       return null
     case 'idea.suggested': {
       const vote = records.find(({ seq, event: other }) => seq > record.seq && other.type === 'idea.voted' && other.ideaId === event.ideaId)?.event

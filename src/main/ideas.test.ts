@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs'
 import { DatabaseSync } from 'node:sqlite'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -6,12 +6,18 @@ import { afterEach, beforeEach, expect, test, vi } from 'vitest'
 import type { EgressProxy } from '../egress/proxy.ts'
 import type { SandboxRuntime } from '../sandbox/runtime.ts'
 import { BotConfig, defaultBot, trialConfig, type Bot } from '../shared/bot.ts'
-import type { Run } from '../shared/events.ts'
+import type { Run, Source } from '../shared/events.ts'
+import type { IdeaList } from '../shared/ideas.ts'
+import type { IpcResult } from '../shared/ipc.ts'
 import { BotTest } from '../shared/test.ts'
 import { Step, Workflow } from '../shared/workflow.ts'
 import type { ToWorker, WorkerStart } from '../shared/worker.ts'
 import { BlobStore } from './blobs.ts'
 import { writeBriefing } from './briefing.ts'
+import { checkBot } from './checks.ts'
+import { createDispatch, type Handlers } from './dispatch.ts'
+import { FolderSync } from './folders.ts'
+import { ideaHandlers } from './ideas.ts'
 import { RunManager } from './runs.ts'
 import { Store } from './store.ts'
 
@@ -384,7 +390,7 @@ test('new ideas are limited for each run with what continues it, and open ones f
   const next = await begin(() => runs.say(run.id, 'More'))
   expect(await improve(next.agent, site('d.dev'))).toMatch(/at most 3/)
   await finish(next.run, next.agent)
-  for (let count = 0; count < 27; count++) sql(`INSERT INTO ideas SELECT 'x${count}', bot_id, 'x', title, why, '{"kind":"note","text":"${count}"}', status, created_at FROM ideas LIMIT 1`)
+  for (let count = 0; count < 27; count++) sql(`INSERT INTO ideas (id, bot_id, first_run_id, title, why, change, status, created_at) SELECT 'x${count}', bot_id, 'x', title, why, '{"kind":"note","text":"${count}"}', status, created_at FROM ideas LIMIT 1`)
   expect(await once(bot, site('d.dev'))).toMatch(/too many open ideas/)
   expect(ideas(bot)).toHaveLength(30)
 })
@@ -413,4 +419,256 @@ test('a database from before ideas opens as it was', async () => {
   await once(bot, site('a.dev'))
   expect(seen(bot)).toEqual(['collecting 1'])
   expect(store.verify()).toMatchObject({ ok: true })
+})
+
+/** What `changed` does after an accepted idea saved a version: the app syncs linked folders then. */
+let afterSave: () => Promise<void> = async () => {}
+beforeEach(() => {
+  afterSave = async () => {}
+})
+type IdeaChannel = 'ideas:list' | 'ideas:accept' | 'ideas:deny' | 'ideas:reopen'
+/** Asks as the window, the command line or an assistant would. */
+const decide = (channel: IdeaChannel, input: unknown, source: Source = 'user'): Promise<IpcResult<unknown>> =>
+  createDispatch(ideaHandlers({ store, check: (id, workspaceId, config) => checkBot(store, async () => {}, id, workspaceId, config), changed: () => afterSave() }) as Handlers)(channel, input, source)
+const listed = async (bot?: Bot): Promise<IdeaList> => {
+  const result = await decide('ideas:list', bot ? { botId: bot.id } : {})
+  if (!result.ok) throw new Error(result.error)
+  return result.value as IdeaList
+}
+const seenOf = async (bot: Bot) => (await listed(bot)).bots.find(({ botId }) => botId === bot.id)?.seen
+const ideaOf = (id: string) => store.listBots().flatMap((bot) => store.listIdeas(bot.id)).find((idea) => idea.id === id)
+/** Accepts with what the user sees now, unless told otherwise. */
+const accept = async (id: string, extra: object = {}, source: Source = 'user') =>
+  decide('ideas:accept', { id, seen: await seenOf(store.getBot(ideaOf(id)?.botId ?? '') as Bot), ...extra }, source)
+/** An idea that has enough votes. The bot needs one. */
+const propose = async (bot: Bot, input: object) => {
+  await once(bot, input)
+  const idea = ideas(bot).at(-1)
+  expect(idea?.status).toBe('proposed')
+  return idea?.id ?? ''
+}
+const swap = (replace: string, text: string) => site('', { title: 'Swap', change: { kind: 'instructions', replace, text } })
+const versionsOf = (bot: Bot) => store.botVersions(bot.id)
+const configOf = (bot: Bot) => store.getBot(bot.id)?.config as BotConfig
+const refused = (pattern: RegExp) => ({ ok: false, error: expect.stringMatching(pattern) })
+
+test('a decision about settings that changed after the user looked is refused', async () => {
+  const bot = save('Bot', { ideaVotes: 1 })
+  const id = await propose(bot, site('a.dev'))
+  const seen = await seenOf(bot)
+  store.saveBot(bot.id, { ...configOf(bot), instructions: 'Be kind.' })
+  const before = versionsOf(bot)
+  expect(await decide('ideas:accept', { id, seen })).toMatchObject(refused(/changed since you looked.*again/))
+  expect(versionsOf(bot)).toEqual(before)
+  expect(ideaOf(id)?.status).toBe('proposed')
+  expect(configOf(bot).network.allow).toEqual([])
+  expect(eventsOf('idea.accepted')).toEqual([])
+  expect(await accept(id)).toMatchObject({ ok: true })
+  expect(configOf(bot)).toMatchObject({ instructions: 'Be kind.', network: { allow: ['a.dev'] } })
+})
+
+test('an idea is decided once, also when two accept it at the same time', async () => {
+  const bot = save('Bot', { ideaVotes: 1 })
+  const id = await propose(bot, site('a.dev'))
+  const count = versionsOf(bot).length
+  expect(await accept(id)).toMatchObject({ ok: true })
+  expect(await accept(id)).toMatchObject(refused(/already accepted/))
+  expect(await decide('ideas:deny', { id })).toMatchObject(refused(/already accepted/))
+  expect(await decide('ideas:reopen', { id })).toMatchObject(refused(/Only a denied idea/))
+  expect(versionsOf(bot)).toHaveLength(count + 1)
+  expect(ideaOf(id)?.status).toBe('accepted')
+
+  const other = await propose(bot, site('b.dev'))
+  const seen = await seenOf(bot)
+  const results = await Promise.all([decide('ideas:accept', { id: other, seen }), decide('ideas:accept', { id: other, seen })])
+  expect(results.filter(({ ok }) => ok)).toHaveLength(1)
+  expect(results.find(({ ok }) => !ok)).toMatchObject(refused(/already accepted/))
+  expect(versionsOf(bot)).toHaveLength(count + 2)
+  expect(configOf(bot).network.allow).toEqual(['a.dev', 'b.dev'])
+  expect(eventsOf('idea.accepted')).toHaveLength(2)
+  expect(store.verify()).toMatchObject({ ok: true })
+})
+
+test('only a proposed idea can be accepted, and only an open one denied', async () => {
+  const bot = save('Bot', { ideaVotes: 2 })
+  await once(bot, site('a.dev'))
+  const [idea] = ideas(bot)
+  const id = idea?.id ?? ''
+  expect(await accept(id)).toMatchObject(refused(/not have enough votes/))
+  expect(await decide('ideas:accept', { id: 'nothing', seen: 1 })).toMatchObject(refused(/no idea nothing/))
+  expect(await decide('ideas:deny', { id })).toMatchObject({ ok: true })
+  expect(await decide('ideas:deny', { id })).toMatchObject(refused(/already denied/))
+  expect(await accept(id)).toMatchObject(refused(/already denied/))
+  expect(ideaOf(id)).toMatchObject({ status: 'denied', denyReason: null, decidedBy: 'user' })
+})
+
+test('accepting changes the settings the bot has now, so that other changes stay', async () => {
+  const bot = save('Bot', { ideaVotes: 1 })
+  const id = await propose(bot, swap('Be brief.', 'Be quick.'))
+  store.saveBot(bot.id, { ...configOf(bot), instructions: 'Be brief.\n\nUse tables.', network: { allow: ['x.dev'] } })
+  const result = await accept(id)
+  expect(result).toMatchObject({ ok: true })
+  expect(configOf(bot)).toMatchObject({ instructions: 'Be quick.\n\nUse tables.', network: { allow: ['x.dev'] } })
+  const [latest] = versionsOf(bot)
+  expect(latest).toMatchObject({ from: 'idea', config: configOf(bot) })
+  expect(result.ok && result.value).toMatchObject({ idea: { id, status: 'accepted', version: latest?.seq }, version: latest?.seq })
+  const changed = eventsOf('config.changed').map(({ event }) => JSON.parse(String(event)) as Record<string, unknown>).at(-1)
+  expect(changed).toMatchObject({ from: 'idea', ideaId: id })
+  expect(JSON.parse(String(eventsOf('idea.accepted')[0]?.['event']))).toMatchObject({ ideaId: id, botId: bot.id, by: 'user', version: latest?.seq })
+})
+
+test('a change that no longer fits, or that leaves a bot that cannot work, is refused and saves nothing', async () => {
+  const bot = save('Bot', { ideaVotes: 1 })
+  const id = await propose(bot, swap('Be brief.', 'Be quick.'))
+  const other = await propose(bot, site('a.dev'))
+  store.saveBot(bot.id, { ...configOf(bot), instructions: 'Be kind.' })
+  const before = versionsOf(bot)
+  expect(await accept(id)).toMatchObject(refused(/passage to replace is not in the current instructions/))
+
+  store.deleteProvider(providerId)
+  expect(await accept(other)).toMatchObject(refused(/Choose a provider/))
+  expect(versionsOf(bot)).toEqual(before)
+  expect([ideaOf(id)?.status, ideaOf(other)?.status]).toEqual(['proposed', 'proposed'])
+  expect(eventsOf('idea.accepted')).toEqual([])
+})
+
+test('an idea the bot already has is accepted without a new version', async () => {
+  const bot = save('Bot', { ideaVotes: 1 })
+  const id = await propose(bot, site('a.dev'))
+  store.saveBot(bot.id, { ...configOf(bot), network: { allow: ['x.dev', 'a.dev'] } })
+  const before = versionsOf(bot)
+  const result = await accept(id)
+  expect(result).toMatchObject({ ok: true, value: { version: null, idea: { status: 'accepted', version: null } } })
+  expect(versionsOf(bot)).toEqual(before)
+  expect(JSON.parse(String(eventsOf('idea.accepted')[0]?.['event']))).toMatchObject({ ideaId: id, version: null })
+})
+
+test('instructions can be edited before they are accepted, and nothing else can', async () => {
+  const bot = save('Bot', { ideaVotes: 1 })
+  const id = await propose(bot, site('', { title: 'Tables', change: { kind: 'instructions', text: 'Use tables.' } }))
+  const other = await propose(bot, site('a.dev'))
+  expect(await accept(other, { text: 'b.dev' })).toMatchObject(refused(/Only instructions can be edited/))
+  expect(await accept(id, { text: 'Use​ tables.' })).toMatchObject({ ok: false })
+  expect(await accept(id, { text: '  ' })).toMatchObject(refused(/Give the text to add/))
+  expect(await accept(id, { text: 'Use short tables.' })).toMatchObject({ ok: true })
+  expect(configOf(bot).instructions).toBe('Be brief.\n\nUse short tables.')
+  expect(JSON.parse(String(eventsOf('idea.accepted')[0]?.['event']))).toMatchObject({ change: { kind: 'instructions', text: 'Use short tables.' } })
+  expect(ideas(bot)[0]?.change).toMatchObject({ text: 'Use tables.' })
+})
+
+test('a note is accepted as done, and changes nothing', async () => {
+  const bot = save('Bot', { ideaVotes: 1 })
+  const id = await propose(bot, site('', { title: 'Token', change: { kind: 'note', text: 'Needs a token' } }))
+  const before = versionsOf(bot)
+  // Settings that changed since do not matter, since a note changes none.
+  expect(await decide('ideas:accept', { id, seen: 0 })).toMatchObject({ ok: true, value: { version: null } })
+  expect(ideaOf(id)?.status).toBe('accepted')
+  expect(versionsOf(bot)).toEqual(before)
+  expect(await decide('ideas:accept', { id, seen: 0, text: 'x' })).toMatchObject({ ok: false })
+})
+
+test('a denied idea takes no votes, and its reason is in the briefing', async () => {
+  const bot = save('Bot', { ideaVotes: 3 })
+  await once(bot, site('a.dev'))
+  const id = ideas(bot)[0]?.id ?? ''
+  expect(await decide('ideas:deny', { id, reason: 'x'.repeat(501) })).toMatchObject({ ok: false })
+  expect(await decide('ideas:deny', { id, reason: 'Too‮ broad' })).toMatchObject({ ok: false })
+  expect(await decide('ideas:deny', { id, reason: 'Too broad\nfor now' })).toMatchObject({ ok: false })
+  expect(await decide('ideas:deny', { id, reason: '  Too broad ' }, 'cli')).toMatchObject({ ok: true })
+  expect(ideaOf(id)).toMatchObject({ status: 'denied', denyReason: 'Too broad', decidedBy: 'cli', decidedAt: expect.any(String) })
+  expect(await once(bot, vote(id))).toMatch(/already denied/)
+  expect(ideaOf(id)?.votes).toBe(1)
+
+  const { run, agent } = await begin(() => runs.start(store.getBot(bot.id) as Bot, 'task'))
+  expect(startOf(agent).briefing).toContain('do not suggest them again: "Allow a.dev" (the user said: "Too broad").')
+  await finish(run, agent)
+  expect(JSON.parse(String(eventsOf('idea.denied')[0]?.['event']))).toMatchObject({ ideaId: id, botId: bot.id, by: 'cli', reason: 'Too broad' })
+})
+
+test('a reopened idea collects votes from the start again', async () => {
+  const bot = save('Bot', { ideaVotes: 2 })
+  await once(bot, site('a.dev'))
+  const id = ideas(bot)[0]?.id ?? ''
+  await once(bot, vote(id))
+  expect(ideaOf(id)?.status).toBe('proposed')
+  expect(await decide('ideas:reopen', { id })).toMatchObject(refused(/Only a denied idea/))
+  await decide('ideas:deny', { id, reason: 'Not now' })
+  expect(await decide('ideas:reopen', { id }, 'mcp')).toMatchObject({ ok: true })
+  expect(ideaOf(id)).toMatchObject({ status: 'collecting', votes: 0, denyReason: null, decidedAt: null, decidedBy: null })
+  expect(sql(`SELECT * FROM idea_votes WHERE idea_id = '${id}'`)).toEqual([])
+  expect(JSON.parse(String(eventsOf('idea.reopened')[0]?.['event']))).toMatchObject({ ideaId: id, botId: bot.id, by: 'mcp' })
+  // The same change again counts for it, rather than being refused.
+  expect(await once(bot, site('a.dev'))).toMatch(/counts as your vote/)
+  await once(bot, vote(id))
+  expect(ideaOf(id)).toMatchObject({ status: 'proposed', votes: 2 })
+  expect(store.verify()).toMatchObject({ ok: true })
+})
+
+test('the log says who decided', async () => {
+  const bot = save('Bot', { ideaVotes: 1 })
+  const [a, b, c] = [await propose(bot, site('a.dev')), await propose(bot, site('b.dev')), await propose(bot, site('c.dev'))]
+  expect(await accept(a, {}, 'user')).toMatchObject({ ok: true })
+  expect(await decide('ideas:deny', { id: b }, 'cli')).toMatchObject({ ok: true })
+  expect(await decide('ideas:reopen', { id: b }, 'mcp')).toMatchObject({ ok: true })
+  expect(await accept(c, {}, 'mcp')).toMatchObject({ ok: true })
+  const by = (type: string) => eventsOf(type).map(({ event }) => (JSON.parse(String(event)) as { by: string }).by)
+  expect(by('idea.accepted')).toEqual(['user', 'mcp'])
+  expect(by('idea.denied')).toEqual(['cli'])
+  expect(by('idea.reopened')).toEqual(['mcp'])
+  expect(ideaOf(c)).toMatchObject({ decidedBy: 'mcp' })
+  expect(store.verify()).toMatchObject({ ok: true })
+})
+
+test('the list shows the ideas of every bot with their votes, and the settings the user sees', async () => {
+  const [bot, other] = [save('Bot', { ideaVotes: 3 }), save('Other')]
+  await once(bot, site('a.dev'))
+  const id = ideas(bot)[0]?.id ?? ''
+  await once(bot, { ...vote(id), how: 'Blocked again' })
+  await once(other, site('b.dev'))
+  const all = await listed()
+  expect(all.bots.map(({ botId }) => botId)).toEqual([bot.id, other.id])
+  expect(all.bots[0]?.seen).toBe(versionsOf(bot)[0]?.seq)
+  expect(all.ideas.map(({ botId }) => botId)).toEqual([bot.id, other.id])
+  const [first] = all.ideas
+  expect(first).toMatchObject({ id, status: 'collecting', votes: 2, denyReason: null, decidedAt: null, decidedBy: null, version: null })
+  expect(first?.votesFrom.map(({ reason }) => reason)).toEqual(['It was blocked', 'Blocked again'])
+  expect(first?.votesFrom.every(({ runId }) => store.getRun(runId)?.botId === bot.id)).toBe(true)
+  expect(await listed(bot)).toMatchObject({ bots: [{ botId: bot.id }], ideas: [{ id }] })
+  expect(await decide('ideas:list', { botId: 'nobody' })).toMatchObject(refused(/no longer exists/))
+})
+
+test('a linked folder gets the accepted change', async () => {
+  const folder = join(dir, 'folder')
+  const home = store.listWorkspaces()[0]
+  const bot = save('Bot', { ideaVotes: 1 })
+  const sync = new FolderSync({ store, check: (id, workspaceId, config) => checkBot(store, async () => {}, id, workspaceId, config), changed: () => {} })
+  try {
+    mkdirSync(folder)
+    store.saveWorkspace(home?.id, { name: home?.name ?? '', folder, review: 'risky', schedulesPaused: false })
+    await sync.sync()
+    const [name] = readdirSync(folder).filter((file) => file.endsWith('.yaml'))
+    const file = join(folder, name ?? '')
+    expect(readFileSync(file, 'utf8')).not.toContain('a.dev')
+    const id = await propose(bot, site('a.dev'))
+    afterSave = () => sync.sync()
+    expect(await accept(id)).toMatchObject({ ok: true })
+    expect(readFileSync(file, 'utf8')).toContain('a.dev')
+    expect(sync.status()[0]?.files.every(({ state }) => state === 'synced')).toBe(true)
+  } finally {
+    await sync.stop()
+  }
+})
+
+test('restoring the version before an accepted idea undoes it', async () => {
+  const bot = save('Bot', { ideaVotes: 1 })
+  const id = await propose(bot, site('a.dev'))
+  expect(await accept(id)).toMatchObject({ ok: true })
+  const [accepted, earlier] = versionsOf(bot)
+  expect(accepted?.from).toBe('idea')
+  // As bots:restore does it.
+  await checkBot(store, async () => {}, bot.id, bot.workspaceId, earlier?.config as BotConfig)
+  store.saveBot(bot.id, earlier?.config as BotConfig, { from: 'restore' })
+  expect(configOf(bot).network.allow).toEqual([])
+  expect(versionsOf(bot)[0]?.from).toBe('restore')
+  expect(ideaOf(id)?.status).toBe('accepted')
 })

@@ -1,6 +1,7 @@
 import { z } from 'zod'
 import { BotConfig } from './bot.ts'
 import { describeIssues } from './document.ts'
+import type { Source } from './events.ts'
 import { HostPattern, matchesHost } from './hosts.ts'
 import { canonical } from './review.ts'
 import { Software } from './software.ts'
@@ -9,6 +10,7 @@ const MAX_TITLE = 120
 const MAX_REASON = 1000
 const MAX_TEXT = 4000
 const MAX_ENTRIES = 20
+const MAX_DENY_REASON = 500
 
 const Reason = z.string().trim().min(1).max(MAX_REASON)
 const Text = z.string().max(MAX_TEXT)
@@ -65,31 +67,60 @@ export type ImproveInput = z.infer<typeof ImproveInput>
 export const IdeaStatus = z.enum(['collecting', 'proposed', 'accepted', 'denied'])
 export type IdeaStatus = z.infer<typeof IdeaStatus>
 
-export type Idea = { id: string; botId: string; title: string; why: string; change: IdeaChange; status: IdeaStatus; votes: number; createdAt: string }
+export type Idea = {
+  id: string; botId: string; title: string; why: string; change: IdeaChange; status: IdeaStatus; votes: number; createdAt: string
+  /** Why the user denied it, if they said. */
+  denyReason: string | null
+  /** When and by whom it was accepted or denied. */
+  decidedAt: string | null
+  decidedBy: Source | null
+  /** The version of the bot that accepting it saved. Null if it saved none, as for a note. */
+  version: number | null
+}
+
+/** A run's vote, with how the idea would have helped in it. */
+export type IdeaVote = { runId: string; reason: string; createdAt: string }
+
+/** What the user needs to decide. `seen` stands for a bot's settings as they are now, and accepting an idea needs it. */
+export type IdeaList = { bots: { botId: string; seen: number }[]; ideas: (Idea & { votesFrom: IdeaVote[] })[] }
+
+/** The user's own words, which a bot reads in later briefings. */
+export const DenyReason = z.string().trim().max(MAX_DENY_REASON).regex(/^[^\r\n]*$/, 'Use one line').refine(isPlain, HIDDEN_PROBLEM)
+/** In the place of what an idea for instructions would write. */
+export const EditedText = Text.refine(isPlain, HIDDEN_PROBLEM)
 
 /** The user has not decided about it yet. */
 export const isOpen = ({ status }: Pick<Idea, 'status'>) => status === 'collecting' || status === 'proposed'
 
-type Applied = { config: BotConfig; problem: null } | { config: null; problem: string }
+type Applied = { config: BotConfig; problem: null } | { config: null; problem: string; /** The bot already has what the change asks for. */ isDone: boolean }
+
+/** Says that the bot already has what a change asks for. */
+class Done {
+  readonly problem: string
+  constructor(problem: string) {
+    this.problem = problem
+  }
+}
 
 /** The settings with a change made to them, or why it cannot be made. Changes nothing itself. */
 export function applyChange(config: BotConfig, change: IdeaChange): Applied {
   const draft = draftOf(config, change)
-  if (typeof draft === 'string') return { config: null, problem: draft }
+  if (draft instanceof Done) return { config: null, problem: draft.problem, isDone: true }
+  if (typeof draft === 'string') return { config: null, problem: draft, isDone: false }
   const checked = BotConfig.safeParse(draft)
   if (checked.success) return { config: checked.data, problem: null }
-  return { config: null, problem: `The bot would not work with this change. ${describeIssues(checked.error)}` }
+  return { config: null, problem: `The bot would not work with this change. ${describeIssues(checked.error)}`, isDone: false }
 }
 
 /** Text says what is wrong. */
-function draftOf(config: BotConfig, change: IdeaChange): BotConfig | string {
+function draftOf(config: BotConfig, change: IdeaChange): BotConfig | string | Done {
   switch (change.kind) {
     case 'instructions':
       return change.step === '' ? withInstructions(config, change) : withPrompt(config, change)
     case 'site': {
       const { allow } = config.network
       const added = change.hosts.filter((host) => !allow.some((pattern) => matchesHost(pattern, host)))
-      return added.length === 0 ? 'The bot may already reach these sites' : { ...config, network: { allow: [...allow, ...added] } }
+      return added.length === 0 ? new Done('The bot may already reach these sites') : { ...config, network: { allow: [...allow, ...added] } }
     }
     case 'software':
       return withSoftware(config, change)
@@ -100,11 +131,11 @@ function draftOf(config: BotConfig, change: IdeaChange): BotConfig | string {
 
 type TextChange = Extract<IdeaChange, { kind: 'instructions' }>
 
-function withInstructions(config: BotConfig, change: TextChange): BotConfig | string {
+function withInstructions(config: BotConfig, change: TextChange): BotConfig | string | Done {
   return textProblem(config.instructions, change, 'the current instructions') ?? { ...config, instructions: edited(config.instructions, change) }
 }
 
-function withPrompt(config: BotConfig, change: TextChange): BotConfig | string {
+function withPrompt(config: BotConfig, change: TextChange): BotConfig | string | Done {
   const { workflow } = config
   if (config.kind !== 'workflow' || !workflow) return 'This bot is an agent without steps, so leave out the step'
   const step = workflow.steps.find(({ id }) => id === change.step)
@@ -118,19 +149,19 @@ function withPrompt(config: BotConfig, change: TextChange): BotConfig | string {
   return { ...config, workflow: { ...workflow, steps: workflow.steps.map((other) => (other === step ? { ...step, prompt } : other)) } }
 }
 
-function textProblem(current: string, { replace, text }: TextChange, where: string): string | null {
-  if (replace === '') return `\n${current}\n`.includes(`\n${text}\n`) ? `This text is already in ${where}` : null
+function textProblem(current: string, { replace, text }: TextChange, where: string): string | Done | null {
+  if (replace === '') return `\n${current}\n`.includes(`\n${text}\n`) ? new Done(`This text is already in ${where}`) : null
   const at = current.indexOf(replace)
   if (at === -1) return `The passage to replace is not in ${where}. Copy it exactly, or leave out the passage to add text instead`
   if (current.lastIndexOf(replace) !== at) return `The passage to replace is more than once in ${where}. Give a longer one that is there only once`
-  return replace === text ? 'The new text is the same as the passage it replaces' : null
+  return replace === text ? new Done('The new text is the same as the passage it replaces') : null
 }
 
 // A function, because in a plain text `$&` and the like would mean something.
 const edited = (current: string, { replace, text }: TextChange) =>
   replace === '' ? [current.trimEnd(), text].filter(Boolean).join('\n\n') : current.replace(replace, () => text)
 
-function withSoftware(config: BotConfig, change: Extract<IdeaChange, { kind: 'software' }>): BotConfig | string {
+function withSoftware(config: BotConfig, change: Extract<IdeaChange, { kind: 'software' }>): BotConfig | string | Done {
   const software = { ...config.sandbox.software }
   let isNew = false
   for (const kind of ['apt', 'pip', 'npm'] as const) {
@@ -146,7 +177,7 @@ function withSoftware(config: BotConfig, change: Extract<IdeaChange, { kind: 'so
       isNew = true
     }
   }
-  return isNew ? { ...config, sandbox: { ...config.sandbox, software } } : 'The bot already has this software'
+  return isNew ? { ...config, sandbox: { ...config.sandbox, software } } : new Done('The bot already has this software')
 }
 
 /** Takes an entry like `pandas[excel]==2.3.1` or `@scope/name@1.2.3` apart. */

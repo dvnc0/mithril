@@ -38,25 +38,26 @@ test('sites and software are added once', () => {
 })
 
 test.each([
-  ['a passage that is not there', bot({ instructions: 'Be brief' }), { kind: 'instructions', replace: 'Be long', text: 'x' }, /not in the current instructions/],
-  ['a passage that is there twice', bot({ instructions: 'aaa' }), { kind: 'instructions', replace: 'aa', text: 'x' }, /more than once/],
-  ['the same text again', bot({ instructions: 'Be brief\nBe kind' }), { kind: 'instructions', text: 'Be kind' }, /already/],
-  ['a passage replaced with itself', bot({ instructions: 'Be brief' }), { kind: 'instructions', replace: 'brief', text: 'brief' }, /same/],
-  ['a step of an agent', bot(), { kind: 'instructions', step: 'write', text: 'x' }, /leave out the step/],
-  ['an unknown step', flow, { kind: 'instructions', step: 'send', text: 'x' }, /no step called send.*are: write/],
-  ['a step without a prompt', flow, { kind: 'instructions', step: 'fetch', text: 'x' }, /not an agent step/],
-  ['a prompt that would not work', flow, { kind: 'instructions', step: 'write', text: 'Use {{gone.output}}' }, /gone\.output/],
-  ['an empty prompt', flow, { kind: 'instructions', step: 'write', replace: 'Sum up {{fetch.output}}' }, /Say what the agent should do/],
-  ['instructions that get too long', bot({ instructions: 'x'.repeat(49_999) }), { kind: 'instructions', text: 'more' }, /instructions/],
-  ['a site it has', bot({ network: { allow: ['a.dev'] } }), { kind: 'site', hosts: ['A.dev'] }, /already reach/],
-  ['software it has', bot({ sandbox: { ...defaultBot().sandbox, software: { apt: [], pip: ['pandas==2.3.1'], npm: [] } } }), { kind: 'software', pip: ['pandas'] }, /already has/],
-  ['another version', bot({ sandbox: { ...defaultBot().sandbox, software: { apt: [], pip: ['pandas==2.3.1'], npm: [] } } }), { kind: 'software', pip: ['pandas==2.4'] }, /pandas==2\.3\.1.*note/],
-  ['another version with an extra', bot({ sandbox: { ...defaultBot().sandbox, software: { apt: [], pip: ['pandas==2.3.1'], npm: [] } } }), { kind: 'software', pip: ['Pandas[excel]==2.4'] }, /pandas==2\.3\.1.*note/],
-  ['an extra it has', bot({ sandbox: { ...defaultBot().sandbox, software: { apt: [], pip: ['pandas[excel,html]==2.3.1'], npm: [] } } }), { kind: 'software', pip: ['pandas[Excel]'] }, /already has/],
-  ['two versions of a package', bot(), { kind: 'software', pip: ['pandas==1.0', 'pandas==2.0'] }, /lists one package twice/],
-  ['a note', bot(), { kind: 'note', text: 'Needs a token' }, /Only the user/],
-])('%s cannot be applied', (_name, config, change, problem) => {
-  expect(apply(config, change)).toEqual({ config: null, problem: expect.stringMatching(problem) as string })
+  ['a passage that is not there', bot({ instructions: 'Be brief' }), { kind: 'instructions', replace: 'Be long', text: 'x' }, /not in the current instructions/, false],
+  ['a passage that is there twice', bot({ instructions: 'aaa' }), { kind: 'instructions', replace: 'aa', text: 'x' }, /more than once/, false],
+  ['the same text again', bot({ instructions: 'Be brief\nBe kind' }), { kind: 'instructions', text: 'Be kind' }, /already/, true],
+  ['a passage replaced with itself', bot({ instructions: 'Be brief' }), { kind: 'instructions', replace: 'brief', text: 'brief' }, /same/, true],
+  ['a step of an agent', bot(), { kind: 'instructions', step: 'write', text: 'x' }, /leave out the step/, false],
+  ['an unknown step', flow, { kind: 'instructions', step: 'send', text: 'x' }, /no step called send.*are: write/, false],
+  ['a step without a prompt', flow, { kind: 'instructions', step: 'fetch', text: 'x' }, /not an agent step/, false],
+  ['a prompt that would not work', flow, { kind: 'instructions', step: 'write', text: 'Use {{gone.output}}' }, /gone\.output/, false],
+  ['an empty prompt', flow, { kind: 'instructions', step: 'write', replace: 'Sum up {{fetch.output}}' }, /Say what the agent should do/, false],
+  ['instructions that get too long', bot({ instructions: 'x'.repeat(49_999) }), { kind: 'instructions', text: 'more' }, /instructions/, false],
+  ['a site it has', bot({ network: { allow: ['a.dev'] } }), { kind: 'site', hosts: ['A.dev'] }, /already reach/, true],
+  ['software it has', bot({ sandbox: { ...defaultBot().sandbox, software: { apt: [], pip: ['pandas==2.3.1'], npm: [] } } }), { kind: 'software', pip: ['pandas'] }, /already has/, true],
+  ['another version', bot({ sandbox: { ...defaultBot().sandbox, software: { apt: [], pip: ['pandas==2.3.1'], npm: [] } } }), { kind: 'software', pip: ['pandas==2.4'] }, /pandas==2\.3\.1.*note/, false],
+  ['another version with an extra', bot({ sandbox: { ...defaultBot().sandbox, software: { apt: [], pip: ['pandas==2.3.1'], npm: [] } } }), { kind: 'software', pip: ['Pandas[excel]==2.4'] }, /pandas==2\.3\.1.*note/, false],
+  ['an extra it has', bot({ sandbox: { ...defaultBot().sandbox, software: { apt: [], pip: ['pandas[excel,html]==2.3.1'], npm: [] } } }), { kind: 'software', pip: ['pandas[Excel]'] }, /already has/, true],
+  ['two versions of a package', bot(), { kind: 'software', pip: ['pandas==1.0', 'pandas==2.0'] }, /lists one package twice/, false],
+  ['a note', bot(), { kind: 'note', text: 'Needs a token' }, /Only the user/, false],
+])('%s cannot be applied', (_name, config, change, problem, isDone) => {
+  // When the bot already has what it asks for, accepting it is fine but changes nothing.
+  expect(apply(config, change)).toEqual({ config: null, problem: expect.stringMatching(problem) as string, isDone })
 })
 
 test.each([

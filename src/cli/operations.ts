@@ -498,6 +498,46 @@ export const OPERATIONS: Operation[] = [
     },
   ),
 
+  operation('idea list', 'Lists what bots suggested for their own setup, with each run’s vote. `seen` stands for a bot’s settings as they are now: `idea accept` needs it.', 'read', {
+    bot: BotRef.optional().describe('The bot, by name or id. Left out: all bots'), workspace: OF_BOT,
+  }, ['bot'], async (client, { bot, workspace }) => {
+    const [bots, found] = await Promise.all([client.call('bots:list'), bot === undefined ? null : findBot(client, bot, workspace)])
+    const { bots: seen, ideas } = await client.call('ideas:list', found ? { botId: found.id } : {})
+    return seen.filter(({ botId }) => found || ideas.some((idea) => idea.botId === botId)).map(({ botId, seen }) => ({
+      bot: bots.find(({ id }) => id === botId)?.config.name ?? botId, seen,
+      ideas: ideas.filter((idea) => idea.botId === botId).map(({ id, title, why, change, status, votesFrom, denyReason, decidedAt, decidedBy, version }) => ({
+        id, title, status, why, change, votes: votesFrom.map(({ runId, reason }) => ({ run: runId, reason })),
+        ...(denyReason !== null && { deniedBecause: denyReason }), ...(decidedBy !== null && { decided: { by: decidedBy, at: decidedAt } }), ...(version !== null && { version }),
+      })),
+    }))
+  }),
+  operation(
+    'idea accept',
+    'Makes the change of a proposed idea to the bot’s settings as they are now, as a new version that `bot restore` can undo. A note is only marked as done. The user decides about ideas, so only do this if they told you to.',
+    'write',
+    {
+      idea: z.string().describe('The id of the idea, from `idea list`'),
+      seen: z.number().int().nonnegative().describe('The bot’s `seen` from `idea list`. If the bot changed since, nothing happens'),
+      text: z.string().optional().describe('Only for instructions: the text to write in place of the idea’s'),
+    },
+    ['idea'],
+    async (client, { idea, seen, text }) => {
+      const { idea: accepted, version } = await client.call('ideas:accept', { id: idea, seen, ...(text !== undefined && { text }) })
+      if (version !== null) return `Accepted. The bot’s new version is ${version}, which \`bot history\` shows`
+      return accepted.change.kind === 'note' ? 'Accepted as done' : 'Accepted. The bot already had this, so nothing changed'
+    },
+  ),
+  operation('idea deny', 'Turns an open idea down. Bots are told, with the reason, not to suggest it again. The user decides about ideas, so only do this if they told you to.', 'write', {
+    idea: z.string().describe('The id of the idea, from `idea list`'), reason: z.string().optional().describe('One line that the bot reads in later runs'),
+  }, ['idea'], async (client, { idea, reason }) => {
+    await client.call('ideas:deny', { id: idea, ...(reason !== undefined && { reason }) })
+    return 'Denied'
+  }),
+  operation('idea reopen', 'Lets a denied idea collect votes again, starting from none.', 'write', { idea: z.string().describe('The id of the idea, from `idea list`') }, ['idea'], async (client, { idea }) => {
+    await client.call('ideas:reopen', { id: idea })
+    return 'Reopened'
+  }),
+
   operation(
     'computer open',
     'Opens a bot’s computer without a run, to set it up or look around. Returns a run id for the other computer commands. Close it with `run stop`, since the bot cannot run meanwhile.',
