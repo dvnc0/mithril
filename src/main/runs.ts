@@ -15,7 +15,7 @@ import { applyChange, ImproveInput } from '../shared/ideas.ts'
 import { buildInput, toolsOf, type McpServer } from '../shared/mcp.ts'
 import { visibleIn } from '../shared/workspace.ts'
 import { answerLimit, condenseLimit, costOf, type ModelRef } from '../shared/model.ts'
-import { answerOf, endedOnPurpose, withFiles } from '../shared/report.ts'
+import { answerOf, endedOnPurpose, messagesRead, withFiles } from '../shared/report.ts'
 import { JUDGE_INSTRUCTIONS, judgeTask, problemsWith, readJudge } from '../shared/test.ts'
 import { acceptedAnswer, TOOL_NAMES } from '../shared/policy.ts'
 import { hasSoftware } from '../shared/software.ts'
@@ -28,7 +28,7 @@ import { deliver } from './deliver.ts'
 import { Gatekeeper } from './gatekeeper.ts'
 import { redactDeep, redactText } from './redact.ts'
 import { BROWSER_COMMAND, readBrowserReply, SCREENSHOT_COMMAND } from '../shared/browser.ts'
-import { codeCommand, decide, endedAt, failed, httpCommand, locate, pick, quote, readCodeOutput, readHttpOutput, render, shellCommand, succeeded, tidy, type ContainerCommand, type Position, type StepResult } from './steps.ts'
+import { codeCommand, decide, endedAt, failed, httpCommand, locate, pick, quote, readCodeOutput, readHttpOutput, refused, render, shellCommand, succeeded, tidy, type ContainerCommand, type Position, type StepResult } from './steps.ts'
 import type { McpHub, McpSession } from './mcp.ts'
 import type { Store } from './store.ts'
 
@@ -244,13 +244,8 @@ export class RunManager {
 
   /** What the user said that the agent has not read yet. Counts as read from here on. */
   private newMessages(active: ActiveRun): string[] {
-    let read = 0
-    const messages: string[] = []
-    for (const { event } of this.deps.store.runEvents(active.run.id)) {
-      if (event.type === 'user.message') messages.push(event.text)
-      if (event.type === 'messages.read') read += event.count
-    }
-    const unread = messages.slice(read)
+    const events = this.deps.store.runEvents(active.run.id).map(({ event }) => event)
+    const unread = events.flatMap((event) => (event.type === 'user.message' ? [event.text] : [])).slice(messagesRead(events))
     if (unread.length > 0) this.record(active, { type: 'messages.read', count: unread.length })
     return unread
   }
@@ -533,12 +528,21 @@ export class RunManager {
       const result = await this.perform(active, { ...position, step }, saved)
       saved = null
       if (result === 'later' || active.finished) return
-      if (!this.finishStep(active, step.id, result)) return
+      if (this.startsOver(active, position, result)) await this.rest(active, retryDelayMs(step))
+      else if (!this.finishStep(active, step.id, result)) return
     }
   }
 
+  /** Logs that a try failed if the step has tries left. False means the step is over. */
+  private startsOver(active: ActiveRun, { step, tries }: Position, { status, reason, final }: StepResult): boolean {
+    if (status !== 'error' || final || !hasTriesLeft({ step, tries })) return false
+    this.record(active, { type: 'step.retrying', stepId: step.id, tries: tries + 1, reason: reason ?? 'It failed' })
+    return true
+  }
+
   /** Logs how a step ended. False means that ended the run too. */
-  private finishStep(active: ActiveRun, stepId: string, { status, port, values, reason }: StepResult): boolean {
+  private finishStep(active: ActiveRun, stepId: string, { status, port, values, reason: problem, tolerated }: StepResult): boolean {
+    const reason = tolerated ? undefined : problem
     if (reason !== undefined && this.hasPath(active, stepId, 'error')) {
       this.record(active, { type: 'step.finished', stepId, status: 'error', port: 'error', values: { ...values, error: redactText(reason, active.hidden) } })
       return true
@@ -591,22 +595,22 @@ export class RunManager {
     }
     if (step.type === 'mcp') {
       const chosen = this.connectedTools(active).find(({ server, tool }) => server === step.server && tool.name === step.tool)
-      if (!chosen) return failed(`${step.server} has no tool called ${step.tool} that this bot may use`)
+      if (!chosen) return refused(`${step.server} has no tool called ${step.tool} that this bot may use`)
       try {
         const input = buildInput(chosen.tool, Object.fromEntries(Object.entries(step.input).map(([name, value]) => [name, text(value)])))
         const verdict = active.gatekeeper.gate({ kind: 'tool', toolUseId: `step:${step.id}`, name: chosen.id, input })
-        if (verdict.verdict === 'deny') return failed(verdict.reason)
+        if (verdict.verdict === 'deny') return refused(verdict.reason)
         if (verdict.verdict === 'pause') return this.pauseStep(active)
         const started = Date.now()
-        const toolUseId = `step-${started}`
+        const toolUseId = `step-${randomUUID()}`
         this.record(active, { type: 'tool.call', toolUseId, name: chosen.id, input })
         const done = await this.callConnected(active, chosen.id, input).then(succeeded, (error: unknown) => failed(errorMessage(error)))
         if (active.finished) return 'later'
         const output = redactText(done.values['output'] ?? '', active.hidden)
         this.record(active, { type: 'tool.result', toolUseId, name: chosen.id, status: done.status, output, image: null, durationMs: Date.now() - started })
-        return { ...done, values: { output }, ...(step.allowFailure && { reason: undefined }) }
+        return { ...done, values: { output }, tolerated: step.allowFailure }
       } catch (error) {
-        return failed(errorMessage(error))
+        return refused(errorMessage(error))
       }
     }
     if (step.type === 'handoff' && position.childRunId) return this.handoffResult(position.childRunId)
@@ -625,20 +629,20 @@ export class RunManager {
         const shown = text(step.command)
         // Values cannot run as code, so the rules look at the command as the user wrote it.
         const verdict = active.gatekeeper.command(step.command) ?? active.gatekeeper.gate({ kind: 'tool', toolUseId: `step:${step.id}`, name: 'shell', input: { command: shown } }, step.command)
-        if (verdict.verdict === 'deny') return failed(verdict.reason)
+        if (verdict.verdict === 'deny') return refused(verdict.reason)
         if (verdict.verdict === 'pause') return this.pauseStep(active)
         const done = await this.execStep(active, container, 'shell', { command: shown }, work)
         if (done === 'later') return done
         const values = { output: done.output, exitCode: String(done.exitCode) }
-        const fine = done.exitCode === 0 || step.allowFailure
-        return { status: done.exitCode === 0 ? 'success' : 'error', port: 'next', values, ...(!fine && { reason: `the command failed with exit code ${done.exitCode}` }) }
+        if (done.exitCode === 0) return { status: 'success', port: 'next', values }
+        return { ...failed(`the command failed with exit code ${done.exitCode}`), values, tolerated: step.allowFailure, final: done.wasRefused }
       }
       case 'http': {
         const { url, ...work } = httpCommand(step, text)
         const host = normalizeHost(URL.parse(url)?.hostname ?? '')
-        if (!host) return failed(`${url} is not the address of a public site`)
+        if (!host) return refused(`${url} is not the address of a public site`)
         const verdict = active.gatekeeper.network(host)
-        if (!verdict.allow) return active.gatekeeper.isPending(host) ? this.pauseStep(active) : failed(verdict.reason)
+        if (!verdict.allow) return active.gatekeeper.isPending(host) ? this.pauseStep(active) : refused(verdict.reason)
         const done = await this.execStep(active, container, 'http', { method: step.method, url }, work)
         if (done === 'later') return done
         const values = readHttpOutput(done.output)
@@ -647,20 +651,22 @@ export class RunManager {
         const reason = done.exitCode === 0 ? `the site answered with status ${values.status}` : `the request failed: ${answer.trim()}`
         if (good && step.pick) {
           const picked = pick(answer, step.pick)
-          if (picked.status === 'error' && !step.allowFailure) return picked
-          return { ...picked, reason: undefined, values: { ...picked.values, status: values.status } }
+          if (picked.status === 'success') return { ...picked, values: { ...picked.values, status: values.status } }
+          // The request itself worked, so sending it again could repeat what it did.
+          return { ...picked, final: true, ...(step.allowFailure && { tolerated: true, values: { ...picked.values, status: values.status } }) }
         }
-        return { status: good ? 'success' : 'error', port: 'next', values, ...(!good && !step.allowFailure && { reason }) }
+        if (good) return { status: 'success', port: 'next', values }
+        return { ...failed(reason), values, tolerated: step.allowFailure, final: done.wasRefused }
       }
       case 'code': {
         // Code can do whatever a command can, so the same permission covers both.
         const verdict = active.gatekeeper.gate({ kind: 'tool', toolUseId: `step:${step.id}`, name: 'shell', input: { command: step.code } }, null)
-        if (verdict.verdict === 'deny') return failed(verdict.reason)
+        if (verdict.verdict === 'deny') return refused(verdict.reason)
         if (verdict.verdict === 'pause') return this.pauseStep(active)
         const done = await this.execStep(active, container, 'code', { code: step.code }, codeCommand(step.code, scope))
         if (done === 'later') return done
         if (done.exitCode === 0) return succeeded(readCodeOutput(done.output))
-        return { ...failed(`the code failed: ${done.output.trim().slice(0, 500)}`), ...(step.allowFailure && { reason: undefined }) }
+        return { ...failed(`the code failed: ${done.output.trim().slice(0, 500)}`), tolerated: step.allowFailure, final: done.wasRefused }
       }
       case 'browser': {
         const { action } = step
@@ -671,14 +677,15 @@ export class RunManager {
           ...((action === 'type' || action === 'press') && { text: text(step.text) }),
         }
         const verdict = active.gatekeeper.gate({ kind: 'tool', toolUseId: `step:${step.id}`, name: 'browser', input })
-        if (verdict.verdict === 'deny') return failed(verdict.reason)
+        if (verdict.verdict === 'deny') return refused(verdict.reason)
         if (verdict.verdict === 'pause') return this.pauseStep(active)
         const isPicture = action === 'screenshot'
         const work = isPicture ? { command: SCREENSHOT_COMMAND, stdin: '' } : { command: BROWSER_COMMAND, stdin: JSON.stringify(input) }
         const done = await this.execStep(active, container, 'browser', input, work)
         if (done === 'later') return done
         if (done.exitCode === 0) return succeeded(done.output)
-        return { ...failed(done.output.trim().slice(0, 500)), ...(step.allowFailure && { reason: undefined }) }
+        // Pages are often refused their ads, which says nothing about why this failed.
+        return { ...failed(done.output.trim().slice(0, 500)), tolerated: step.allowFailure }
       }
       case 'file': {
         const path = text(step.path)
@@ -690,7 +697,7 @@ export class RunManager {
           return done.exitCode === 0 ? succeeded(path) : failed(done.output.trim())
         }
         const refusal = active.gatekeeper.reading(path)
-        if (refusal) return failed(refusal.reason)
+        if (refusal) return refused(refusal.reason)
         try {
           if (step.action === 'save') return succeeded(await this.saveArtifact(active, path))
           return succeeded((await this.deps.sandbox.readFile(container, path, MAX_STEP_FILE_BYTES)).toString())
@@ -708,18 +715,23 @@ export class RunManager {
   }
 
   private async wait(active: ActiveRun, minutes: number): Promise<StepResult | 'later'> {
+    await this.rest(active, minutes * 60_000)
+    return active.finished ? 'later' : succeeded(`Waited ${minutes} minutes`)
+  }
+
+  /** Does nothing for a while, which does not count towards the time limit. Ends early when the run does. */
+  private async rest(active: ActiveRun, ms: number): Promise<void> {
+    if (ms <= 0) return
     this.stopClock(active)
     await new Promise<void>((resolve) => {
-      const timer = setTimeout(resolve, minutes * 60_000)
+      const timer = setTimeout(resolve, ms)
       active.wake = () => {
         clearTimeout(timer)
         resolve()
       }
     })
     active.wake = null
-    if (active.finished) return 'later'
-    this.startClock(active)
-    return succeeded(`Waited ${minutes} minutes`)
+    if (!active.finished) this.startClock(active)
   }
 
   /** Null means there is no such memory. Values are redacted, so a secret cannot be kept this way. */
@@ -738,9 +750,9 @@ export class RunManager {
   /** Runs a step's command in the container, logged like an agent's tool call. */
   private async execStep(
     active: ActiveRun, container: string, name: string, input: object, { command, stdin }: ContainerCommand,
-  ): Promise<{ output: string; exitCode: number } | 'later'> {
+  ): Promise<{ output: string; exitCode: number; /** Whether something it tried to reach was refused. */ wasRefused: boolean } | 'later'> {
     const started = Date.now()
-    const toolUseId = `step-${started}`
+    const toolUseId = `step-${randomUUID()}`
     this.record(active, redactDeep({ type: 'tool.call', toolUseId, name, input } as const, active.hidden))
     const done = await this.deps.sandbox.exec(container, command, { timeoutSec: STEP_TIMEOUT_SEC, stdin, ...(name === 'browser' && { maxOutput: 8_000_000 }) })
     if (active.finished) return 'later'
@@ -757,7 +769,9 @@ export class RunManager {
     this.record(active, this.complete(active, result, image))
     // Something it needed is waiting for the user, so the step runs again after the decision.
     if (active.gatekeeper.hasPending()) return this.pauseStep(active)
-    return { output: clean, exitCode: code }
+    const events = this.deps.store.runEvents(active.run.id).map(({ event }) => event)
+    const during = events.slice(events.findLastIndex((event) => event.type === 'tool.call' && event.toolUseId === toolUseId))
+    return { output: clean, exitCode: code, wasRefused: during.some((event) => event.type === 'network.request' && !event.allowed) }
   }
 
   private pauseStep(active: ActiveRun): 'later' {
@@ -769,7 +783,7 @@ export class RunManager {
   private async handOff(active: ActiveRun, container: string, stepId: string, name: string, task: string, files: string[]): Promise<StepResult | 'later'> {
     const { store, sandbox, blobs } = this.deps
     const bot = store.botsIn(this.workspaceOf(active)).find(({ config }) => config.name === name)
-    if (!bot) return failed(`there is no bot called ${name}`)
+    if (!bot) return refused(`there is no bot called ${name}`)
     if (this.isActive(bot.id)) return failed(`${name} is busy with another run`)
     const copied: string[] = []
     const home = this.homeOf(active.run, bot.id)
@@ -796,7 +810,9 @@ export class RunManager {
   private handoffResult(childRunId: string): StepResult {
     const child = this.deps.store.getRun(childRunId)
     if (child?.status === 'completed') return succeeded(answerOf(this.deps.store.runEvents(childRunId).map(({ event }) => event)))
-    return failed(`${child?.botName ?? 'The other bot'} did not finish (${[child?.status, child?.reason].filter(Boolean).join(': ')})`)
+    const reason = `${child?.botName ?? 'The other bot'} did not finish (${[child?.status, child?.reason].filter(Boolean).join(': ')})`
+    // Stopped means that the user stopped it or said no to it.
+    return child?.status === 'stopped' ? refused(reason) : failed(reason)
   }
 
   /** Starts an agent worker on a task, optionally continuing from a pause. */
@@ -1053,7 +1069,10 @@ export class RunManager {
           const inWorkflow = workflowFor(active.config, active.trial) !== null
           if (active.judging && message.status === 'completed') return this.settleTest(active, readJudge(this.lastReply(active)))
           if (inWorkflow && message.status === 'completed') return this.finishAgentStep(active, worker)
-          if (inWorkflow && message.status === 'failed' && this.hasPath(active, this.stepInProgress(active), 'error')) return this.finishAgentStep(active, worker, message.reason ?? 'the agent failed')
+          if (inWorkflow && !active.judging && message.status === 'failed') {
+            const position = this.positionOf(active.run)
+            if (position && (hasTriesLeft(position) || this.hasPath(active, position.step.id, 'error'))) return this.finishAgentStep(active, worker, message.reason ?? 'the agent failed')
+          }
           if (message.status === 'completed') return this.track(active, () => this.conclude(active))
           return void this.finish(active, message.status, message.reason)
         }
@@ -1247,14 +1266,21 @@ export class RunManager {
     active.worker = null
     active.ending = false
     worker.kill()
-    const stepId = this.stepInProgress(active)
+    const position = this.positionOf(active.run)
+    if (!position) throw new Error('No step was in progress')
     const events = this.deps.store.runEvents(active.run.id).map(({ event }) => event)
-    const during = events.slice(events.findLastIndex(({ type }) => type === 'step.started'))
+    const during = events.slice(events.findLastIndex(({ type }) => type === 'step.started' || type === 'step.retrying'))
     const answer = during.findLast((event) => event.type === 'model.result' && event.purpose === 'work' && event.text !== '')
     const given = resultsIn(during)
     const output = answer?.type === 'model.result' ? answer.text : given ? JSON.stringify(given) : ''
     const result = failure === undefined ? succeeded(output) : failed(failure)
-    if (this.finishStep(active, stepId, { ...result, values: { ...given, ...result.values } })) this.track(active, () => this.advance(active, null))
+    if (this.startsOver(active, position, result)) {
+      return this.track(active, async () => {
+        await this.rest(active, retryDelayMs(position.step))
+        await this.advance(active, null)
+      })
+    }
+    if (this.finishStep(active, position.step.id, { ...result, values: { ...given, ...result.values } })) this.track(active, () => this.advance(active, null))
   }
 
   /**
@@ -1414,6 +1440,10 @@ function workflowFor(config: BotConfig, trial: Trial | null): Workflow | null {
   if (trial) return { steps: [trial.step], edges: [] }
   return config.kind === 'workflow' ? (config.workflow ?? { steps: [], edges: [] }) : null
 }
+
+const hasTriesLeft = ({ step, tries }: Pick<Position, 'step' | 'tries'>): boolean => 'retries' in step && tries < step.retries
+
+const retryDelayMs = (step: Step): number => ('retryDelaySec' in step ? step.retryDelaySec * 1000 : 0)
 
 const modelsUsed = (config: BotConfig, trial: Trial | null): ModelRef[] => [...modelsOf(config), ...(trial?.step.type === 'agent' && trial.step.model ? [trial.step.model] : [])]
 

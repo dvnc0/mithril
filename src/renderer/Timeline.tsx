@@ -4,6 +4,7 @@ import { errorMessage } from '../shared/errors.ts'
 import { formatCost } from '../shared/model.ts'
 import { call } from './api.ts'
 import { describeCall, describeChange, describeSubject, SOURCE_NAMES } from '../shared/describe.ts'
+import { messagesRead } from '../shared/report.ts'
 import { softwareList } from '../shared/software.ts'
 import { Icon } from './Icon.tsx'
 import { Markdown } from './Markdown.tsx'
@@ -30,6 +31,7 @@ function isProblem(event: AuditEvent, records: AuditRecord[]): boolean {
   if (event.type === 'model.result') return event.error !== null
   if (event.type === 'network.request') return !event.allowed
   if (event.type === 'step.finished') return event.status === 'error'
+  if (event.type === 'step.retrying') return true
   if (event.type === 'test.finished') return !event.passed
   if (event.type === 'run.finished') return event.status !== 'completed'
   return event.type === 'tool.call' && records.some(({ event: other }) => other.type === 'tool.result' && other.toolUseId === event.toolUseId && other.status === 'error')
@@ -221,11 +223,13 @@ function Entry({ record, records, live }: { record: AuditRecord; records: AuditR
       return event.task ? <div className="entry task">{event.task}</div> : null
     case 'step.finished':
       return <StepOutcome record={record} records={records} />
+    case 'step.retrying':
+      return <Note record={record}>Try {event.tries} failed, so the step starts over: {event.reason}</Note>
     case 'run.reopened':
       return <Note record={record}>Continued at {event.stepId}{event.by !== 'user' && ` by ${SOURCE_NAMES[event.by]}`}, with the settings the bot has now</Note>
     case 'user.message': {
       const position = records.filter(({ seq, event: other }) => seq <= record.seq && other.type === 'user.message').length
-      const read = records.reduce((sum, { event: other }) => sum + (other.type === 'messages.read' ? other.count : 0), 0)
+      const read = messagesRead(records.map(({ event: other }) => other))
       const over = records.some(({ seq, event: other }) => seq > record.seq && other.type === 'run.finished')
       return (
         <div className="entry task">

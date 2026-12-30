@@ -100,6 +100,8 @@ export const AuditEvent = z.discriminatedUnion('type', [
   z.object({ type: z.literal('file.uploaded'), botId: z.string(), name: z.string(), size: z.number(), hash: z.string() }),
   z.object({ type: z.literal('user.control'), taken: z.boolean() }),
   z.object({ type: z.literal('step.started'), stepId: z.string(), kind: z.string() }),
+  /** A try of the step failed, and it starts over. `tries` counts the failed ones so far. Only the last try is followed by `step.finished`. */
+  z.object({ type: z.literal('step.retrying'), stepId: z.string(), tries: z.number(), reason: z.string() }),
   z.object({
     type: z.literal('step.finished'),
     stepId: z.string(),

@@ -99,7 +99,7 @@ Click a step to add it below the selected one, or drag it onto the canvas. Drag 
 | Actions | Command | Runs a shell command |
 | | TypeScript | Runs your code with Node 24 |
 | | Browser | Opens or reads a page, clicks, types, presses a key, or takes a picture |
-| | API request | Calls an API, with a query, headers, a body and up to 5 extra tries. Can take one value from a JSON answer |
+| | API request | Calls an API, with a query, headers and a body. Can take one value from a JSON answer |
 | | Connected tool | Calls a tool from one of your [connections](#connections-mcp) |
 | | File | Reads or writes a file, or saves it for you to download |
 | Flow | Condition | Goes one of two ways |
@@ -118,6 +118,16 @@ Steps run one at a time. If a step fails, the run stops, unless you do one of th
 
 - Drag from the yellow dot on its side to another step. The run goes there if the step fails, and `{{fetch.error}}` says why.
 - Turn on **Continue even if this fails**, for command, code, browser, API and connected tool steps.
+
+**Extra tries** let a step try again, up to 5 times, before any of that happens. Agent, handoff, command, TypeScript, browser, API request,
+connected tool and file steps have them, with a wait of 5 seconds in between unless you choose another. They are off by default, because every
+try does the whole step again: **a step that posts or sends something can do it twice**. In a file, they are `retries: 2` and `retryDelaySec: 30`.
+
+- An agent starts over with only its prompt, and hears again what you told it meanwhile. Every try counts towards the limits of the run, and
+  reaching a limit still ends the run.
+- What you or the bot's permissions refuse is not tried again. If a step needs your approval each time, so does every try.
+- An API request that worked is not sent again when the value to take from its answer is missing.
+- The waiting does not count towards the time limit. Continuing a run that ended gives the step all its tries again.
 
 **Switch** compares a value with its cases, ignoring capital letters, and goes the way of the one that matches. **anything else** is for
 all other values. In a file, the connection of a case is `when: "is billing"`, and the last one `when: other`.

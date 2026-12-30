@@ -31,26 +31,28 @@ export const STEP_GROUPS: { name: string; types: StepType[] }[] = [
   { name: 'Data', types: ['pick', 'memory'] },
 ]
 
+const ONE_TRY = { retries: 0, retryDelaySec: 5 }
+
 const BLANK: { [T in StepType]: Omit<Extract<Step, { type: T }>, 'id'> } = {
-  agent: { type: 'agent', prompt: '', fields: [] },
-  shell: { type: 'shell', command: '', allowFailure: false },
-  http: { type: 'http', method: 'GET', url: 'https://', headers: {}, query: {}, body: '', retries: 0, pick: '', allowFailure: false },
-  code: { type: 'code', code: '', allowFailure: false },
-  browser: { type: 'browser', action: 'open', url: 'https://', target: '', text: '', allowFailure: false },
-  mcp: { type: 'mcp', server: '', tool: '', input: {}, allowFailure: false },
+  agent: { type: 'agent', prompt: '', fields: [], ...ONE_TRY },
+  shell: { type: 'shell', command: '', ...ONE_TRY, allowFailure: false },
+  http: { type: 'http', method: 'GET', url: 'https://', headers: {}, query: {}, body: '', ...ONE_TRY, pick: '', allowFailure: false },
+  code: { type: 'code', code: '', ...ONE_TRY, allowFailure: false },
+  browser: { type: 'browser', action: 'open', url: 'https://', target: '', text: '', ...ONE_TRY, allowFailure: false },
+  mcp: { type: 'mcp', server: '', tool: '', input: {}, ...ONE_TRY, allowFailure: false },
   condition: { type: 'condition', if: '' },
   switch: { type: 'switch', value: '', cases: [] },
   stop: { type: 'stop', outcome: 'failed', message: '' },
   loop: { type: 'loop', until: '', maxTimes: 5 },
   each: { type: 'each', items: '', maxItems: 50 },
   approval: { type: 'approval', message: '' },
-  file: { type: 'file', action: 'write', path: '', content: '' },
+  file: { type: 'file', action: 'write', path: '', content: '', ...ONE_TRY },
   message: { type: 'message', text: '', notify: false },
   question: { type: 'question', question: '', choices: [] },
   memory: { type: 'memory', action: 'remember', key: '', value: '' },
   wait: { type: 'wait', minutes: 5 },
   pick: { type: 'pick', source: '', path: '' },
-  handoff: { type: 'handoff', bot: '', task: '', files: [] },
+  handoff: { type: 'handoff', bot: '', task: '', files: [], ...ONE_TRY },
 }
 
 type Point = { x: number; y: number }

@@ -6,6 +6,8 @@ export type Position = {
   step: Step
   /** True when this step began before a pause and has to be continued. */
   started: boolean
+  /** How many tries of this step have failed since it began. */
+  tries: number
   /** The run this step handed off to, once it has. */
   childRunId: string | null
   /** How often a loop step has already sent the workflow back. */
@@ -28,9 +30,14 @@ export function locate(workflow: Workflow, task: string, events: AuditEvent[], e
   let before = { stepId: '', results: new Map(results), repeats: 0 }
   let step = firstStep(workflow)
   let started = false
+  let tries = 0
   let childRunId: string | null = null
   for (const event of events) {
     if (event.type === 'step.started') started = true
+    else if (event.type === 'step.retrying') {
+      tries = event.tries
+      childRunId = null
+    }
     else if (event.type === 'handoff.started') childRunId = event.childRunId
     else if (event.type === 'step.finished') {
       const { stepId, port, values } = event
@@ -54,6 +61,7 @@ export function locate(workflow: Workflow, task: string, events: AuditEvent[], e
       }
       step = workflow.steps.find(({ id }) => id === next)
       started = false
+      tries = 0
       childRunId = null
     } else if (event.type === 'run.reopened') {
       const { stepId } = event
@@ -64,10 +72,11 @@ export function locate(workflow: Workflow, task: string, events: AuditEvent[], e
       }
       step = workflow.steps.find(({ id }) => id === stepId)
       started = false
+      tries = 0
       childRunId = null
     }
   }
-  return step ? { step, started, childRunId, repeats: repeats.get(step.id) ?? 0, done: results.get(step.id) ?? [], scope } : null
+  return step ? { step, started, tries, childRunId, repeats: repeats.get(step.id) ?? 0, done: results.get(step.id) ?? [], scope } : null
 }
 
 /** Where a run that ended has to go on: at the step that failed or was cut off, or at the one after the last that worked. */
@@ -84,10 +93,22 @@ export function endedAt(workflow: Workflow, task: string, events: AuditEvent[]):
   return locate(workflow, task, events)?.step.id ?? null
 }
 
-export type StepResult = { status: 'success' | 'error'; port: string; values: Record<string, string>; reason?: string }
+export type StepResult = {
+  status: 'success' | 'error'
+  port: string
+  values: Record<string, string>
+  /** Why it failed. */
+  reason?: string
+  /** The workflow goes on as if it had not failed. */
+  tolerated?: boolean
+  /** Trying again is wrong or of no use, such as after the user said no. */
+  final?: boolean
+}
 
 export const succeeded = (output: string, port = 'next'): StepResult => ({ status: 'success', port, values: { output } })
 export const failed = (reason: string): StepResult => ({ status: 'error', port: 'next', values: { output: reason }, reason })
+/** For what a rule or the user forbids, and what cannot work however often it is tried. */
+export const refused = (reason: string): StepResult => ({ ...failed(reason), final: true })
 
 /** Steps that only decide where to go next. */
 export function decide(step: Extract<Step, { type: 'condition' | 'switch' | 'loop' | 'each' }>, { scope, repeats, done }: Position, hasLimitPath = false): StepResult {
@@ -161,11 +182,9 @@ export function httpCommand(step: Extract<Step, { type: 'http' }>, text: (templa
   const headers = Object.entries(step.headers).map(([name, value]) => `--header ${quote(`${name}: ${oneLine(text(value))}`)}`)
   const parts = [
     'curl --silent --show-error --location --max-time 120 --proto =http,https',
-    ...(step.retries > 0 ? [`--retry ${step.retries} --retry-connrefused --retry-max-time 300`] : []),
     `--request ${step.method}`,
     ...headers,
     ...(step.body ? ['--data-binary @-'] : []),
-    // To a file, since curl cannot take back what a failed attempt already printed.
     '--output "$BODY" --write-out "%{http_code}"',
     `--url ${quote(url)}`,
   ]

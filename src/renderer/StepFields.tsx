@@ -76,6 +76,7 @@ export function StepFields({ step, workflow, secrets, servers, connections, botN
         }}
       >
         <Details {...{ step, servers, connections, botNames, providers, secrets, onChange }} />
+        {'retries' in step && <RetryFields step={step} onChange={onChange} />}
       </div>
       {step.type !== 'wait' && (
         <div className="stack-tight">
@@ -168,7 +169,6 @@ function Details({ step, servers, connections, botNames, providers, secrets, onC
           <Field label="Take from the answer" hint="A value in JSON, like items[0].name. Blank for the whole answer.">
             <input value={step.pick} onChange={(event) => onChange({ ...step, pick: event.target.value })} />
           </Field>
-          <NumberField label="Extra tries if the site is busy" value={step.retries} step={1} onChange={(retries) => onChange({ ...step, retries })} />
           <FailureField checked={step.allowFailure} onChange={(allowFailure) => onChange({ ...step, allowFailure })} />
         </>
       )
@@ -525,6 +525,19 @@ export function LinesField(props: { label: string; hint: string; lines: string[]
         }}
       />
     </Field>
+  )
+}
+
+function RetryFields({ step, onChange }: { step: Extract<Step, { retries: number }>; onChange: (step: Step) => void }) {
+  return (
+    <>
+      <NumberField label="Extra tries if it fails" value={step.retries} step={1} onChange={(retries) => onChange({ ...step, retries })} />
+      {step.retries > 0 && <NumberField label="Seconds between tries" value={step.retryDelaySec} step={1} onChange={(retryDelaySec) => onChange({ ...step, retryDelaySec })} />}
+      <p className="hint">
+        Up to 5. Every try does the whole step again, so one that posts or sends something can do it twice.
+        {step.type === 'agent' && ' The agent starts over with only its prompt, and every try counts towards the limits of the run.'} What you or the bot’s permissions refuse is not tried again.
+      </p>
+    </>
   )
 }
 

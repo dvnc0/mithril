@@ -208,12 +208,14 @@ test('code reaches only allowed sites, and never sees the secret', async () => {
   expect((await runCode(`return (await fetch('https://unlisted.dev/').then((r) => r.status, () => 'blocked'))`)).output).toMatch(/blocked|403/)
 })
 
-test('an API step escapes its query and tries again while the site is busy', async () => {
-  const step = Step.parse({ id: 'a', type: 'http', url: 'https://site.dev/busy', query: { q: '{{task}}' }, retries: 3 }) as Extract<Step, { type: 'http' }>
+test('an API step escapes its query, and sends one request for each try', async () => {
+  const step = Step.parse({ id: 'a', type: 'http', url: 'https://site.dev/busy', query: { q: '{{task}}' }, retries: 2 }) as Extract<Step, { type: 'http' }>
   const { command, stdin } = httpCommand(step, (text) => text.replace('{{task}}', 'a&b=c d'))
-  const { output } = await runtime.exec(box, command, { timeoutSec: 25, stdin })
-  expect(readHttpOutput(output)).toEqual({ output: '{"ok":true}', status: '200' })
-  expect(busy).toHaveLength(3)
+  const send = async () => readHttpOutput((await runtime.exec(box, command, { timeoutSec: 25, stdin })).output)
+  expect(await send()).toEqual({ output: 'try later', status: '503' })
+  expect(busy).toHaveLength(1)
+  await send()
+  expect(await send()).toEqual({ output: '{"ok":true}', status: '200' })
   expect(new URL(busy[0] ?? '', 'https://site.dev').searchParams.get('q')).toBe('a&b=c d')
 })
 

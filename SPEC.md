@@ -522,6 +522,13 @@ Known limits:
 - **Results of agents** are read from the log of the `give_result` call, not from the text of the answer.
 - **A tried step** runs as a workflow of one step, with examples as its scope. The stored settings leave out the unfinished workflow.
 
+- **Extra tries** (`retries`, `retryDelaySec`) are on every step that can go better a second time, so not on `pick` and `memory`. Each failed try but the last
+  logs `step.retrying` with the number of failed tries, between the `step.started` and `step.finished` of the step. So a run that waits for an approval in its
+  second try is still in its second try after a restart, and `step.finished` keeps meaning that the step is over. Continuing a run starts the count again.
+- **An agent that tries again starts over** instead of going on with its conversation, which may be what went wrong. The user's messages it had read
+  count as unread again. Its model calls stay in the log, so they count towards the limits.
+- **Refusals are never tried again**, whether by a rule or by the user, also when a command, code or request failed after a site or secret was refused to it.
+  Browser steps are the exception for sites, since most pages are refused some ads. A handoff is not repeated if the other run was stopped.
 - **Ways out that are not connected** keep the old meaning: without `limit` a loop that gives up goes to `done`, and without `denied` a refused
   approval ends the run. So workflows from before these existed run as they did.
 - **A choice is checked where it is decided,** in the main process, so the window, the CLI and answers from elsewhere follow the same rule.

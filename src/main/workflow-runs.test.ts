@@ -788,3 +788,166 @@ test('a question with choices takes only one of them', async () => {
   await until(run, 'completed')
   expect(finished(run)).toEqual(['ask:next:Blue'])
 })
+
+const retried = (run: Run) => store.runEvents(run.id).flatMap(({ event }) => (event.type === 'step.retrying' ? [`${event.stepId}:${event.tries}:${event.reason}`] : []))
+const twice = { retries: 2, retryDelaySec: 0 }
+
+test('a step tries again until it works, and only then is it finished', async () => {
+  let count = 0
+  respond = () => ({ exitCode: ++count < 3 ? 7 : 0, output: `try ${count}` })
+  const run = runs.start(save('W', [shell('a', 'x', twice), { id: 'end', type: 'message', text: '{{a.output}} {{a.exitCode}}' }], line('a', 'end')), '')
+  await until(run, 'completed')
+  expect(retried(run)).toEqual(['a:1:the command failed with exit code 7', 'a:2:the command failed with exit code 7'])
+  expect(finished(run)).toEqual(['a:next:try 3', 'end:next:try 3 0'])
+})
+
+test('a step gets one try unless asked, and fails, goes its error path or is tolerated only after the last', async () => {
+  respond = () => ({ exitCode: 1, output: 'no' })
+  const once = runs.start(save('Once', [shell('a')], []), '')
+  await until(once, 'failed')
+  expect(commands).toHaveLength(1)
+  const strict = runs.start(save('Strict', [shell('a', 'x', twice)], []), '')
+  await until(strict, 'failed')
+  expect(store.getRun(strict.id)?.reason).toBe('a: the command failed with exit code 1')
+  expect(commands).toHaveLength(4)
+  // Continuing gives it all its tries again.
+  runs.continueRun(strict.id)
+  await until(strict, 'failed')
+  await vi.waitFor(() => expect(commands).toHaveLength(7))
+  const caught = runs.start(save('Caught', [shell('a', 'x', twice), { id: 'tell', type: 'message', text: '{{a.error}}' }], [{ from: 'a', to: 'tell', when: 'error' }]), '')
+  await until(caught, 'completed')
+  expect(commands).toHaveLength(10)
+  expect(finished(caught)).toEqual(['a:error:no', 'tell:next:the command failed with exit code 1'])
+  const lenient = runs.start(save('Lenient', [shell('a', 'x', { ...twice, allowFailure: true })], []), '')
+  await until(lenient, 'completed')
+  expect(commands).toHaveLength(13)
+})
+
+test('code, browser, file, API and connected tool steps try again too', async () => {
+  connect()
+  let fail = true
+  respond = (command) => {
+    fail = !fail
+    if (command.includes('curl --silent')) return { exitCode: 0, output: `x\nmithril-status:${fail ? 200 : 503}` }
+    return { exitCode: fail ? 0 : 1, output: fail ? '{"ok":true,"text":"fine"}' : 'broken' }
+  }
+  const policy = { ...defaultBot().policy, 'network.newDomain': 'allow' as const, 'mcp.use': 'allow' as const }
+  const steps = [
+    { id: 'c', type: 'code', code: 'return 1', ...twice }, { id: 'b', type: 'browser', action: 'read', ...twice }, { id: 'f', type: 'file', action: 'write', path: 'a', ...twice },
+    { id: 'h', type: 'http', url: 'https://x.dev/', ...twice },
+  ]
+  const run = runs.start(save('W', steps, line('c', 'b', 'f', 'h'), { policy }), '')
+  await vi.waitFor(() => expect(store.getRun(run.id)).toMatchObject({ status: 'completed', reason: null }))
+  expect(retried(run).map((entry) => entry.slice(0, 3))).toEqual(['c:1', 'b:1', 'f:1', 'h:1'])
+  toolAnswer = ''
+  const call = vi.spyOn(toolCalls, 'push').mockImplementationOnce(() => {
+    throw new Error('Server is away')
+  })
+  const tool = runs.start(save('T', [{ ...CALL, ...twice }], [], { policy, connections: [{ server: 'tracker', tools: null }] }), '')
+  await vi.waitFor(() => expect(store.getRun(tool.id)).toMatchObject({ status: 'completed', reason: null }))
+  expect(retried(tool)).toEqual(['call:1:Server is away'])
+  expect(call).toHaveBeenCalledTimes(2)
+})
+
+test('what a rule or the user refuses is not tried again, but each try asks', async () => {
+  respond = () => ({ exitCode: 1, output: 'no' })
+  const denied = runs.start(save('D', [shell('a', 'x', twice)], [], { commands: { only: ['git'], never: [] } }), '')
+  await until(denied, 'failed')
+  expect(retried(denied)).toEqual([])
+  const run = runs.start(save('W', [shell('a', 'x', twice)], [], { policy: { ...defaultBot().policy, shell: 'ask' } }), '')
+  await until(run, 'waiting')
+  answer(true)
+  await vi.waitFor(() => expect(retried(run)).toHaveLength(1))
+  await until(run, 'waiting')
+  expect(commands).toHaveLength(1)
+  // The log says which try this is, also after a restart.
+  await runs.stopAll()
+  runs = manager()
+  runs.recover()
+  answer(true)
+  await vi.waitFor(() => expect(retried(run).map((entry) => entry.slice(0, 3))).toEqual(['a:1', 'a:2']))
+  await until(run, 'waiting')
+  answer(false)
+  await until(run, 'failed')
+  expect(commands).toHaveLength(2)
+  expect(store.getRun(run.id)?.reason).toContain('denied')
+  expect(retried(run)).toHaveLength(2)
+})
+
+test('a command that failed after a site was refused is not tried again', async () => {
+  const bot = save('W', [shell('a', 'x', twice)], [])
+  let current = ''
+  respond = () => {
+    store.append(current, { type: 'network.request', host: 'bad.dev', method: 'GET', path: '/', allowed: false, reason: 'no' })
+    return { exitCode: 1, output: 'no' }
+  }
+  const run = runs.start(bot, '')
+  current = run.id
+  await until(run, 'failed')
+  expect(commands).toHaveLength(1)
+  expect(retried(run)).toEqual([])
+})
+
+test('a request that worked is not sent again when its answer lacks the value', async () => {
+  respond = () => ({ exitCode: 0, output: '{}\nmithril-status:200' })
+  const policy = { ...defaultBot().policy, 'network.newDomain': 'allow' as const }
+  const run = runs.start(save('W', [{ id: 'a', type: 'http', method: 'POST', url: 'https://x.dev/', pick: 'id', ...twice }], [], { policy }), '')
+  await until(run, 'failed')
+  expect(commands).toHaveLength(1)
+})
+
+test('an agent that tries again starts over, hears the user again, and leaves nothing of the try before', async () => {
+  const bot = save('W', [{ id: 'think', type: 'agent', prompt: 'Go', fields: [{ name: 'price' }], ...twice }, { id: 'tell', type: 'message', text: '{{think.output}}[{{think.price}}]' }], line('think', 'tell'))
+  const run = runs.start(bot, '')
+  await vi.waitFor(() => expect(workers).toHaveLength(1))
+  runs.say(run.id, 'Hurry')
+  workers[0]?.emit({ type: 'gate', id: 1, request: { kind: 'model' } })
+  workers[0]?.emit({ type: 'audit', id: 2, event: { type: 'tool.call', toolUseId: 't', name: 'give_result', input: { price: 'old' } } })
+  workers[0]?.emit({ type: 'audit', id: 3, event: { type: 'tool.result', toolUseId: 't', name: 'give_result', status: 'success', output: 'Noted', durationMs: 1 } })
+  workers[0]?.emit({ type: 'audit', id: 4, event: { type: 'model.result', text: 'half', stopReason: 'endTurn', usage: { inputTokens: 1, outputTokens: 1, totalTokens: 100 }, durationMs: 1, error: null } })
+  workers[0]?.emit({ type: 'done', status: 'failed', reason: 'No answer' })
+  await vi.waitFor(() => expect(workers).toHaveLength(2))
+  const { limits } = bot.config
+  expect(workers[1]?.sent[0]).toMatchObject({ type: 'start', task: 'Go', resume: null, earlier: null, limits: { maxTurns: limits.maxTurns - 1, maxTokens: limits.maxTokens - 100 } })
+  workers[1]?.emit({ type: 'gate', id: 1, request: { kind: 'model' } })
+  expect(workers[1]?.sent.at(-1)).toMatchObject({ verdict: { messages: ['Hurry'] } })
+  agentReplies('Done')
+  await until(run, 'completed')
+  expect(retried(run)).toEqual(['think:1:No answer'])
+  expect(finished(run).at(-1)).toBe('tell:next:Done[]')
+
+  const limited = runs.start(bot, '')
+  await vi.waitFor(() => expect(workers).toHaveLength(3))
+  workers[2]?.emit({ type: 'done', status: 'limit', reason: 'Reached the step limit' })
+  await until(limited, 'limit')
+  expect(retried(limited)).toEqual([])
+})
+
+test('a handoff tries again with a new run, unless the user stopped the other bot', async () => {
+  store.saveBot(undefined, { ...defaultBot(providerId), name: 'Helper', model: { providerId, modelId: 'm' } })
+  const bot = save('W', [{ id: 'go', type: 'handoff', bot: 'Helper', task: 'x', ...twice }], [])
+  const run = runs.start(bot, '')
+  await vi.waitFor(() => expect(workers).toHaveLength(1))
+  workers[0]?.emit({ type: 'done', status: 'failed', reason: 'No answer' })
+  await vi.waitFor(() => expect(workers).toHaveLength(2))
+  await until(run, 'waiting')
+  const child = store.openChildren(run.id)[0]
+  await runs.stop(child?.id ?? '')
+  await until(run, 'failed')
+  expect(retried(run)).toHaveLength(1)
+  expect(workers).toHaveLength(2)
+})
+
+test('the wait between tries is kept, and stopping the run ends it', async () => {
+  respond = () => ({ exitCode: 1, output: 'no' })
+  const run = runs.start(save('W', [shell('a', 'x', { retries: 1, retryDelaySec: 3600 })], []), '')
+  await vi.waitFor(() => expect(retried(run)).toHaveLength(1))
+  await new Promise((resolve) => setTimeout(resolve, 30))
+  expect(commands).toHaveLength(1)
+  await runs.stop(run.id)
+  expect(statusOf(run)).toBe('stopped')
+  expect(commands).toHaveLength(1)
+  const soon = runs.start(save('S', [shell('a', 'x', { retries: 1, retryDelaySec: 1 })], []), '')
+  await vi.waitFor(() => expect(statusOf(soon)).toBe('failed'), 3000)
+  expect(commands).toHaveLength(3)
+})
