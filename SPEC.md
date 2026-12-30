@@ -425,6 +425,10 @@ Known limits:
   so it can arrive twice. After that, a desktop notification says so, once until a message gets through.
 - Requests of one run are gathered for three seconds. Failures that will be tried again, handed-off runs, and runs the user
   stopped are not reported.
+- **Kinds:** `needs`, `failed`, `finished`, `message` and `idea`, each chosen in the settings. `idea` is told once for each
+  `idea.proposed` that a vote publishes, so not again for later votes or after a restart, and again after a reopened idea is
+  proposed anew. Saving a bot with fewer votes needed is the user's own doing and is not told. It carries no code: ideas are
+  decided in Mithril, the CLI or MCP only.
 
 ### Answers from elsewhere
 

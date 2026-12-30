@@ -235,6 +235,7 @@ The run that suggests an idea is the first vote.
 
 - Nothing changes by itself: you decide, on the bot's **Improvements** tab. The Overview page lists the proposed ideas of all bots, and leads to them.
   Each idea shows the whole change, what it would change in the settings, any access it adds, and the runs that voted for it.
+- To get a message when an idea is proposed, choose **A bot suggests an improvement** under [Messages away from your computer](#messages-away-from-your-computer).
 - From the command line, use `mithril idea list`, `idea accept`, `idea deny` and `idea reopen`, or ask an assistant.
 - **Accept** makes the change to the bot's settings as they are now, so what you changed since the idea came up stays. It saves a new
   version, marked "from an idea" in the History tab, so restoring the version before it undoes the change. Runs that already started
@@ -442,13 +443,19 @@ bots' computers do not.
 
 ## Messages away from your computer
 
-Mithril can tell you when a bot needs an answer, or a run fails or finishes. Set this up for each workspace, on its page:
+Mithril can tell you when a bot needs an answer, a run fails or finishes, or a bot suggests an improvement. Set this up for each
+workspace, on its page:
 
 - **A connection:** pick one of its tools, such as Slack's "send message", and fill in the channel and the text.
 - **A web request:** for ntfy, Discord, a Slack webhook or your own service. For ntfy, the address of your topic is enough.
 
 `{{message}}` stands for the text. **Send a test** checks that it arrives. If part of the address is private, save that part on
 the Secrets page and write `{{secrets.NAME}}` in its place.
+
+**A bot suggests an improvement** is off until you choose it. You get one message when an idea gets enough votes, with the bot,
+the title, why it would help and the number of votes. More votes do not send another, but an idea you reopened sends a new one
+when it is proposed again. Lowering the number of votes yourself sends none. Decide in Mithril or with `mithril idea`: these
+messages have no code, so they cannot be answered from there.
 
 The messages hold what bots ask for, their answers and their errors, so send them somewhere only you can read. Mithril has to
 be running to send them.

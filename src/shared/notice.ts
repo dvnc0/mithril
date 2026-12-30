@@ -5,7 +5,7 @@ import { fill, templateReferences } from './expression.ts'
 import { ServerName } from './mcp.ts'
 import type { ApprovalSubject } from './policy.ts'
 
-export const NoticeKind = z.enum(['needs', 'failed', 'finished', 'message'])
+export const NoticeKind = z.enum(['needs', 'failed', 'finished', 'message', 'idea'])
 export type NoticeKind = z.infer<typeof NoticeKind>
 
 export const NOTICE_KINDS: Record<NoticeKind, string> = {
@@ -13,6 +13,7 @@ export const NOTICE_KINDS: Record<NoticeKind, string> = {
   failed: 'A run fails, reaches a limit, or is missed',
   finished: 'A run finishes',
   message: 'A Message step asks to notify me',
+  idea: 'A bot suggests an improvement',
 }
 
 /** What a template can refer to, besides `secrets.NAME` in a web request. */
@@ -119,6 +120,15 @@ export function makeNotice(bot: string, workspace: string, title: string, detail
 
 export const ASKS: Record<ApprovalSubject['kind'], string> = { tool: 'Wants to run: ', network: 'Wants ', secret: 'Wants permission for ', step: '', question: '' }
 export const describeAsks = (subjects: ApprovalSubject[]) => subjects.map((subject) => `${ASKS[subject.kind]}${describeSubject(subject)}`).join('\n')
+
+/** An idea that reached its votes. It is decided in Mithril only, so the text says that and carries no code. */
+export function ideaNotice(botName: string, title: string, why: string, votes: number): { title: string; details: string } {
+  const voted = votes === 1 ? '1 run voted for it' : `${votes} runs voted for it`
+  return {
+    title: `${botName} suggests an improvement: ${title}`,
+    details: `${why}\n\n${voted}. Accept or deny it in Mithril, or with the mithril command. This message cannot be answered.`,
+  }
+}
 
 /** What an ended run is worth telling about, if anything. The user knows about runs they stopped. */
 export function endOf(run: Run): { kind: NoticeKind; title: string } | null {

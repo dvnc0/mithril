@@ -1,6 +1,6 @@
 import { errorMessage } from '../shared/errors.ts'
 import type { AuditRecord, RunUpdate } from '../shared/events.ts'
-import { endOf, makeNotice, NoticeSettings, type Notice, type NoticeKind, type NoticeVia } from '../shared/notice.ts'
+import { endOf, ideaNotice, makeNotice, NoticeSettings, type Notice, type NoticeKind, type NoticeVia } from '../shared/notice.ts'
 import { answerOf, isOver } from '../shared/report.ts'
 import type { Approval } from '../shared/policy.ts'
 import { targetOf, type Reach } from './reach.ts'
@@ -60,6 +60,7 @@ export class Notices {
   /** Call with every change to a run or approval. */
   update(update: RunUpdate): void {
     if (update.type === 'approval' && update.approval.status === 'pending') return this.gather(update.approval.runId)
+    if (update.type === 'record' && update.record.event.type === 'idea.proposed') return this.proposed(update.record.runId, update.record.event)
     if (update.type !== 'run' || !isOver(update.run)) return
     const { run } = update
     const end = endOf(run)
@@ -68,6 +69,20 @@ export class Notices {
     const events = this.deps.store.runEvents(run.id).map(({ event }) => event)
     if (events.some((event) => event.type === 'run.started' && (event.trigger === 'computer' || event.trial !== null))) return
     this.tell(run.botId, run.id, end.kind, end.title, end.kind === 'finished' ? answerOf(events) : (run.reason ?? ''))
+  }
+
+  /** Once for each time an idea becomes proposed, which only the vote that reaches the number does. */
+  private proposed(runId: string | null, { ideaId, botId, title, votes }: { ideaId: string; botId: string; title: string; votes: number }): void {
+    try {
+      const bot = this.deps.store.getBot(botId)
+      if (!bot) return
+      const { why } = this.deps.store.getIdea(ideaId) ?? { why: '' }
+      const notice = ideaNotice(bot.config.name, title, why, votes)
+      this.tell(botId, runId, 'idea', notice.title, notice.details)
+    } catch (error) {
+      // The vote is saved already, so a message that cannot be written must not fail the run's tool call.
+      this.deps.onProblem('Could not send you a message about an idea', errorMessage(error))
+    }
   }
 
   tell(botId: string, runId: string | null, kind: NoticeKind, title: string, details: string): void {
