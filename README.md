@@ -127,7 +127,9 @@ try does the whole step again: **a step that posts or sends something can do it 
   reaching a limit still ends the run.
 - What you or the bot's permissions refuse is not tried again, also when a bot you handed work to was refused something and failed for it.
   If a step needs your approval each time, so does every try.
-- Any other failure is tried again, also an API answer like 400 or 404.
+- An agent that fails is not tried again if you said no to anything during that try, or if a rule kept it from using a tool. Sites that a
+  rule blocks do not count, since an agent can often do without them. Neither do blocked parts of a web page that is open.
+- Any other failure is tried again, also an API answer like 400 or 404, or a handoff that was cut off because Mithril was closed.
 - An API request that worked is not sent again when the value to take from its answer is missing.
 - The waiting does not count towards the time limit. Continuing a run that ended gives the step all its tries again.
 

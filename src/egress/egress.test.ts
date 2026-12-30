@@ -175,11 +175,13 @@ test('a public name that resolves to a private address is refused, even alongsid
 describe('network policy', () => {
   test('browser traffic is marked, so pages do not cause a flood of questions', async () => {
     const quiet: boolean[] = []
+    const logged: boolean[] = []
     const env = await setup({
       network: (_host, isQuiet) => {
         quiet.push(isQuiet)
         return { allow: false, reason: 'no' }
       },
+      logRequest: (_request, _verdict, isQuiet) => void logged.push(isQuiet),
     })
     const browser = { ...env, socketPath: env.socketPath.replace('egress.sock', 'browser.sock') }
     await https(env, OTHER)
@@ -188,6 +190,7 @@ describe('network policy', () => {
     await https(browser, API)
     await plainHttp(browser.socketPath, `http://${OTHER}/`)
     expect(quiet.slice(1).every(Boolean)).toBe(true)
+    expect(logged).toEqual([false, true, true, true])
     expect(env.dialed).toEqual([])
   })
 

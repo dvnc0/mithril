@@ -531,8 +531,12 @@ Known limits:
 - **An agent that tries again starts over** instead of going on with its conversation, which may be what went wrong. The user's messages it had read
   count as unread again. Its model calls stay in the log, so they count towards the limits.
 - **Refusals are never tried again**, whether by a rule or by the user, also when a command, code or request failed after a site or secret was refused to it.
-  Browser steps are the exception for sites, since most pages are refused some ads. A handoff is not repeated if the other run was stopped,
-  or if a refusal ended it. In that case the `step.finished` that ended the other run has `final`, and so has that of the handoff if it ends its run too, so
+  Requests of the browser are the exception, since most pages are refused some ads, also while a later step runs. They have `fromBrowser` in the log.
+- **An agent that fails** counts as refused if, during that try, the user said no to anything (or did not answer in time) or a rule refused one of its tool calls, which
+  then has `refused` in the log. It may have failed for another reason, but a new try knows nothing of the refusal and could ask for the same again.
+  Sites and secrets that a rule refuses without asking do not count, as an agent can go on without them and nobody would be asked again.
+- **A handoff is not repeated** if the user stopped the other run, or if a refusal ended it or came in the step it was at. Closing Mithril also stops a run, but is not a refusal.
+  If a refusal ended a step and its run, the `step.finished` that ended the other run has `final`, and so has that of the handoff if it ends its run too, so
   this holds through several handoffs.
 - **Ways out that are not connected** keep the old meaning: without `limit` a loop that gives up goes to `done`, and without `denied` a refused
   approval ends the run. So workflows from before these existed run as they did.

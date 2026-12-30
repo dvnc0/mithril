@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, expect, test, vi } from 'vitest'
-import type { EgressProxy } from '../egress/proxy.ts'
+import type { EgressPolicy, EgressProxy } from '../egress/proxy.ts'
 import type { SandboxRuntime } from '../sandbox/runtime.ts'
 import { BotConfig, defaultBot, trialConfig, type Bot } from '../shared/bot.ts'
 import type { Run } from '../shared/events.ts'
@@ -32,6 +32,8 @@ let providerId: string
 let manager: () => RunManager
 let toolCalls: { tool: string; input: unknown }[]
 let toolAnswer: string
+let egress: EgressPolicy
+let reset: (home: string) => Promise<void>
 
 beforeEach(() => {
   dir = mkdtempSync(join(tmpdir(), 'mithril-flow-'))
@@ -44,6 +46,7 @@ beforeEach(() => {
   cleared = []
   toolCalls = []
   toolAnswer = 'done'
+  reset = async (home) => void cleared.push(home)
   respond = () => ({ exitCode: 0, output: 'ok' })
   const sandbox: SandboxRuntime = {
     image: 'img',
@@ -67,7 +70,7 @@ beforeEach(() => {
     openDesktop: () => {
       throw new Error('not used')
     },
-    resetWorkspace: async (home) => void cleared.push(home),
+    resetWorkspace: (home) => reset(home),
     removeOrphans: async () => {},
     computers: async () => [],
     diskUse: async (ids) => new Map(ids.map((id) => [id, 5e9])),
@@ -85,7 +88,10 @@ beforeEach(() => {
       },
       apiKeyFor: async (id) => (id === providerId ? null : 'sk-second-provider'),
       secretsFor: async (names) => names.map((name) => ({ name, hosts: ['api.dev'], value: 'canary-value-1' })),
-      startEgress: async () => ({ close: async () => {} }) as EgressProxy,
+      startEgress: async ({ policy }) => {
+        egress = policy
+        return { close: async () => {} } as EgressProxy
+      },
       egressRoot: '/nowhere',
       publish: () => {},
       mcp: {
@@ -888,6 +894,17 @@ test('a command that failed after a site was refused is not tried again', async 
   expect(retried(run)).toEqual([])
 })
 
+test('what an open page is refused does not keep a later step from trying again', async () => {
+  respond = () => {
+    egress.logRequest({ host: 'ads.dev', method: 'GET', path: '/' }, { allow: false, reason: 'no' }, true)
+    return { exitCode: commands.length < 3 ? 1 : 0, output: 'x' }
+  }
+  const run = runs.start(save('W', [shell('a', 'x', twice)], []), '')
+  await until(run, 'completed')
+  expect(retried(run)).toHaveLength(2)
+  expect(store.runEvents(run.id).map(({ event }) => event)).toContainEqual(expect.objectContaining({ type: 'network.request', host: 'ads.dev', fromBrowser: true }))
+})
+
 test('a request that worked is not sent again when its answer lacks the value', async () => {
   respond = () => ({ exitCode: 0, output: '{}\nmithril-status:200' })
   const policy = { ...defaultBot().policy, 'network.newDomain': 'allow' as const }
@@ -958,6 +975,102 @@ test('a handoff is not tried again when the user or a rule refused the other wor
   expect(runsOf(ruled)).toHaveLength(1)
   expect(retried(other)).toEqual([])
   expect(commands).toEqual([])
+})
+
+/** What the worker of an agent does when it calls a tool. */
+const callsTool = (worker: FakeWorker | undefined, toolUseId: string, name: string, input: object) => {
+  worker?.emit({ type: 'gate', id: 1, request: { kind: 'tool', toolUseId, name, input } })
+  const verdict = worker?.sent.at(-1)
+  if (verdict?.type === 'verdict' && verdict.verdict.verdict === 'pause') worker?.emit({ type: 'paused', state: { snapshot: {}, interruptIds: ['i'] } })
+  else worker?.emit({ type: 'audit', id: 2, event: { type: 'tool.call', toolUseId, name, input } })
+}
+const gaveUp = { type: 'done', status: 'failed', reason: 'No results' }
+const refusedCalls = (run: Run) => store.runEvents(run.id).flatMap(({ event }) => (event.type === 'tool.call' && event.refused ? [event.name] : []))
+
+test('an agent step that fails after the user said no is not tried again, and neither is its handoff', async () => {
+  const think = { id: 'think', type: 'agent', prompt: 'Go', fields: [{ name: 'price' }], ...twice }
+  // Also without tries of its own, the bot that handed the work over has to hear of it.
+  for (const step of [think, { ...think, retries: 0 }]) {
+    workers = []
+    const helper = save(`Helper ${step.retries}`, [step], [], asks)
+    const run = runs.start(save(`W ${step.retries}`, [handTo(helper.config.name)], []), '')
+    await vi.waitFor(() => expect(workers).toHaveLength(1))
+    callsTool(workers[0], 't', 'shell', { command: 'rm x' })
+    await vi.waitFor(() => expect(store.pendingApprovals()).toHaveLength(1))
+    answer(false)
+    await vi.waitFor(() => expect(workers).toHaveLength(2))
+    callsTool(workers[1], 't', 'shell', { command: 'rm x' })
+    workers[1]?.emit(gaveUp)
+    await until(run, 'failed')
+    const [child] = runsOf(helper)
+    if (!child) throw new Error('unreachable')
+    expect(runsOf(helper)).toHaveLength(1)
+    expect(refusedCalls(child)).toEqual(['shell'])
+    expect([retried(run), retried(child)]).toEqual([[], []])
+    expect(store.runEvents(child.id).map(({ event }) => event)).toContainEqual(expect.objectContaining({ type: 'step.finished', stepId: 'think', final: true }))
+  }
+})
+
+test('an agent step that fails after a rule refused a tool is not tried again, but a blocked site, a mistake or an earlier refusal does not count', async () => {
+  const agent = (id: string) => ({ id, type: 'agent', prompt: 'Go', ...twice })
+  const bot = save('W', [agent('a'), agent('b')], line('a', 'b'), { commands: { only: ['git'], never: [] }, policy: { ...defaultBot().policy, 'network.newDomain': 'deny' } })
+  const run = runs.start(bot, '')
+  await vi.waitFor(() => expect(workers).toHaveLength(1))
+  callsTool(workers[0], 't', 'shell', { command: 'curl x' })
+  agentReplies('Did without')
+  await vi.waitFor(() => expect(workers).toHaveLength(2))
+  callsTool(workers[1], 't', 'browser', { action: 'open', url: 'nonsense' })
+  callsTool(workers[1], 'u', 'browser', { action: 'open', url: 'https://blocked.dev' })
+  workers[1]?.emit(gaveUp)
+  await vi.waitFor(() => expect(workers).toHaveLength(3))
+  expect(retried(run)).toEqual(['b:1:No results'])
+  callsTool(workers[2], 't', 'shell', { command: 'curl x' })
+  workers[2]?.emit(gaveUp)
+  await until(run, 'failed')
+  expect(retried(run)).toHaveLength(1)
+  expect(refusedCalls(run)).toEqual(['shell', 'shell'])
+})
+
+test('a handoff to an agent that failed after a refusal is not tried again', async () => {
+  const helper = store.saveBot(undefined, { ...defaultBot(providerId), name: 'Helper', model: { providerId, modelId: 'm' }, commands: { only: ['git'], never: [] } })
+  const run = runs.start(save('W', [handTo('Helper')], []), '')
+  await vi.waitFor(() => expect(workers).toHaveLength(1))
+  callsTool(workers[0], 't', 'shell', { command: 'curl x' })
+  workers[0]?.emit(gaveUp)
+  await until(run, 'failed')
+  expect(runsOf(helper)).toHaveLength(1)
+  expect(retried(run)).toEqual([])
+})
+
+test('a handoff that was cut off by closing the app is tried again', async () => {
+  const helper = store.saveBot(undefined, { ...defaultBot(providerId), name: 'Helper', model: { providerId, modelId: 'm' } })
+  const run = runs.start(save('W', [handTo('Helper')], []), '')
+  await vi.waitFor(() => expect(workers).toHaveLength(1))
+  await until(run, 'waiting')
+  await runs.stopAll()
+  expect(runsOf(helper).map(({ status }) => status)).toEqual(['stopped'])
+  runs = manager()
+  runs.recover()
+  runs.resumeWaiting()
+  await vi.waitFor(() => expect(workers).toHaveLength(2))
+  expect(retried(run)).toEqual(['go:1:Helper did not finish (stopped: Mithril was closed)'])
+  agentReplies('Done')
+  await until(run, 'completed')
+})
+
+test('in a test, a handoff that tries again waits until the computer of the try before is deleted', async () => {
+  const helper = save('Helper', [shell('a')], [])
+  const bot = save('W', [handTo('Helper', { ...twice, files: ['f.txt'] })], [], { tests: [BotTest.parse({ name: 'T', task: 'x' })] })
+  let release = () => {}
+  reset = (home) => (home.endsWith(helper.id) && cleared.push(home) === 1 ? new Promise((resolve) => (release = resolve)) : Promise.resolve())
+  respond = () => ({ exitCode: commands.length === 1 ? 1 : 0, output: 'x' })
+  const run = runs.start(bot, 'x', { test: 'T' })
+  await vi.waitFor(() => expect(retried(run)).toHaveLength(1))
+  await new Promise((resolve) => setTimeout(resolve, 30))
+  expect(uploads).toHaveLength(1)
+  release()
+  await until(run, 'completed')
+  expect(uploads).toHaveLength(2)
 })
 
 test('a refusal is passed on through several handoffs, and still goes the error path', async () => {

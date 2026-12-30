@@ -142,14 +142,14 @@ export class Gatekeeper {
   private browserPage(input: unknown): GateVerdict | null {
     if (field(input, 'action') !== 'open') return null
     const url = URL.parse(String(field(input, 'url')))
-    if (!url) return { verdict: 'deny', reason: 'Give a full address, like https://example.com' }
+    if (!url) return { verdict: 'deny', reason: 'Give a full address, like https://example.com', isMinor: true }
     if (url.protocol === 'file:') return this.reading(decodePath(url.pathname))
     if (['localhost', '127.0.0.1'].includes(url.hostname)) return null
     const host = normalizeHost(url.hostname)
-    if (!host || !['http:', 'https:'].includes(url.protocol)) return { verdict: 'deny', reason: 'Only http and https pages on public sites can be opened.' }
+    if (!host || !['http:', 'https:'].includes(url.protocol)) return { verdict: 'deny', reason: 'Only http and https pages on public sites can be opened.', isMinor: true }
     const verdict = this.network(host)
     if (verdict.allow) return null
-    return this.isPending(host) ? { verdict: 'pause' } : { verdict: 'deny', reason: `Not opened: ${verdict.reason}.` }
+    return this.isPending(host) ? { verdict: 'pause' } : { verdict: 'deny', reason: `Not opened: ${verdict.reason}.`, isMinor: true }
   }
 
   private requestSites(input: unknown): GateVerdict {

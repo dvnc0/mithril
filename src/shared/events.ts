@@ -37,7 +37,11 @@ export const WorkerEvent = z.discriminatedUnion('type', [
     /** A summary is for the bot itself and never its answer. */
     purpose: z.enum(['work', 'summary']).default('work'),
   }),
-  z.object({ type: z.literal('tool.call'), toolUseId: z.string(), name: z.string(), input: z.unknown() }),
+  z.object({
+    type: z.literal('tool.call'), toolUseId: z.string(), name: z.string(), input: z.unknown(),
+    /** Set when a rule or the user said no, so the tool did not run. */
+    refused: z.literal(true).optional(),
+  }),
   z.object({
     type: z.literal('tool.result'),
     toolUseId: z.string(),
@@ -91,6 +95,8 @@ export const AuditEvent = z.discriminatedUnion('type', [
     path: z.string().nullable(),
     allowed: z.boolean(),
     reason: z.string().nullable(),
+    /** Set for what the browser asked for, which can be part of any page that is open. */
+    fromBrowser: z.literal(true).optional(),
   }),
   z.object({ type: z.literal('secret.used'), name: z.string(), host: z.string() }),
   z.object({ type: z.literal('artifact.saved'), name: z.string(), path: z.string(), hash: z.string(), size: z.number() }),

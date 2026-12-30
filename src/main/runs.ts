@@ -89,6 +89,8 @@ type ActiveRun = {
   /** While the user is using the bot's computer, the bot's next step waits here. */
   userControl: boolean
   heldSteps: (() => void)[]
+  /** Ids of the agent's tool calls that were refused and are not logged yet. */
+  refusals: Set<string>
   /** Ends a wait step early. */
   wake: (() => void) | null
   /** The user opened the computer for themselves, so there is no agent or workflow. */
@@ -126,6 +128,8 @@ export class RunManager {
   private closing = false
   /** Computers of tests that are over. They can be deleted once no container uses them. */
   private readonly leftovers = new Set<string>()
+  /** Computers of tests that are being deleted. */
+  private readonly clearing = new Map<string, Promise<void>>()
   private containersGone = true
 
   constructor(private readonly deps: Deps) {}
@@ -458,7 +462,7 @@ export class RunManager {
   private activate(run: Run, config: BotConfig, activeMs: number, newComputer: boolean, trial: Trial | null = null): ActiveRun {
     const active: ActiveRun = {
       run, config, phase: 'starting', hidden: [], apiKeys: new Map(), secrets: [], placeholders: new Map(), egress: null, container: null, worker: null,
-      timer: null, runningSince: null, activeMs, notes: new Set(), blocked: new Map(), userControl: false, heldSteps: [], wake: null, isVisit: false, sessions: new Map(), judging: false, newComputer, stopping: null, finished: null, preparing: new AbortController(), ending: false, onConversation: null, trial,
+      timer: null, runningSince: null, activeMs, notes: new Set(), blocked: new Map(), userControl: false, heldSteps: [], refusals: new Set(), wake: null, isVisit: false, sessions: new Map(), judging: false, newComputer, stopping: null, finished: null, preparing: new AbortController(), ending: false, onConversation: null, trial,
       gatekeeper: this.gatekeeperFor(run, config, []),
     }
     this.active.set(run.id, active)
@@ -684,7 +688,7 @@ export class RunManager {
         const done = await this.execStep(active, container, 'browser', input, work)
         if (done === 'later') return done
         if (done.exitCode === 0) return succeeded(done.output)
-        // Pages are often refused their ads, which says nothing about why this failed.
+        // Not final after a refused site: pages are often refused their ads, which says nothing about why this failed.
         return { ...failed(done.output.trim().slice(0, 500)), tolerated: step.allowFailure }
       }
       case 'file': {
@@ -750,7 +754,7 @@ export class RunManager {
   /** Runs a step's command in the container, logged like an agent's tool call. */
   private async execStep(
     active: ActiveRun, container: string, name: string, input: object, { command, stdin }: ContainerCommand,
-  ): Promise<{ output: string; exitCode: number; /** Whether something it tried to reach was refused. */ wasRefused: boolean } | 'later'> {
+  ): Promise<{ output: string; exitCode: number; /** Whether something it tried to reach was refused, apart from what an open page wanted. */ wasRefused: boolean } | 'later'> {
     const started = Date.now()
     const toolUseId = `step-${randomUUID()}`
     this.record(active, redactDeep({ type: 'tool.call', toolUseId, name, input } as const, active.hidden))
@@ -771,7 +775,7 @@ export class RunManager {
     if (active.gatekeeper.hasPending()) return this.pauseStep(active)
     const events = this.deps.store.runEvents(active.run.id).map(({ event }) => event)
     const during = events.slice(events.findLastIndex((event) => event.type === 'tool.call' && event.toolUseId === toolUseId))
-    return { output: clean, exitCode: code, wasRefused: during.some((event) => event.type === 'network.request' && !event.allowed) }
+    return { output: clean, exitCode: code, wasRefused: during.some((event) => event.type === 'network.request' && !event.allowed && !event.fromBrowser) }
   }
 
   private pauseStep(active: ActiveRun): 'later' {
@@ -788,6 +792,8 @@ export class RunManager {
     const copied: string[] = []
     const home = this.homeOf(active.run, bot.id)
     try {
+      // An earlier try in a test had the same computer.
+      await this.clearing.get(home)
       await this.whileIdle(bot.id, async () => {
         for (const path of files) {
           const data = await sandbox.readFile(container, path, MAX_ARTIFACT_BYTES)
@@ -812,8 +818,11 @@ export class RunManager {
     const events = this.deps.store.runEvents(childRunId).map(({ event }) => event)
     if (child?.status === 'completed') return succeeded(answerOf(events))
     const reason = `${child?.botName ?? 'The other bot'} did not finish (${[child?.status, child?.reason].filter(Boolean).join(': ')})`
-    // Stopped means that the user stopped it or said no at an approval or question. Other refusals fail the step, which then says so.
-    const wasRefused = child?.status === 'stopped' || events.some((event) => event.type === 'step.finished' && event.final)
+    // Stopped means that the user stopped it or said no at an approval or question, unless Mithril was closed.
+    const stop = events.findLast((event) => event.type === 'run.stop_requested')
+    const wasStopped = child?.status === 'stopped' && stop?.by !== 'app exit'
+    // A step that a refusal ended says so. An agent without steps, or a step that was cut off, does not.
+    const wasRefused = wasStopped || wasRefusedIn(latestTry(events)) || events.some((event) => event.type === 'step.finished' && event.final)
     return wasRefused ? refused(reason) : failed(reason)
   }
 
@@ -968,8 +977,12 @@ export class RunManager {
       const work = this.deps.sandbox
         .resetWorkspace(home)
         .catch((error: unknown) => console.error('Could not delete the computer of a test:', errorMessage(error)))
-        .finally(() => this.launches.delete(work))
+        .finally(() => {
+          this.launches.delete(work)
+          if (this.clearing.get(home) === work) this.clearing.delete(home)
+        })
       this.launches.add(work)
+      this.clearing.set(home, work)
     }
   }
 
@@ -1022,11 +1035,11 @@ export class RunManager {
     return {
       network: (host, quiet) => active.gatekeeper.network(host, quiet),
       secret: (name, host) => active.gatekeeper.secret(name, host),
-      logRequest: ({ host, method, path }, verdict) =>
+      logRequest: ({ host, method, path }, verdict, quiet) =>
         guarded(() => {
           if (!verdict.allow && active.blocked.size < MAX_BLOCKED) active.blocked.set(host, verdict.reason)
           const reason = verdict.allow ? null : verdict.reason
-          this.record(active, { type: 'network.request', host, method, path, allowed: verdict.allow, reason })
+          this.record(active, { type: 'network.request', host, method, path, allowed: verdict.allow, reason, ...(quiet && { fromBrowser: true }) })
         }),
       logSecret: (name, host) => guarded(() => this.record(active, { type: 'secret.used', name, host })),
     }
@@ -1088,6 +1101,7 @@ export class RunManager {
 
   private answerGate(active: ActiveRun, request: Extract<FromWorker, { type: 'gate' }>['request']): GateVerdict {
     const verdict = active.gatekeeper.gate(redactDeep(request, active.hidden))
+    if (request.kind === 'tool' && verdict.verdict === 'deny' && !verdict.isMinor) active.refusals.add(request.toolUseId)
     if (request.kind === 'tool' || verdict.verdict !== 'proceed' || active.judging) return verdict
     const messages = this.newMessages(active)
     active.ending = request.kind === 'end' && messages.length === 0
@@ -1224,9 +1238,10 @@ export class RunManager {
     return costs.length > 0 ? Math.max(...costs) : null
   }
 
-  /** Fills in what only the main process knows: the cost, the stored screenshot, and notes for the model. */
+  /** Fills in what only the main process knows: the cost, whether a call was refused, the stored screenshot, and notes for the model. */
   private complete(active: ActiveRun, event: WorkerEvent, image: string | undefined): WorkerEvent {
     if (event.type === 'model.result') return { ...event, costUsd: event.usage && this.priceOf(active, event.modelId, event.usage) }
+    if (event.type === 'tool.call') return active.refusals.delete(event.toolUseId) ? { ...event, refused: true } : event
     if (event.type !== 'tool.result') return event
     const reasons = Map.groupBy(active.blocked, ([, reason]) => reason)
     const blocked = [...reasons].map(([reason, sites]) => `Blocked ${sites.map(([host]) => host).join(', ')}: ${reason}`)
@@ -1266,11 +1281,12 @@ export class RunManager {
     return started.stepId
   }
 
-  /** In a workflow, the step can have tries left or a way out. Otherwise the run ends. */
+  /** In a workflow, the step can have tries left or a way out, or a refusal to log. Otherwise the run ends. */
   private agentFailed(active: ActiveRun, worker: WorkerHandle, reason: string | null): void {
     if (workflowFor(active.config, active.trial) && !active.judging) {
       const position = this.positionOf(active.run)
-      if (position && (hasTriesLeft(position) || this.hasPath(active, position.step.id, 'error'))) return this.finishAgentStep(active, worker, reason ?? 'the agent failed')
+      const wasRefused = wasRefusedIn(latestTry(this.deps.store.runEvents(active.run.id).map(({ event }) => event)))
+      if (position && (wasRefused || hasTriesLeft(position) || this.hasPath(active, position.step.id, 'error'))) return this.finishAgentStep(active, worker, reason ?? 'the agent failed')
     }
     void this.finish(active, 'failed', reason)
   }
@@ -1281,12 +1297,11 @@ export class RunManager {
     worker.kill()
     const position = this.positionOf(active.run)
     if (!position) throw new Error('No step was in progress')
-    const events = this.deps.store.runEvents(active.run.id).map(({ event }) => event)
-    const during = events.slice(events.findLastIndex(({ type }) => type === 'step.started' || type === 'step.retrying'))
+    const during = latestTry(this.deps.store.runEvents(active.run.id).map(({ event }) => event))
     const answer = during.findLast((event) => event.type === 'model.result' && event.purpose === 'work' && event.text !== '')
     const given = resultsIn(during)
     const output = answer?.type === 'model.result' ? answer.text : given ? JSON.stringify(given) : ''
-    const result = failure === undefined ? succeeded(output) : failed(failure)
+    const result = failure === undefined ? succeeded(output) : wasRefusedIn(during) ? refused(failure) : failed(failure)
     if (this.startsOver(active, position, result)) {
       return this.track(active, async () => {
         await this.rest(active, retryDelayMs(position.step))
@@ -1459,6 +1474,15 @@ const hasTriesLeft = ({ step, tries }: Pick<Position, 'step' | 'tries'>): boolea
 const retryDelayMs = (step: Step): number => ('retryDelaySec' in step ? step.retryDelaySec * 1000 : 0)
 
 const modelsUsed = (config: BotConfig, trial: Trial | null): ModelRef[] => [...modelsOf(config), ...(trial?.step.type === 'agent' && trial.step.model ? [trial.step.model] : [])]
+
+/** What happened since the last step or try began. Everything, for an agent without steps. */
+const latestTry = (events: AuditEvent[]): AuditEvent[] => events.slice(Math.max(0, events.findLastIndex(({ type }) => type === 'step.started' || type === 'step.retrying')))
+
+/**
+ * Whether the user said no, or a rule kept an agent from using a tool. Sites that a rule blocks do not count here,
+ * since an agent can go on without them.
+ */
+const wasRefusedIn = (events: AuditEvent[]): boolean => events.some((event) => (event.type === 'approval.decided' && !event.approved) || (event.type === 'tool.call' && event.refused))
 
 /** The results an agent gave last, as text for later steps. Null if it gave none. */
 function resultsIn(events: AuditEvent[]): Record<string, string> | null {
