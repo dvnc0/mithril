@@ -14,6 +14,7 @@ import { Trigger, triggerProblem } from './trigger.ts'
 import { Workflow, workflowProblems, type Step, type StepType } from './workflow.ts'
 
 const MAX_NAME = 80
+export const DEFAULT_IDEA_VOTES = 5
 
 export const BotConfig = z
   .strictObject({
@@ -58,6 +59,8 @@ export const BotConfig = z
   trigger: Trigger.nullable().default(null),
   /** A folder of the user that gets a copy of every file the bot saves. */
   saveTo: z.string().trim().max(4000).regex(/^(\/|~\/)/, 'Give the full path of the folder for saved files').nullable().default(null),
+  /** In how many runs an idea of the bot for its own setup has to help before it is proposed. Null: it may not suggest any. */
+  ideaVotes: z.number().int().min(1).max(100).nullable().default(DEFAULT_IDEA_VOTES),
   /** Example tasks to try after a change. */
   tests: z.array(BotTest).max(50).default([]),
   /** Texts for its agents, which every call includes or which are on its computer. */
@@ -208,6 +211,7 @@ export const defaultBot = (providerId = ''): BotConfig => ({
   schedule: null,
   trigger: null,
   saveTo: null,
+  ideaVotes: DEFAULT_IDEA_VOTES,
   tests: [],
   files: [],
 })

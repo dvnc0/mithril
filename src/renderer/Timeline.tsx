@@ -265,7 +265,12 @@ function Entry({ record, records, live }: { record: AuditRecord; records: AuditR
     case 'run.paused':
     case 'config.changed':
     case 'file.uploaded':
+    // The call of the tool shows these.
+    case 'idea.suggested':
+    case 'idea.voted':
       return null
+    case 'idea.proposed':
+      return <Note record={record}>The idea “{event.title}” now has enough votes</Note>
     case 'model.result': {
       const request = records.findLast(({ seq, event: other }) => seq < record.seq && other.type === 'model.call')?.event
       const reason = request?.type === 'model.call' ? request.reason : null

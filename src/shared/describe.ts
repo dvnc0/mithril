@@ -18,6 +18,7 @@ export function describeCall(name: string, input: unknown): string {
   if (name === 'http') return `${String(rest['method'])} ${String(rest['url'])}`
   if (name === 'file' && typeof action === 'string') return `${action[0]?.toUpperCase()}${action.slice(1)} ${String(path)}`
   if (name === 'memory' && typeof action === 'string') return `${action[0]?.toUpperCase()}${action.slice(1)} memory: ${String(rest['key'])}`
+  if (name === 'improve') return action === 'vote' ? `Vote for idea ${String(rest['id'])}: ${String(rest['how'])}` : `Suggest an improvement: ${String(rest['title'])}`
   if (name === 'web_search') return `Search the web: ${String(rest['query'])}`
   if (name === 'give_result') return ['Results', ...Object.entries(fields).map(([key, value]) => `${key}: ${typeof value === 'string' ? value : JSON.stringify(value)}`)].join('\n')
   if (name === 'save_artifact') return `Save ${String(path)}`

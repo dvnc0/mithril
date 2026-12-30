@@ -1,6 +1,7 @@
 import { z } from 'zod'
 import { BotConfig } from './bot.ts'
 import type { Chat } from './chat.ts'
+import { IdeaChange } from './ideas.ts'
 import { ApprovalSubject, type Approval } from './policy.ts'
 import { Software } from './software.ts'
 import { Verdict } from './test.ts'
@@ -113,6 +114,12 @@ export const AuditEvent = z.discriminatedUnion('type', [
   }),
   z.object({ type: z.literal('approval.requested'), approvalId: z.string(), subject: ApprovalSubject }),
   z.object({ type: z.literal('approval.decided'), approvalId: z.string(), subject: ApprovalSubject, approved: z.boolean(), answer: z.string().nullable().default(null), by: Source.default('user') }),
+  /** A bot had an idea for its own setup. Its first vote comes right after. */
+  z.object({ type: z.literal('idea.suggested'), ideaId: z.string(), botId: z.string(), title: z.string(), why: z.string(), change: IdeaChange }),
+  /** `reason` says how the idea would have helped in this run. */
+  z.object({ type: z.literal('idea.voted'), ideaId: z.string(), botId: z.string(), reason: z.string() }),
+  /** An idea has enough votes, because of a vote or because the user asks for fewer now. */
+  z.object({ type: z.literal('idea.proposed'), ideaId: z.string(), botId: z.string(), title: z.string(), votes: z.number() }),
   /** The bot is done with a test, and a model starts to compare its answer with what was expected. */
   z.object({ type: z.literal('test.judging') }),
   z.object({ type: z.literal('test.finished'), test: z.string(), ...Verdict.shape }),

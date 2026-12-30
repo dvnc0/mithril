@@ -107,7 +107,7 @@ function mapProviders(value: unknown, from: string, to: string, change: (provide
   )
 }
 
-const describeIssues = (error: z.ZodError) =>
+export const describeIssues = (error: z.ZodError) =>
   error.issues
     .slice(0, 5)
     .map(({ path, message }) => (path.length > 0 ? `${path.join('.')}: ${message}` : message))
