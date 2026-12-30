@@ -29,6 +29,7 @@ export function overviewOf({ store, runs, scheduler, triggers }: Deps, now = new
       const run = store.getRun(approval.runId)
       return run ? [{ approval, run }] : []
     }),
+    ideas: store.listBots().flatMap((bot) => store.listIdeas(bot.id)).filter(({ status }) => status === 'proposed').map(({ id, botId, title, votes }) => ({ id, botId, title, votes })),
     active: store.listRuns({ open: true }),
     // Bots without a time come last, in the order of the sidebar.
     upcoming: upcoming.toSorted((a, b) => timeOf(a) - timeOf(b)),

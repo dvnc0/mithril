@@ -1,10 +1,15 @@
 import type { BotConfig } from '../shared/bot.ts'
+import { isOpen, type Idea } from '../shared/ideas.ts'
 import type { Approval } from '../shared/policy.ts'
 import { hasSoftware, softwareList } from '../shared/software.ts'
+
+const MAX_LISTED = 30
 
 /** Tells the model what it can reach and what the user has decided so far in this run. */
 export function writeBriefing(
   config: BotConfig, secrets: { name: string; hosts: string[] }[], approvals: Approval[], newComputer: boolean, memories: string[] = [],
+  /** The bot's ideas for its own setup, and the workflow step it works on. Null if it may not suggest any. */
+  improving: { ideas: (Pick<Idea, 'id' | 'title' | 'status'> & Partial<Pick<Idea, 'denyReason'>>)[]; stepId: string | null } | null = null,
 ): string {
   const lines: string[] = []
   const { allow } = config.network
@@ -38,6 +43,16 @@ export function writeBriefing(
   }
   // Quoted, because an earlier run may have named a memory after something it read on a web page.
   if (memories.length > 0) lines.push(`Memories you can recall: ${memories.slice(0, 100).map((key) => JSON.stringify(key)).join(', ')}.`)
+  // How many votes there are or are needed stays out of this, or the bot could work towards the number.
+  if (improving) {
+    const open = improving.ideas.filter(isOpen).slice(-MAX_LISTED)
+    const denied = improving.ideas.filter(({ status }) => status === 'denied').slice(-MAX_LISTED)
+    lines.push('If something about your setup held you back in this run, tell the user with the improve tool. First look for an idea below that matches, and vote for it only if its change would really have helped in this run. Suggest a new one only if none matches.')
+    if (improving.stepId !== null) lines.push(`You work on the step ${improving.stepId} of a workflow. An idea can change the prompt of that step, or the instructions that all agent steps share.`)
+    if (open.length > 0) lines.push(`Open ideas: ${open.map(({ id, title }) => `${id} ${JSON.stringify(title)}`).join(', ')}.`)
+    const deniedOne = ({ title, denyReason }: (typeof denied)[number]) => `${JSON.stringify(title)}${denyReason ? ` (the user said: ${JSON.stringify(denyReason)})` : ''}`
+    if (denied.length > 0) lines.push(`The user turned these ideas down, so do not suggest them again: ${denied.map(deniedOne).join(', ')}.`)
+  }
   if (newComputer) lines.push('Your computer restarted during this run: /tmp was cleared and background processes ended. /workspace is intact.')
   return lines.map((line) => `- ${line}`).join('\n')
 }

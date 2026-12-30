@@ -38,7 +38,7 @@ export class Gatekeeper {
     if (request.kind === 'end') return { verdict: 'proceed' }
     if (request.kind === 'model') return { verdict: this.hasPending() ? 'pause' : 'proceed' }
     if (request.name === 'save_artifact') return this.reading(String(field(request.input, 'path'))) ?? { verdict: 'proceed' }
-    if (request.name === 'memory' || request.name === 'give_result') return { verdict: 'proceed' }
+    if (request.name === 'memory' || request.name === 'give_result' || request.name === 'improve') return { verdict: 'proceed' }
     if (request.name === 'shell' && written === undefined) {
       const banned = this.command(String(field(request.input, 'command')))
       if (banned) return banned

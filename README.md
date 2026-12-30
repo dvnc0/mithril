@@ -228,6 +228,35 @@ them. For each file, choose how the bot uses it:
 - The log keeps the texts. Do not put passwords or keys in them; use [Secrets](#secrets).
 - To give a bot a file for one task only, attach it to the run instead.
 
+**Ideas from the bot.** When something about its setup holds a bot back, it can suggest one change: other instructions, a site, software,
+or a note for anything else, such as a missing secret. In a workflow, a change can be for the prompt of one agent step. Later runs vote for an
+idea if it would have helped them too. An idea is proposed once enough runs voted for it: 5, unless you set another number from 1 to 100.
+The run that suggests an idea is the first vote.
+
+- Nothing changes by itself: you decide, on the bot's **Improvements** tab. The Overview page lists the proposed ideas of all bots, and leads to them.
+  Each idea shows the whole change, what it would change in the settings, any access it adds, and the runs that voted for it.
+- To get a message when an idea is proposed, choose **A bot suggests an improvement** under [Messages away from your computer](#messages-away-from-your-computer).
+- From the command line, use `mithril idea list`, `idea accept`, `idea deny` and `idea reopen`, or ask an assistant.
+- **Accept** makes the change to the bot's settings as they are now, so what you changed since the idea came up stays. It saves a new
+  version, marked "from an idea" in the History tab, so restoring the version before it undoes the change. Runs that already started
+  keep the settings they began with.
+- `idea accept` needs the bot's `seen` from `idea list`. If the bot changed after you looked, nothing happens, and you are asked to look again.
+  Nothing happens either if the change no longer fits, such as when the passage it would replace is gone, or if the bot would not work with it.
+- To accept an idea for instructions with your own words, choose **Edit the text**, or give them with `--text`. Other kinds are accepted as they are.
+- If the bot already has what an idea asks for, accepting it saves no version. A note has **Mark as done** instead.
+- While the bot's settings have unsaved changes, save or discard those before you accept an idea.
+- **Deny** works on any open idea, with a reason of one line if you like. Later runs are told not to suggest it again, along with your reason.
+- **Reopen** lets a denied idea collect votes again, starting from none.
+- In the window, you can also accept an idea that is still collecting votes. The command line and assistants can accept only a proposed one.
+- Each idea is decided once. The log keeps who decided: you in the window, the command line,
+  or an assistant.
+- A run counts once for each idea, also after a pause or when you go on with its conversation. Tests and tried steps do not count,
+  nor do bots they hand work to.
+- Each handoff is a run of the bot that receives the work. If a bot hands work to another three times, that one can vote for the same idea three times.
+- A run can suggest 3 new ideas, and a bot can have 30 open ones.
+- If you ask for fewer votes, ideas that already have enough are proposed at once. Asking for more takes none back.
+- To turn this off, clear **Let the bot suggest improvements to its own setup**, or write `ideaVotes: null` in YAML.
+
 **Computer.** Memory (2048 MB at first), CPUs (2) and disk (20 GB). Disk use is measured once a minute, and a run stops when it is over.
 
 **Software.** Packages from Debian, Python (pip) and Node (npm) that the bot's computer comes with, such as `ffmpeg`, `pandas` or
@@ -341,8 +370,8 @@ addresses and short texts. Opening a result still follows the bot's list of site
 - **Attach files** to a task; the bot finds them in `/workspace/uploads`.
 - **Watch the screen** as it works. **Enlarge** makes it bigger, and **Take control** pauses the bot while you use its
   mouse and keyboard.
-- **See everything at once** on the Overview page: what needs you, what is running, what starts next, and what went wrong in the last week,
-  in all workspaces.
+- **See everything at once** on the Overview page: what needs you, which improvements bots suggest, what is running, what starts next, and what went
+  wrong in the last week, in all workspaces.
 - **Answer requests** as they come up. A run waiting for you survives closing the app. **Always allow** also stops the bot from
   asking for the same thing again.
 - **Tell the bot something** while it works, like "skip that site". It reads this before its next step. In a workflow, this
@@ -414,13 +443,19 @@ bots' computers do not.
 
 ## Messages away from your computer
 
-Mithril can tell you when a bot needs an answer, or a run fails or finishes. Set this up for each workspace, on its page:
+Mithril can tell you when a bot needs an answer, a run fails or finishes, or a bot suggests an improvement. Set this up for each
+workspace, on its page:
 
 - **A connection:** pick one of its tools, such as Slack's "send message", and fill in the channel and the text.
 - **A web request:** for ntfy, Discord, a Slack webhook or your own service. For ntfy, the address of your topic is enough.
 
 `{{message}}` stands for the text. **Send a test** checks that it arrives. If part of the address is private, save that part on
 the Secrets page and write `{{secrets.NAME}}` in its place.
+
+**A bot suggests an improvement** is off until you choose it. You get one message when an idea gets enough votes, with the bot,
+the title, why it would help and the number of votes. More votes do not send another, but an idea you reopened sends a new one
+when it is proposed again. Lowering the number of votes yourself sends none. Decide in Mithril or with `mithril idea`: these
+messages have no code, so they cannot be answered from there.
 
 The messages hold what bots ask for, their answers and their errors, so send them somewhere only you can read. Mithril has to
 be running to send them.
@@ -466,8 +501,9 @@ Then ask it for what you want, such as "build a Mithril bot that sums up my open
 - Values of secrets and API keys are read from a file, or piped in with `-`, so they stay out of chats and command history:
   `mithril secret save GITHUB_TOKEN --hosts api.github.com --value-file -`
 - An assistant can also approve what a bot asks for, and change what a bot may do. To keep those decisions to yourself, have
-  your assistant ask before it uses `approval_decide`, `run_allow_site`, `bot_save`, `folder_resolve`, `workspace_save` and `notify_set`. In Claude Code, add
-  `mcp__mithril__approval_decide` and the others to `permissions.ask` in its settings.
+  your assistant ask before it uses `approval_decide`, `idea_accept`, `idea_deny`, `idea_reopen`, `run_allow_site`, `bot_save`,
+  `folder_resolve`, `workspace_save` and `notify_set`. In Claude Code, add `mcp__mithril__approval_decide` and the others to
+  `permissions.ask` in its settings.
 - Only your own user account can reach the app this way. Bots cannot.
 
 ## Bots as YAML
@@ -487,6 +523,7 @@ network: { allow: [api.github.com] }
 secrets: [GITHUB_TOKEN]
 policy: { shell: allow, network.newDomain: ask, secrets.use: ask }
 commands: { only: [], never: ["*.env"] }
+ideaVotes: 5 # null: the bot may not suggest improvements
 schedule: { type: times, at: "09:00", days: [1, 2, 3, 4, 5] } # 0 is Sunday
 tests:
   - { name: Short, judge: "At most five lines, and every issue has a link", avoids: ["I cannot"] }

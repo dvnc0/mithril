@@ -4,6 +4,7 @@ import type { Chat } from './chat.ts'
 import { ComputerUse } from './computer.ts'
 import type { Standing } from './always.ts'
 import type { AuditRecord, Memory, Run, RunUpdate, VerifyResult } from './events.ts'
+import { DenyReason, EditedText, type Idea, type IdeaList } from './ideas.ts'
 import { ModelRef, type ModelInfo } from './model.ts'
 import { McpServerInput, type McpServer } from './mcp.ts'
 import { NoticeSettings } from './notice.ts'
@@ -110,6 +111,17 @@ export const IPC_INPUTS = {
   'secrets:list': Nothing,
   'secrets:save': SecretInput,
   'secrets:delete': Id,
+  /** Those of one bot, or of all. Oldest first. */
+  'ideas:list': z.strictObject({ botId: Id.optional() }),
+  /**
+   * Makes the change of an idea to the bot's settings as they are now. Only the window can accept one that is not proposed yet.
+   * `seen` is the bot's from `ideas:list` when the user looked; if the bot changed since, nothing happens. `text` takes the place of the new text of an idea for instructions.
+   */
+  'ideas:accept': z.strictObject({ id: Id, seen: z.number().int().nonnegative(), text: EditedText.optional() }),
+  /** Of an idea that is still open. The bot is told the reason. */
+  'ideas:deny': z.strictObject({ id: Id, reason: DenyReason.optional() }),
+  /** Lets a denied idea collect votes again, from none. */
+  'ideas:reopen': z.strictObject({ id: Id }),
   'approvals:pending': Nothing,
   'approvals:decide': z.strictObject({ id: Id, approved: z.boolean(), answer: z.string().max(50_000).optional(), /** Also stops asking for this from now on. */ always: z.boolean().default(false) }),
   /** Those of a workspace, newest first. */
@@ -226,6 +238,11 @@ export type IpcOutputs = {
   'secrets:list': Secret[]
   'secrets:save': Secret
   'secrets:delete': null
+  'ideas:list': IdeaList
+  /** `version` is the one it saved, if any. */
+  'ideas:accept': { idea: Idea; version: number | null }
+  'ideas:deny': Idea
+  'ideas:reopen': Idea
   'approvals:pending': Approval[]
   'approvals:decide': null
   'chats:list': Chat[]

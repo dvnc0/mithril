@@ -7,9 +7,10 @@ import { StdioClientTransport } from '@modelcontextprotocol/client/stdio'
 import { afterEach, beforeEach, expect, test } from 'vitest'
 import { startControl } from '../main/control.ts'
 import { createDispatch, type Handlers } from '../main/dispatch.ts'
+import { ideaHandlers } from '../main/ideas.ts'
 import { RunReports } from '../main/reports.ts'
 import { Store } from '../main/store.ts'
-import { decode, encode } from '../shared/control.ts'
+import { decode, encode, isControlChannel, isRead } from '../shared/control.ts'
 import { readArguments } from './arguments.ts'
 import { OPERATIONS } from './operations.ts'
 
@@ -52,6 +53,7 @@ beforeEach(async () => {
       return store.saveSecret(undefined, { name, hosts, valueEnc: new Uint8Array([1]) })
     },
     'blobs:image': () => new Uint8Array([255, 216, 255]),
+    ...ideaHandlers({ store, check: async () => {}, changed: async () => {} }),
   }
   control = await startControl({ dataDir: dir, dispatch: createDispatch(handlers as Handlers), store, onRecord: () => {}, onChanged: () => (changes += 1) })
 })
@@ -229,4 +231,37 @@ test('gives a bot reference files, keeps them when it is changed, and takes them
   expect(await cli(['bot', 'remove-file', 'Git helper', 'nope.md'])).toMatchObject({ code: 1, err: expect.stringContaining('no reference file') as string })
   expect(await cli(['bot', 'remove-file', 'Git helper', 'api.md'])).toMatchObject({ code: 0 })
   expect(files()).toEqual([])
+})
+
+test('ideas are listed with the settings the user sees, and decided from the command line and by an assistant', async () => {
+  await cli(['bot', 'save', '--yaml', `${BOT}ideaVotes: 1\n`])
+  const [bot] = store.listBots()
+  if (!bot) throw new Error('No bot')
+  const run = store.createRun(bot, 'task')
+  const [a, b] = ['a.dev', 'b.dev'].map((host) => store.suggestIdea(run, { title: `Allow ${host}`, why: 'It has the data', happened: 'It was blocked', change: { kind: 'site', hosts: [host] } }).ideaId)
+  const listed = JSON.parse((await cli(['idea', 'list', 'Git helper', '--json'])).out) as { seen: number }[]
+  expect(listed).toMatchObject([{ bot: 'Git helper', seen: expect.any(Number), ideas: [{ id: a, status: 'proposed', change: { kind: 'site', hosts: ['a.dev'] }, votes: [{ run: run.id, reason: 'It was blocked' }] }, { id: b }] }])
+  const seen = listed[0]?.seen ?? 0
+  expect(await cli(['idea', 'accept', a ?? '', '--seen', String(seen - 1)])).toMatchObject({ code: 1, err: expect.stringContaining('changed since you looked') })
+  expect(await cli(['idea', 'accept', a ?? '', '--seen', String(seen)])).toMatchObject({ code: 0, out: expect.stringContaining('Accepted') })
+  expect(store.getBot(bot.id)?.config.network.allow).toEqual(['a.dev'])
+  const decided = (id: string | undefined) => store.listIdeas(bot.id).find((idea) => idea.id === id)
+  expect(decided(a)).toMatchObject({ status: 'accepted', decidedBy: 'cli' })
+
+  const client = new Client({ name: 'test', version: '1' })
+  await client.connect(new StdioClientTransport({ command: process.execPath, args: [CLI, 'mcp'], env: { ...(process.env as Record<string, string>), MITHRIL_DATA_DIR: dir } }))
+  try {
+    const { tools } = await client.listTools()
+    expect(tools.find(({ name }) => name === 'idea_list')?.annotations).toMatchObject({ readOnlyHint: true })
+    for (const name of ['idea_accept', 'idea_deny', 'idea_reopen']) expect(tools.find((tool) => tool.name === name)?.annotations).toMatchObject({ readOnlyHint: false, destructiveHint: false })
+    expect(await client.callTool({ name: 'idea_deny', arguments: { idea: b, reason: 'Not needed' } })).not.toHaveProperty('isError', true)
+    expect(decided(b)).toMatchObject({ status: 'denied', denyReason: 'Not needed', decidedBy: 'mcp' })
+    expect(await client.callTool({ name: 'idea_reopen', arguments: { idea: b } })).not.toHaveProperty('isError', true)
+    expect(decided(b)).toMatchObject({ status: 'collecting', votes: 0 })
+  } finally {
+    await client.close()
+  }
+  const kinds = Object.fromEntries(OPERATIONS.filter(({ name }) => name.startsWith('idea ')).map(({ name, kind }) => [name, kind]))
+  expect(kinds).toEqual({ 'idea list': 'read', 'idea accept': 'write', 'idea deny': 'write', 'idea reopen': 'write' })
+  expect((['ideas:list', 'ideas:accept', 'ideas:deny', 'ideas:reopen'] as const).map((channel) => [isControlChannel(channel), isRead(channel)])).toEqual([[true, true], [true, false], [true, false], [true, false]])
 })

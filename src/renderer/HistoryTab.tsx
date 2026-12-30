@@ -6,7 +6,7 @@ import type { BotVersion } from '../shared/workspace.ts'
 import { call } from './api.ts'
 import { Diff, ErrorNote, useAction } from './ui.tsx'
 
-const ORIGIN = { folder: 'from its file', restore: 'restored' }
+const ORIGIN = { folder: 'from its file', restore: 'restored', idea: 'from an idea' }
 
 /** What every save of a bot changed, with a way back. */
 export function HistoryTab({ bot, providers, dirty }: { bot: Bot; providers: Provider[]; dirty: boolean }) {

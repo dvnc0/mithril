@@ -47,6 +47,7 @@ test.each([
 test.each([
   ['instructions', {}, { instructions: 'Be brief' }],
   ['a name', {}, { name: 'Other' }],
+  ['ideas from the bot', { ideaVotes: null }, { ideaVotes: 1 }],
   ['stricter rules', { commands: { only: [], never: [] }, secrets: ['API_TOKEN'] }, { commands: { only: ['git'], never: ['*.env'] }, ...policy({ shell: 'deny' }), ...limits({ maxTurns: 2, maxCostUsd: 1 }) }],
   ['a step’s command', { kind: 'workflow', workflow: GUARDED }, { kind: 'workflow', workflow: { ...GUARDED, steps: GUARDED.steps.with(0, step('build', 'shell', { command: 'make all' })) } }],
   ['the layout', { kind: 'workflow', workflow: GUARDED }, { kind: 'workflow', workflow: { ...GUARDED, steps: GUARDED.steps.map((item) => ({ ...item, position: { x: 1, y: 2 } })) } }],

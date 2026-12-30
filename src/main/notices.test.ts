@@ -206,3 +206,71 @@ test('a connection’s tool can carry the message, and its key stays out of erro
     mock.close()
   }
 })
+
+const voteAsRun = (ideaVotes: number) => {
+  const bot = store.getBot(botId)
+  if (!bot) throw new Error('No bot')
+  store.saveBot(botId, { ...bot.config, ideaVotes })
+  let ideaId = ''
+  // As the `improve` tool does: each record is published once, after the vote is saved.
+  const vote = async () => {
+    const run = newRun()
+    let records
+    if (ideaId) records = store.voteForIdea(run, ideaId, 'It would have helped')
+    else ({ ideaId, records } = store.suggestIdea(run, { title: 'Allow api.dev', why: 'Runs keep asking for api.dev', happened: 'Asked again', change: { kind: 'site', hosts: ['api.dev'] } }))
+    for (const record of records) notices.update({ type: 'record', record })
+    await notices.settled()
+    return ideaId
+  }
+  return vote
+}
+
+test('a proposed idea is told once, with the bot, title, why and votes, and no code to answer with', async () => {
+  use(web(), ['needs', 'idea'])
+  const vote = voteAsRun(2)
+  const id = await vote()
+  expect(bodies()).toEqual([])
+  await vote()
+  expect(store.getIdea(id)?.status).toBe('proposed')
+  expect(bodies()).toEqual(['Tester suggests an improvement: Allow api.dev\nRuns keep asking for api.dev\n\n2 runs voted for it. Accept or deny it in Mithril, or with the mithril command. This message cannot be answered.'])
+  expect(bodies()[0]).not.toMatch(/\b(yes|no|answer)\s+[A-Z0-9]{6}\b/)
+  await vote()
+  await vote()
+  expect(site.seen).toHaveLength(1)
+
+  // After a restart nothing is sent again, since only the change to proposed is told.
+  await notices.stop()
+  notices = new Notices({ store, reach: new Reach({ store, mcp: new McpHub({ store, vault, openBrowser: async () => {} }), decrypt: vault.decrypt }), ask: plainAsk, willRetry: () => false, onRecord: () => {}, onProblem: () => {}, gatherMs: 20, retryMs: 5 })
+  await vote()
+  expect(site.seen).toHaveLength(1)
+
+  // Denied, reopened and proposed again: a new message.
+  store.denyIdea(id, null, 'user')
+  store.reopenIdea(id, 'user')
+  await vote()
+  expect(site.seen).toHaveLength(1)
+  await vote()
+  expect(bodies()).toHaveLength(2)
+  expect(bodies()[1]).toContain('suggests an improvement: Allow api.dev')
+})
+
+test('a proposed idea is not told unless the user chose it, which existing settings did not', async () => {
+  const before = NoticeSettings.parse({ on: ['needs', 'failed', 'finished', 'message'], via: web() })
+  expect(before.on).not.toContain('idea')
+  notices.save(home, before)
+  const vote = voteAsRun(1)
+  const id = await vote()
+  expect(store.getIdea(id)?.status).toBe('proposed')
+  await end('failed', 'It broke')
+  expect(bodies()).toEqual(['Tester failed\nIt broke'])
+})
+
+test('a message about an idea that cannot be sent leaves the idea and the vote alone', async () => {
+  use(web(), ['idea'])
+  site.state.status = 500
+  const vote = voteAsRun(1)
+  const id = await vote()
+  expect(store.getIdea(id)).toMatchObject({ status: 'proposed', votes: 1 })
+  expect(site.seen).toHaveLength(2)
+  expect(problems).toHaveLength(1)
+})

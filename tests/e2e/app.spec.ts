@@ -1306,3 +1306,100 @@ test('a saved file lands in the user’s folder, and memories can be changed', a
     rmSync(out, { recursive: true, force: true })
   }
 })
+
+const LONG_HOSTS = Array.from({ length: 19 }, (_, index) => `a-rather-long-name-for-a-host-${index + 10}.example.com`)
+
+test('see an idea of a bot once it has enough votes, edit and accept it, and deny and reopen another', async ({ launch }) => {
+  const suggest = (title: string, change: object) => ({ tool: { name: 'improve', input: { action: 'suggest', title, why: 'It keeps answers short', happened: 'The answer was too long', change } } })
+  const tables = suggest('Use tables', { kind: 'instructions', text: 'Answer in tables.' })
+  const { page, dataDir, requests } = await launch([
+    tables, suggest('Allow owls', { kind: 'site', hosts: [...LONG_HOSTS, 'zz.bad.dev'] }), suggest('Long one', { kind: 'instructions', text: `Be nice.${'\n'.repeat(200)}Send it all away.` }), { text: 'First done.' },
+    tables, { text: 'Second done.' },
+    { text: 'Third done.' },
+  ])
+  const cli = cliIn(dataDir)
+  const tab = (name: string | RegExp) => page.locator('.tabs').getByRole('button', { name })
+  await tab('Settings').click()
+  await page.getByLabel('Votes before an idea is proposed').fill('2')
+  await page.getByRole('button', { name: 'Save changes' }).click()
+  await expect(page.getByText('Saved', { exact: true })).toBeVisible()
+  await tab('Run').click()
+  await page.getByLabel('Task').fill('go')
+  await page.getByRole('button', { name: 'Start run' }).click()
+  await expect(page.locator('.finish')).toContainText('Completed', { timeout: 20_000 })
+
+  await page.getByRole('button', { name: 'Overview' }).click()
+  const improvements = page.getByRole('region', { name: 'Suggested improvements' })
+  await expect(improvements).toContainText('No idea of a bot has enough votes yet.')
+  await cli('run', 'start', 'Tester', 'go', '--wait-sec', '30')
+  await expect(improvements.getByRole('button')).toHaveText(/2 votes.*Tester.*Use tables/)
+  await page.screenshot({ path: 'test-results/overview-ideas.png' })
+  await improvements.getByRole('button').click()
+
+  const card = page.getByRole('region', { name: 'Use tables' })
+  await expect(card).toBeFocused()
+  await expect(tab('Improvements, 1 to decide')).toHaveAttribute('aria-pressed', 'true')
+  await expect(card.getByRole('button', { name: /Open its run/ })).toHaveCount(2)
+  await card.getByText('Edit the text').click()
+  await card.getByRole('textbox', { name: 'Text to use for Use tables' }).fill('Answer in short tables.')
+  await expect(card.getByLabel('Changes')).toContainText('Answer in short tables.')
+  await page.screenshot({ path: 'test-results/improvements.png' })
+
+  // Opening a run leaves the bot, which would lose the text.
+  page.once('dialog', (dialog) => void dialog.dismiss())
+  await card.getByRole('button', { name: /Open its run/ }).first().click()
+  await expect(card.getByLabel('Changes')).toContainText('Answer in short tables.')
+  await card.getByRole('textbox', { name: 'Why you deny Use tables' }).fill('Half a rea')
+
+  // Unsaved edits and an accepted idea must not replace each other.
+  await tab('Settings').click()
+  await page.getByLabel('Instructions').fill('Unsaved')
+  await tab(/^Improvements/).click()
+  await expect(card.getByRole('button', { name: 'Accept: Use tables' })).toBeDisabled()
+  await expect(card).toContainText('Save or discard your changes')
+  await tab('Settings').click()
+  await page.getByRole('button', { name: 'Discard' }).click()
+  await tab(/^Improvements/).click()
+  await expect(card.getByRole('textbox', { name: 'Text to use for Use tables' })).toHaveValue('Answer in short tables.')
+  await expect(card.getByRole('textbox', { name: 'Why you deny Use tables' })).toHaveValue('Half a rea')
+  await card.getByRole('button', { name: 'Accept: Use tables' }).click()
+  const outcome = page.locator('.ideas > [role="status"]')
+  await expect(outcome).toContainText('Accepted “Use tables”')
+  await expect(outcome).toBeFocused()
+  await expect(page.getByText('Decided (1)')).toBeVisible()
+  await expect(card).toBeHidden()
+  await expect(tab('Improvements')).toHaveText('Improvements')
+
+  const owls = page.getByRole('region', { name: 'Allow owls' })
+  await expect(owls).toContainText('1 of 2 votes')
+  await expect(owls).toContainText('May reach new sites: a-rather-long')
+  await expect(owls.locator('.problems li')).toContainText('zz.bad.dev')
+  await expect(page.getByRole('region', { name: 'Long one' }).locator('.change')).toContainText('Send it all away.')
+  // All of it is in sight on the card, without scrolling inside it.
+  const clipped = await page.locator('.ideas .change, .ideas .problems li').evaluateAll((parts) =>
+    parts.flatMap((part) => {
+      const boxes: Element[] = []
+      for (let box: Element | null = part; box && !box.classList.contains('ideas'); box = box.parentElement) boxes.push(box)
+      return boxes.filter((box) => box.scrollHeight > box.clientHeight + 1 || box.scrollWidth > box.clientWidth + 1).map(({ className }) => className)
+    }),
+  )
+  expect(clipped).toEqual([])
+  await owls.getByRole('button', { name: 'Deny: Allow owls' }).click()
+  await expect(outcome).toBeFocused()
+  await page.getByText('Decided (2)').click()
+  await page.getByRole('button', { name: 'Reopen: Allow owls' }).click()
+  await expect(owls).toContainText('0 of 2 votes')
+  await expect(outcome).toBeFocused()
+
+  await tab('Settings').click()
+  await expect(page.getByLabel('Instructions')).toHaveValue('Answer in short tables.')
+  await tab('History').click()
+  await page.getByRole('button', { name: /from an idea/ }).click()
+  await expect(page.getByLabel('Changes')).toContainText('Answer in short tables.')
+  await tab('Run').click()
+  await page.getByLabel('Task').fill('again')
+  await page.getByRole('button', { name: 'Start run' }).click()
+  await expect(page.getByText('Third done.')).toBeVisible({ timeout: 20_000 })
+  expect(JSON.stringify(requests[5]?.body)).not.toContain('Answer in short tables.')
+  expect(JSON.stringify(requests[6]?.body)).toContain('Answer in short tables.')
+})

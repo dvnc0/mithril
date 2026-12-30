@@ -3,7 +3,7 @@ import type { AuditEvent, AuditRecord } from '../shared/events.ts'
 import { errorMessage } from '../shared/errors.ts'
 import { formatCost } from '../shared/model.ts'
 import { call } from './api.ts'
-import { describeCall, describeSubject, SOURCE_NAMES } from '../shared/describe.ts'
+import { describeCall, describeChange, describeSubject, SOURCE_NAMES } from '../shared/describe.ts'
 import { softwareList } from '../shared/software.ts'
 import { Icon } from './Icon.tsx'
 import { Markdown } from './Markdown.tsx'
@@ -265,7 +265,27 @@ function Entry({ record, records, live }: { record: AuditRecord; records: AuditR
     case 'run.paused':
     case 'config.changed':
     case 'file.uploaded':
+    // The call of the tool shows it.
+    case 'idea.voted':
+    // The user's own decisions belong to no run.
+    case 'idea.accepted':
+    case 'idea.denied':
+    case 'idea.reopened':
       return null
+    case 'idea.suggested': {
+      const vote = records.find(({ seq, event: other }) => seq > record.seq && other.type === 'idea.voted' && other.ideaId === event.ideaId)?.event
+      return (
+        <details className="entry note">
+          <summary>Idea for its setup: {event.title}</summary>
+          {/* First, or a long reason could look like a change and push the real one out of sight. */}
+          <div className="entry prose">{describeChange(event.change)}</div>
+          <div className="entry prose">Why, in the bot’s words: {event.why}</div>
+          {vote?.type === 'idea.voted' && <div className="entry prose">What happened, in the bot’s words: {vote.reason}</div>}
+        </details>
+      )
+    }
+    case 'idea.proposed':
+      return <Note record={record}>The idea “{event.title}” now has enough votes</Note>
     case 'model.result': {
       const request = records.findLast(({ seq, event: other }) => seq < record.seq && other.type === 'model.call')?.event
       const reason = request?.type === 'model.call' ? request.reason : null

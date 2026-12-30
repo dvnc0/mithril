@@ -2,8 +2,9 @@ import { createHash, randomUUID } from 'node:crypto'
 import { backup, DatabaseSync } from 'node:sqlite'
 import { BotConfig, type Bot } from '../shared/bot.ts'
 import type { Chat } from '../shared/chat.ts'
-import { AuditEvent, RunStatus, type AuditRecord, type Memory, type Run, type VerifyResult } from '../shared/events.ts'
+import { AuditEvent, RunStatus, Source, type AuditRecord, type Memory, type Run, type VerifyResult } from '../shared/events.ts'
 import type { Asked } from '../shared/ahead.ts'
+import { IdeaChange, IdeaStatus, isOpen, isSameChange, type Idea, type IdeaVote, type ImproveInput } from '../shared/ideas.ts'
 import type { RunQuery } from '../shared/ipc.ts'
 import { ApprovalStatus, ApprovalSubject, type Approval } from '../shared/policy.ts'
 import { McpAuth, McpTool, type McpServer } from '../shared/mcp.ts'
@@ -54,6 +55,14 @@ const SCHEMA = `
   CREATE TABLE IF NOT EXISTS memories (
     bot_id TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL, updated_at TEXT NOT NULL, PRIMARY KEY (bot_id, key)
   ) STRICT;
+  CREATE TABLE IF NOT EXISTS ideas (
+    id TEXT PRIMARY KEY, bot_id TEXT NOT NULL, first_run_id TEXT NOT NULL, title TEXT NOT NULL, why TEXT NOT NULL, change TEXT NOT NULL,
+    status TEXT NOT NULL, created_at TEXT NOT NULL
+  ) STRICT;
+  CREATE INDEX IF NOT EXISTS ideas_bot ON ideas (bot_id);
+  CREATE TABLE IF NOT EXISTS idea_votes (
+    idea_id TEXT NOT NULL, first_run_id TEXT NOT NULL, run_id TEXT NOT NULL, reason TEXT NOT NULL, created_at TEXT NOT NULL, PRIMARY KEY (idea_id, first_run_id)
+  ) STRICT;
   CREATE TABLE IF NOT EXISTS models (
     provider_id TEXT NOT NULL, model_id TEXT NOT NULL, info TEXT NOT NULL, PRIMARY KEY (provider_id, model_id)
   ) STRICT;
@@ -84,6 +93,9 @@ const SCHEMA = `
 const MODEL_CALLS = "event ->> 'type' = 'model.result'"
 const MAX_MEMORIES = 500
 const MAX_VERSIONS = 100
+/** So that a misled bot cannot bury the user in ideas. */
+const MAX_NEW_IDEAS = 3
+const MAX_OPEN_IDEAS = 30
 /** For each bot, so that they do not fill the disk. */
 const MAX_CONVERSATIONS = 20
 const RUNS = 'SELECT *, EXISTS (SELECT 1 FROM conversations WHERE run_id = runs.id) AS has_conversation'
@@ -105,6 +117,7 @@ export class Store {
     for (const column of ['parent_run_id', 'test', 'verdict', 'continues']) this.addColumn('runs', column)
     this.addColumn('approvals', 'answer')
     this.addColumn('bots', 'paused')
+    for (const column of ['deny_reason', 'decided_at', 'decided_by', 'version']) this.addColumn('ideas', column)
     this.transaction(() => this.addWorkspaces())
   }
 
@@ -133,7 +146,7 @@ export class Store {
   }
 
   /** For databases made before the column existed. */
-  private addColumn(table: 'runs' | 'approvals' | 'bots', column: string): void {
+  private addColumn(table: 'runs' | 'approvals' | 'bots' | 'ideas', column: string): void {
     if (!this.hasColumn(table, column)) this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} TEXT`)
   }
 
@@ -169,7 +182,10 @@ export class Store {
   }
 
   /** A new bot goes to `workspaceId`, or else to the first workspace. An existing one stays where it is. */
-  saveBot(id: string | undefined, config: BotConfig, { workspaceId, from, paused = false }: { workspaceId?: string; from?: 'folder' | 'restore'; /** For a new bot. */ paused?: boolean } = {}): Bot {
+  saveBot(
+    id: string | undefined, config: BotConfig,
+    { workspaceId, from, ideaId, paused = false }: { workspaceId?: string; from?: 'folder' | 'restore' | 'idea'; /** The idea that was accepted. */ ideaId?: string; /** For a new bot. */ paused?: boolean } = {},
+  ): Bot {
     const before = id === undefined ? null : this.getBot(id)
     if (id !== undefined && !before) throw new Error('That bot no longer exists')
     const home = before?.workspaceId ?? workspaceId ?? this.listWorkspaces()[0]?.id ?? FIRST_WORKSPACE
@@ -182,8 +198,9 @@ export class Store {
            ON CONFLICT (id) DO UPDATE SET config = excluded.config, updated_at = excluded.updated_at`,
         )
         .run(bot.id, JSON.stringify(config), bot.updatedAt, home, bot.paused ? '1' : null)
-      this.append(null, { ...change('bot', bot.id, id ? 'updated' : 'created', config), workspaceId: home, ...(from && { from }) })
+      this.append(null, { ...change('bot', bot.id, id ? 'updated' : 'created', config), workspaceId: home, ...(from && { from }), ...(ideaId !== undefined && { ideaId }) })
       if (before && before.config.name !== config.name) this.renameHandoffs(home, before.config.name, config.name)
+      this.proposeIdeas(bot.id, config.ideaVotes, null)
     })
     return bot
   }
@@ -231,6 +248,14 @@ export class Store {
       return [{ seq: Number(row['seq']), savedAt: String(row['ts']), from: event.from ?? null, config: config.data }]
     })
     return versions.filter(({ config }, index) => JSON.stringify(config) !== JSON.stringify(versions[index + 1]?.config)).slice(0, MAX_VERSIONS)
+  }
+
+  /** The log entry of the bot's last save. Each save makes it larger, so it tells whether settings someone looked at are still the bot's. */
+  settingsSeq(id: string): number {
+    const row = this.db
+      .prepare("SELECT max(seq) AS seq FROM audit WHERE run_id IS NULL AND event ->> 'type' = 'config.changed' AND event ->> 'entity' = 'bot' AND event ->> 'entityId' = ? AND event ->> 'action' IN ('created', 'updated')")
+      .get(id)
+    return Number(row?.['seq'] ?? 0)
   }
 
   /** Small pieces of the app's own state, as JSON. */
@@ -298,6 +323,8 @@ export class Store {
       this.db.prepare('DELETE FROM bots WHERE id = ?').run(id)
       this.db.prepare('DELETE FROM memories WHERE bot_id = ?').run(id)
       this.db.prepare('DELETE FROM conversations WHERE bot_id = ?').run(id)
+      this.db.prepare('DELETE FROM idea_votes WHERE idea_id IN (SELECT id FROM ideas WHERE bot_id = ?)').run(id)
+      this.db.prepare('DELETE FROM ideas WHERE bot_id = ?').run(id)
       this.append(null, change('bot', id, 'deleted', null))
     })
   }
@@ -475,6 +502,129 @@ export class Store {
 
   forget(botId: string, key: string): void {
     this.db.prepare('DELETE FROM memories WHERE bot_id = ? AND key = ?').run(botId, key)
+  }
+
+  /** Oldest first. */
+  listIdeas(botId: string): Idea[] {
+    return this.db.prepare('SELECT *, (SELECT count(*) FROM idea_votes WHERE idea_id = ideas.id) AS votes FROM ideas WHERE bot_id = ? ORDER BY rowid').all(botId).map(toIdea)
+  }
+
+  getIdea(id: string): Idea | null {
+    const row = this.db.prepare('SELECT *, (SELECT count(*) FROM idea_votes WHERE idea_id = ideas.id) AS votes FROM ideas WHERE id = ?').get(id)
+    return row ? toIdea(row) : null
+  }
+
+  /** Oldest first. */
+  ideaVotes(ideaId: string): IdeaVote[] {
+    return this.db.prepare('SELECT run_id, reason, created_at FROM idea_votes WHERE idea_id = ? ORDER BY rowid').all(ideaId).map((row) => ({
+      runId: String(row['run_id']),
+      reason: String(row['reason']),
+      createdAt: String(row['created_at']),
+    }))
+  }
+
+  /** Marks an idea as accepted. `version` is the one of the bot that this saved, if any, and `change` what was made. */
+  acceptIdea(id: string, change: IdeaChange, version: number | null, by: Source): Idea {
+    return this.transaction(() => {
+      const idea = this.ideaToAccept(id, by)
+      this.db.prepare("UPDATE ideas SET status = 'accepted', decided_at = ?, decided_by = ?, version = ? WHERE id = ?").run(new Date().toISOString(), by, version === null ? null : String(version), id)
+      this.append(null, { type: 'idea.accepted', ideaId: id, botId: idea.botId, title: idea.title, change, version, by })
+      return this.getIdea(id) as Idea
+    })
+  }
+
+  /** Of an open idea. The bot's later briefings say it was denied, with the reason. */
+  denyIdea(id: string, reason: string | null, by: Source): Idea {
+    return this.transaction(() => {
+      const idea = this.ideaToDecide(id, 'open')
+      this.db.prepare("UPDATE ideas SET status = 'denied', deny_reason = ?, decided_at = ?, decided_by = ? WHERE id = ?").run(reason, new Date().toISOString(), by, id)
+      this.append(null, { type: 'idea.denied', ideaId: id, botId: idea.botId, title: idea.title, reason, by })
+      return this.getIdea(id) as Idea
+    })
+  }
+
+  /** A denied idea collects votes again. The votes it had are gone, so runs that voted before can vote again too. */
+  reopenIdea(id: string, by: Source): Idea {
+    return this.transaction(() => {
+      const idea = this.ideaToDecide(id, 'denied')
+      this.db.prepare('DELETE FROM idea_votes WHERE idea_id = ?').run(id)
+      this.db.prepare("UPDATE ideas SET status = 'collecting', deny_reason = NULL, decided_at = NULL, decided_by = NULL WHERE id = ?").run(id)
+      this.append(null, { type: 'idea.reopened', ideaId: id, botId: idea.botId, title: idea.title, by })
+      return this.getIdea(id) as Idea
+    })
+  }
+
+  /** In the window, the user can accept an idea before it has enough votes. Other programs have to wait for them. */
+  ideaToAccept(id: string, by: Source): Idea {
+    return this.ideaToDecide(id, by === 'user' ? 'open' : 'proposed')
+  }
+
+  /** Throws unless the idea can be decided that way. */
+  private ideaToDecide(id: string, wanted: 'proposed' | 'open' | 'denied'): Idea {
+    const idea = this.getIdea(id)
+    if (!idea) throw new Error(`There is no idea ${id}`)
+    if (wanted === 'denied') {
+      if (idea.status !== 'denied') throw new Error('Only a denied idea can be reopened')
+    } else if (!isOpen(idea)) {
+      throw new Error(`This idea was already ${idea.status}`)
+    } else if (wanted === 'proposed' && idea.status !== 'proposed') {
+      throw new Error('This idea does not have enough votes yet. Deny it, or ask for fewer votes in the bot’s settings')
+    }
+    return idea
+  }
+
+  /** Keeps an idea of the bot whose run this is, with the run's vote. An open idea for the same change gets the vote instead. */
+  suggestIdea(run: Run, { title, why, happened, change }: Omit<Extract<ImproveInput, { action: 'suggest' }>, 'action'>): { ideaId: string; isNew: boolean; records: AuditRecord[] } {
+    return this.transaction(() => {
+      const { id: runId, botId } = run
+      const ideas = this.listIdeas(botId)
+      const same = ideas.filter((idea) => isSameChange(idea.change, change))
+      const known = same.find(isOpen)
+      if (known) return { ideaId: known.id, isNew: false, records: this.voteForIdea(run, known.id, happened) }
+      if (same.some(({ status }) => status === 'denied')) throw new Error('The user turned this change down. Do not suggest it again')
+      const firstRunId = this.firstRunOf(run)
+      const count = Number(this.db.prepare('SELECT count(*) AS n FROM ideas WHERE bot_id = ? AND first_run_id = ?').get(botId, firstRunId)?.['n'])
+      if (count >= MAX_NEW_IDEAS) throw new Error(`A run can suggest at most ${MAX_NEW_IDEAS} new ideas`)
+      if (ideas.filter(isOpen).length >= MAX_OPEN_IDEAS) throw new Error('This bot has too many open ideas for another one. Vote for one of them if it would have helped')
+      const ideaId = shortId()
+      this.db
+        .prepare("INSERT INTO ideas (id, bot_id, first_run_id, title, why, change, status, created_at) VALUES (?, ?, ?, ?, ?, ?, 'collecting', ?)")
+        .run(ideaId, botId, firstRunId, title, why, JSON.stringify(change), new Date().toISOString())
+      const suggested = this.append(runId, { type: 'idea.suggested', ideaId, botId, title, why, change })
+      return { ideaId, isNew: true, records: [suggested, ...this.voteForIdea(run, ideaId, happened)] }
+    })
+  }
+
+  /** Counts once for a run and all that go on with its conversation. Without records, it had voted before. */
+  voteForIdea(run: Run, ideaId: string, reason: string): AuditRecord[] {
+    return this.transaction(() => {
+      const { id: runId, botId } = run
+      const idea = this.listIdeas(botId).find(({ id }) => id === ideaId)
+      if (!idea) throw new Error(`There is no idea ${ideaId}. Your briefing lists the ideas you can vote for`)
+      if (!isOpen(idea)) throw new Error(`The user already ${idea.status} idea ${ideaId}, so it takes no more votes`)
+      const { changes } = this.db
+        .prepare('INSERT OR IGNORE INTO idea_votes (idea_id, first_run_id, run_id, reason, created_at) VALUES (?, ?, ?, ?, ?)')
+        .run(ideaId, this.firstRunOf(run), runId, reason, new Date().toISOString())
+      if (changes === 0) return []
+      const voted = this.append(runId, { type: 'idea.voted', ideaId, botId, reason })
+      return [voted, ...this.proposeIdeas(botId, this.getBot(botId)?.config.ideaVotes ?? null, runId)]
+    })
+  }
+
+  /** Marks the ideas that have enough votes. They stay proposed if the user asks for more later. */
+  private proposeIdeas(botId: string, needed: number | null, runId: string | null): AuditRecord[] {
+    if (needed === null) return []
+    return this.listIdeas(botId).filter(({ status, votes }) => status === 'collecting' && votes >= needed).map(({ id, title, votes }) => {
+      this.db.prepare("UPDATE ideas SET status = 'proposed' WHERE id = ?").run(id)
+      return this.append(runId, { type: 'idea.proposed', ideaId: id, botId, title, votes })
+    })
+  }
+
+  /** The run that began the conversation which this one goes on with. */
+  private firstRunOf({ id, continues }: Run): string {
+    if (continues === null) return id
+    const earlier = this.getRun(continues)
+    return earlier ? this.firstRunOf(earlier) : continues
   }
 
   /** Remembers what a provider says about its models, for costs and checks. */
@@ -905,6 +1055,21 @@ const toSecret = (row: Row): Secret => ({
   name: String(row['name']),
   workspaceId: row['workspace_id'] === null ? null : String(row['workspace_id']),
   hosts: JSON.parse(String(row['hosts'])) as string[],
+})
+
+const toIdea = (row: Row): Idea => ({
+  id: String(row['id']),
+  botId: String(row['bot_id']),
+  title: String(row['title']),
+  why: String(row['why']),
+  change: IdeaChange.parse(JSON.parse(String(row['change']))),
+  status: IdeaStatus.parse(row['status']),
+  votes: Number(row['votes']),
+  createdAt: String(row['created_at']),
+  denyReason: row['deny_reason'] === null ? null : String(row['deny_reason']),
+  decidedAt: row['decided_at'] === null ? null : String(row['decided_at']),
+  decidedBy: row['decided_by'] === null ? null : Source.parse(row['decided_by']),
+  version: row['version'] === null ? null : Number(row['version']),
 })
 
 const toApproval = (row: Row): Approval => ({

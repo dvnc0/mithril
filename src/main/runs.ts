@@ -7,9 +7,11 @@ import type { SandboxRuntime } from '../sandbox/runtime.ts'
 import { NO_ALWAYS, standingFor, withStanding } from '../shared/always.ts'
 import { computerCommand, type ComputerUse } from '../shared/computer.ts'
 import { BotConfig, modelsOf, type Bot } from '../shared/bot.ts'
+import { describeIssues } from '../shared/document.ts'
 import { errorMessage } from '../shared/errors.ts'
 import { type AuditEvent, type Trial, type Run, type RunStatus, type RunUpdate, type Source, type WorkerEvent } from '../shared/events.ts'
 import { normalizeHost } from '../shared/hosts.ts'
+import { applyChange, ImproveInput } from '../shared/ideas.ts'
 import { buildInput, toolsOf, type McpServer } from '../shared/mcp.ts'
 import { visibleIn } from '../shared/workspace.ts'
 import { answerLimit, condenseLimit, costOf, type ModelRef } from '../shared/model.ts'
@@ -113,6 +115,7 @@ const MAX_BLOCKED = 20
 /** How long a stopped agent gets to hand over its conversation. */
 const LAST_WORDS_MS = 500
 const STEP_TIMEOUT_SEC = 600
+const ALREADY_VOTED = 'You already voted for this idea in this run, which counts once.'
 const MAX_STEP_FILE_BYTES = 100_000
 const MAX_ARTIFACT_BYTES = 200 * 1024 * 1024
 
@@ -807,18 +810,20 @@ export class RunManager {
       return this.finish(active, 'limit', 'Reached a limit for this run')
     }
     const container = active.container ?? ''
+    const improving = this.improving(active)
     this.launchWorker(active, {
       type: 'start',
       container,
       task,
       instructions: withReference(config.instructions, config.files),
-      briefing: writeBriefing(config, active.secrets, store.runApprovals(run.id), active.newComputer, store.listMemories(this.homeOf(run)).map(({ key }) => key)),
+      briefing: writeBriefing(config, active.secrets, store.runApprovals(run.id), active.newComputer, store.listMemories(this.homeOf(run)).map(({ key }) => key), improving),
       models: this.workerModels(active, only),
       limits: { maxTurns: remaining.turns, maxTokens: remaining.tokens },
       resume,
       earlier,
       fields,
       canSearch: Boolean(this.deps.search) && config.policy['web.search'] !== 'deny',
+      canImprove: improving !== null,
       tools: TOOL_NAMES.filter((name) => config.policy[name] !== 'deny'),
       connected: this.connectedTools(active).map(({ id, server, tool }) => ({ id, description: `[${server}] ${tool.description}`, inputSchema: tool.inputSchema })),
     })
@@ -901,14 +906,20 @@ export class RunManager {
     publish({ type: 'record', record })
   }
 
-  /** Bots that a test hands work to are part of the test. */
-  private testOf(run: Run): string | null {
+  /** The run that began the handoffs which led to this one, or the run itself. */
+  private rootOf(run: Run): Run {
     let root = run
     while (root.parentRunId !== null) {
       const parent = this.deps.store.getRun(root.parentRunId)
       if (!parent) break
       root = parent
     }
+    return root
+  }
+
+  /** Bots that a test hands work to are part of the test. */
+  private testOf(run: Run): string | null {
+    const root = this.rootOf(run)
     return root.test === null ? null : root.id
   }
 
@@ -1073,9 +1084,52 @@ export class RunManager {
       if (!this.deps.search || active.config.policy['web.search'] === 'deny') throw new Error('This bot may not search the web')
       return this.deps.search(redactText(request.query, active.hidden))
     }
+    if (request.kind === 'improve') return this.improve(active, request.input)
     const value = this.memory(active, request.action, request.key, request.value)
     if (request.action === 'remember') return `Remembered ${request.key}`
     return value ?? `There is no memory called ${request.key}`
+  }
+
+  /** What the briefing says about ideas, or null if the bot may not have any. What the settings say now counts, not when the run began. */
+  private improving(active: ActiveRun): Parameters<typeof writeBriefing>[5] {
+    const { store } = this.deps
+    const { run, config, trial } = active
+    const bot = store.getBot(run.botId)
+    if (!bot || bot.config.ideaVotes === null) return null
+    // Tests see none, so that they stay repeatable.
+    return { ideas: this.keepsIdeas(active) ? store.listIdeas(bot.id) : [], stepId: workflowFor(config, trial) && this.stepInProgress(active) }
+  }
+
+  /** What happens in a test or a tried step says nothing about real work, also for bots they hand work to. */
+  private keepsIdeas({ run }: ActiveRun): boolean {
+    const root = this.rootOf(run)
+    return root.test === null && settingsIn(this.deps.store.runEvents(root.id).map(({ event }) => event)).trial === null
+  }
+
+  /** Keeps an idea of the bot for its own setup, or a vote for one. Like the briefing, the answer does not say how many votes there are or are needed. */
+  private improve(active: ActiveRun, given: Record<string, unknown>): string {
+    const { store, publish } = this.deps
+    const { run, hidden } = active
+    const bot = store.getBot(run.botId)
+    if (!bot || bot.config.ideaVotes === null) throw new Error('This bot may not suggest improvements')
+    if (!this.keepsIdeas(active)) return 'This run is only a test, so ideas and votes are not kept. Go on with your task.'
+    const checked = ImproveInput.safeParse(redactDeep(given, hidden))
+    if (!checked.success) throw new Error(describeIssues(checked.error))
+    const input = checked.data
+    // Checking also rewrites, such as hosts in small letters, which can bring a secret back.
+    if (JSON.stringify(redactDeep(input, hidden)) !== JSON.stringify(input)) throw new Error('This holds a secret value. Leave it out')
+    if (input.action === 'vote') {
+      const records = store.voteForIdea(run, input.id, input.how)
+      for (const record of records) publish({ type: 'record', record })
+      return records.length > 0 ? 'Your vote is noted.' : ALREADY_VOTED
+    }
+    // A run can use older settings, but the user would change the current ones.
+    const { problem } = applyChange(bot.config, input.change)
+    if (problem !== null && input.change.kind !== 'note') throw new Error(problem)
+    const { ideaId, isNew, records } = store.suggestIdea(run, input)
+    for (const record of records) publish({ type: 'record', record })
+    if (records.length === 0) return ALREADY_VOTED
+    return isNew ? `Your idea is noted as ${ideaId}.` : `Idea ${ideaId} already asks for this change, so this counts as your vote for it.`
   }
 
   /** Names of bots, secrets and connections mean what they mean in the bot's workspace. */

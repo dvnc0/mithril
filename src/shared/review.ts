@@ -61,6 +61,8 @@ const CHECKS: Record<keyof BotConfig, Check> = {
   schedule: (before, after) => (same(before.schedule, after.schedule) ? [] : ['Changes when it runs by itself']),
   trigger: (before, after) => (same(before.trigger, after.trigger) ? [] : [after.trigger ? `Starts by itself when ${describeTrigger(after.trigger)}` : 'No longer starts when there is news']),
   saveTo: (before, after) => (after.saveTo === null || before.saveTo === after.saveTo ? [] : [`Puts the files it saves into ${after.saveTo}`]),
+  // Ideas are only collected. The user decides about each one.
+  ideaVotes: () => [],
   // They run only when the user asks, with the access the bot already has.
   tests: () => [],
   // Like instructions, they give no access.

@@ -1,6 +1,7 @@
 import { z } from 'zod'
 import { BotConfig } from './bot.ts'
 import type { Chat } from './chat.ts'
+import { IdeaChange } from './ideas.ts'
 import { ApprovalSubject, type Approval } from './policy.ts'
 import { Software } from './software.ts'
 import { Verdict } from './test.ts'
@@ -113,6 +114,17 @@ export const AuditEvent = z.discriminatedUnion('type', [
   }),
   z.object({ type: z.literal('approval.requested'), approvalId: z.string(), subject: ApprovalSubject }),
   z.object({ type: z.literal('approval.decided'), approvalId: z.string(), subject: ApprovalSubject, approved: z.boolean(), answer: z.string().nullable().default(null), by: Source.default('user') }),
+  /** A bot had an idea for its own setup. Its first vote comes right after. */
+  z.object({ type: z.literal('idea.suggested'), ideaId: z.string(), botId: z.string(), title: z.string(), why: z.string(), change: IdeaChange }),
+  /** `reason` says how the idea would have helped in this run. */
+  z.object({ type: z.literal('idea.voted'), ideaId: z.string(), botId: z.string(), reason: z.string() }),
+  /** An idea has enough votes, because of a vote or because the user asks for fewer now. */
+  z.object({ type: z.literal('idea.proposed'), ideaId: z.string(), botId: z.string(), title: z.string(), votes: z.number() }),
+  /** `change` is what was made, with the user's edits. `version` is the one it saved, and null if it saved none: for a note, or when the bot already had it. */
+  z.object({ type: z.literal('idea.accepted'), ideaId: z.string(), botId: z.string(), title: z.string(), change: IdeaChange, version: z.number().nullable(), by: Source }),
+  z.object({ type: z.literal('idea.denied'), ideaId: z.string(), botId: z.string(), title: z.string(), reason: z.string().nullable(), by: Source }),
+  /** A denied idea collects votes again, from none. */
+  z.object({ type: z.literal('idea.reopened'), ideaId: z.string(), botId: z.string(), title: z.string(), by: Source }),
   /** The bot is done with a test, and a model starts to compare its answer with what was expected. */
   z.object({ type: z.literal('test.judging') }),
   z.object({ type: z.literal('test.finished'), test: z.string(), ...Verdict.shape }),
@@ -127,7 +139,9 @@ export const AuditEvent = z.discriminatedUnion('type', [
     action: z.enum(['created', 'updated', 'deleted', 'reset', 'moved', 'paused', 'resumed']),
     detail: z.unknown(),
     /** For bots: what made the change, if not an ordinary save. */
-    from: z.enum(['folder', 'restore']).optional(),
+    from: z.enum(['folder', 'restore', 'idea']).optional(),
+    /** For bots: the idea that was accepted, if that made the change. */
+    ideaId: z.string().optional(),
     /** For bots: where it lives. Missing in logs from before workspaces. */
     workspaceId: z.string().optional(),
   }),

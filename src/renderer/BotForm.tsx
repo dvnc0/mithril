@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import type { Bot, BotConfig } from '../shared/bot.ts'
+import { DEFAULT_IDEA_VOTES, type Bot, type BotConfig } from '../shared/bot.ts'
 import type { BotConnection, McpServer } from '../shared/mcp.ts'
 import type { PolicyChoice } from '../shared/policy.ts'
 import type { Provider } from '../shared/provider.ts'
@@ -210,6 +210,18 @@ export function BotForm({ config, providers, secrets, servers, saved, onChange, 
               />
             </Field>
           </div>
+        </div>
+      </fieldset>
+      <fieldset className="card">
+        <legend>Ideas from the bot</legend>
+        <div className="stack">
+          <label className="check">
+            <input type="checkbox" checked={config.ideaVotes !== null} onChange={(event) => update({ ideaVotes: event.target.checked ? DEFAULT_IDEA_VOTES : null })} />
+            <span>
+              Let the bot suggest improvements to its own setup <span className="hint">Its later runs vote for ideas that would have helped them. Nothing changes by itself</span>
+            </span>
+          </label>
+          {config.ideaVotes !== null && <NumberField label="Votes before an idea is proposed" value={config.ideaVotes} step={1} onChange={(ideaVotes) => update({ ideaVotes })} />}
         </div>
       </fieldset>
       <fieldset className="card">

@@ -60,7 +60,7 @@ access to the loop, the policy, the audit log, or provider keys.
 - Processes inside use a loopback forwarder to the egress socket. VNC also uses a Unix socket, so no
   ports are published.
 - Tools: `shell`, `file_*`, `computer` (screenshot, click, type, key, scroll), `browser`
-  (Playwright over CDP in the same visible Chromium), `save_artifact`.
+  (Playwright over CDP in the same visible Chromium), `save_artifact`, `improve`.
 
 Validated in a spike: a container with these restrictions (default seccomp) cannot open direct
 connections (`ENETUNREACH`), but reaches the host proxy through the mounted socket.
@@ -120,6 +120,7 @@ connections: [{ server: tracker, tools: [create_issue] }]   # tools: null means 
 policy: { shell: allow, browser: allow, computer: deny, secrets.use: ask, network.newDomain: ask, mcp.use: ask }
 commands: { only: [], never: ["*.env"] }   # narrows the shell policy
 limits: { maxTurns: 60, maxTokens: 500000, maxMinutes: 30, maxCostUsd: 2 }
+ideaVotes: 5   # votes before an idea of the bot is proposed; null turns ideas off
 workflow:
   steps:
     - { id: fetch, type: agent, prompt: "Collect PRs merged since the last tag" }
@@ -148,7 +149,7 @@ inside the container, so they cannot lead to host files.
 
 - Append-only SQLite events: run, step, model call (model, tokens, cost, routing reason), tool call
   (arguments, result, duration), approval, secret use (name and host only), network request, file
-  transfer, and config change.
+  transfer, idea, vote and the user's decision about an idea, and config change.
 - Each event stores the hash of the previous one; "Verify log" detects edits. This is tamper-evident,
   not tamper-proof: someone controlling the host account could rebuild the chain.
 - Screenshots and large outputs are stored as content-addressed blobs.
@@ -157,7 +158,7 @@ inside the container, so they cannot lead to host files.
 
 ### Screens
 
-Bots · Bot editor (Form / Canvas / YAML tabs) · Live run (desktop, transcript, approvals, stop,
+Overview · Bots · Bot editor (Form / Canvas / YAML tabs) · Improvements (ideas from the bot) · Live run (desktop, transcript, approvals, stop,
 take control) · Runs and audit · Connections · Secrets · Providers
 
 ## Commands
@@ -424,6 +425,10 @@ Known limits:
   so it can arrive twice. After that, a desktop notification says so, once until a message gets through.
 - Requests of one run are gathered for three seconds. Failures that will be tried again, handed-off runs, and runs the user
   stopped are not reported.
+- **Kinds:** `needs`, `failed`, `finished`, `message` and `idea`, each chosen in the settings. `idea` is told once for each
+  `idea.proposed` that a vote publishes, so not again for later votes or after a restart, and again after a reopened idea is
+  proposed anew. Saving a bot with fewer votes needed is the user's own doing and is not told. It carries no code: ideas are
+  decided in Mithril, the CLI or MCP only.
 
 ### Answers from elsewhere
 
@@ -537,6 +542,44 @@ Known limits:
   files are created exclusively, so nothing is replaced and no link is followed. A change to `saveTo` in a file waits for review. It cannot be the folder
   the bot's own trigger watches.
 
+### Ideas from bots
+
+- **A bot suggests changes to its own setup** with the `improve` tool, for agents and agent steps. An idea holds one change: `instructions` (add text, or
+  replace an exact passage, also in the prompt of a named agent step), `site`, `software`, or `note` for what only the user can do. Nothing applies an
+  idea but the user.
+- **Votes are for runs, not calls.** The key is the idea and the first run of a conversation, so a pause, a restart or a follow-up cannot vote again. The
+  suggesting run is the first vote. Suggesting the change of an open idea again is a vote for it. Each handoff is a run of
+  the bot that receives the work, so several handoffs from one run are several votes. Tests and tried steps store nothing, nor do bots they hand work
+  to, and their briefing lists no ideas. The run that began the handoffs decides this, as read from the log, so it also holds after a restart.
+- **Status:** `collecting`, `proposed`, `accepted` or `denied`. An idea is proposed when its votes reach `ideaVotes`, which is checked with each vote and each time the bot is
+  saved, by whatever saves it. It only goes back when the user reopens a denied idea. Only open ideas take votes, and a change the user denied cannot be suggested again.
+- **The bot does not learn the numbers.** The briefing lists ids and titles, and neither it nor the tool says how many votes there are or are needed, since a
+  model could work towards the number. Titles are quoted, as they can come from a web page.
+- **A change is checked against the current settings,** not those the run began with, by the function that makes it (`applyChange`). Known secret values are
+  removed first, and an idea is refused if checking it brings one back. Another bot's idea looks like one that does not exist.
+- **Nothing in an idea is hidden:** control characters, private use characters and known ones that are invisible or reorder text are refused. U+200C, U+200D and U+FE0F stay
+  allowed, since emoji and several languages need them. So does everything in a passage to replace, which has to be copied exactly. Changes that do the same count as one, whatever the spelling of a Python package.
+- **Limits:** 3 new ideas for each run, counted like votes, and 30 open ideas for each bot. The briefing lists up to 30 open and 30 denied ones.
+- **The user decides** with `ideas:list`, `ideas:accept`, `ideas:deny` and `ideas:reopen` (`src/main/ideas.ts`), from the window, the CLI or MCP. Bots cannot
+  reach these: the `improve` tool only suggests and votes, and the control socket is never mounted into a container.
+- **Accepting** is for proposed ideas. Only the user in the window (`by: user`) can also accept one that is still collecting votes; the CLI and MCP are refused. It applies the change to the bot's current settings with `applyChange`, runs the checks of any save, and saves
+  a version with `from: idea` and the idea's id, which `bots:restore` can undo. Linked folders follow. Runs that already started keep their settings.
+- **Stale decisions are refused.** `ideas:list` gives each bot's `seen`: the log number of its last save, which every save makes larger. Accepting needs it,
+  and does nothing if the bot was saved since. After the checks, which can wait, one transaction checks again that the idea can still be accepted and `seen`
+  still current, then saves, marks the idea and logs it. So two accepts apply once, and the second is told the idea was already accepted.
+- **Nothing is saved** if the change no longer fits the current settings, such as a passage to replace that is gone, or if the checks fail. The idea stays
+  proposed. If the bot already has what the idea asks for, the idea is accepted without a new version.
+- **Accept with edits:** for `instructions`, the user's `text` takes the place of the bot's, and is checked like an idea's. Other kinds take no edits.
+- **The window previews what accepting does** with the same functions (`editedChange`, `applyChange`), as a diff of the saved settings, next to the change word for
+  word as plain text and the `reviewReasons`. It asks for the settings after `seen`, so `seen` never stands for newer settings than those shown. Accept is off
+  while the bot has unsaved edits, except for a note, and when the change no longer fits.
+- **The overview** lists proposed ideas of all bots, and a row opens that idea in the bot's Improvements tab.
+- **A note** is accepted by marking it done. It changes no settings, so `seen` is required but not compared.
+- **Denying** is for open ideas, with an optional reason of one line, up to 500 characters and nothing hidden. The briefing quotes it next to the title.
+  **Reopening** a denied idea deletes its votes and reason, and it collects votes from none.
+- Ideas belong to the bot and are deleted with it. The log keeps `idea.suggested`, `idea.voted`, `idea.proposed`, and the user's `idea.accepted`
+  (with the change as made and the version saved), `idea.denied` (with the reason) and `idea.reopened`. Each decision records `by`: `user`, `cli` or `mcp`.
+
 ### Build chat
 
 - **The assistant only proposes.** It runs in the same kind of worker process as a bot, but with no container and five tools of its own: propose a
@@ -557,6 +600,7 @@ Known limits:
 | Bots can create user namespaces, for Chromium's sandbox | Other namespace types stay blocked; a microVM backend would remove the risk |
 | Web pages can prompt-inject a bot | Assume it happens: egress, secret, and export controls sit outside the LLM |
 | A misled bot can store misleading memories that affect later runs | Memory grants no access; policies still apply; the user can change and delete entries |
+| A misled bot can suggest a harmful change to itself, and later runs can vote for it | Votes grant nothing: an idea never changes the bot by itself, and a note never can. Voters see only the title, so votes do not vouch for the change, and the user must be shown all of it before accepting. Accepting is refused if the bot changed after the user looked |
 | A connected tool's description or answer can mislead a bot | Calls ask first by default; tools are chosen per bot; other policies still apply |
 | A bot can leak data to a domain it is allowed to use | Narrow allowlists and audit; cannot be fully prevented |
 | Someone who can change a linked folder can change its bots | Added access waits for review; a workspace can review everything |

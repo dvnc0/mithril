@@ -13,13 +13,13 @@ import { xdotool } from '../shared/computer.ts'
 let close = () => {}
 afterEach(() => close())
 
-async function run(replies: Reply[], options: Partial<EngineDeps> & { maxTurns?: number; resume?: PausedState; plain?: boolean; builder?: boolean; tools?: ToolName[]; strategy?: Routing['strategy']; others?: string[]; connected?: WorkerStart['connected']; maxAnswer?: number; condenseAt?: number; fields?: WorkerStart['fields']; canSearch?: boolean; earlier?: Conversation; task?: string } = {}) {
+async function run(replies: Reply[], options: Partial<EngineDeps> & { maxTurns?: number; resume?: PausedState; plain?: boolean; builder?: boolean; tools?: ToolName[]; strategy?: Routing['strategy']; others?: string[]; connected?: WorkerStart['connected']; maxAnswer?: number; condenseAt?: number; fields?: WorkerStart['fields']; canSearch?: boolean; canImprove?: boolean; earlier?: Conversation; task?: string } = {}) {
   const mock = await startMockOpenAI(replies)
   close = mock.close
   const events: WorkerEvent[] = []
   const deltas: Delta[] = []
   const commands: string[] = []
-  const { maxTurns = 10, resume = null, plain = false, builder = false, tools = ['shell'], strategy = 'single', others = [], connected = [], maxAnswer = null, condenseAt = 50_000, fields = [], canSearch = false, earlier = null, task = 'Do it', ...deps } = options
+  const { maxTurns = 10, resume = null, plain = false, builder = false, tools = ['shell'], strategy = 'single', others = [], connected = [], maxAnswer = null, condenseAt = 50_000, fields = [], canSearch = false, canImprove = false, earlier = null, task = 'Do it', ...deps } = options
   const connection = { baseUrl: mock.baseUrl, api: 'chat', apiKey: 'sk-test-key', maxAnswer, condenseAt } as const
   const outcome = await runAgent(
     {
@@ -28,6 +28,7 @@ async function run(replies: Reply[], options: Partial<EngineDeps> & { maxTurns?:
       task,
       fields,
       canSearch,
+      canImprove,
       earlier,
       instructions: 'Be brief',
       models: {
@@ -237,6 +238,26 @@ test('an agent can use its memory', async () => {
   })
   expect(asked).toEqual([{ kind: 'memory', action: 'recall', key: 'city', value: '' }])
   expect(JSON.stringify(requests[1]?.body)).toContain('Paris')
+})
+
+test('an agent can suggest improvements only if its bot may', async () => {
+  const asked: unknown[] = []
+  const input = { action: 'suggest', title: 'Allow owls', why: 'w', happened: 'h', change: { kind: 'site', hosts: ['owls.dev'] } }
+  const { requests } = await run([{ tool: { name: 'improve', input } }, { text: 'ok' }], {
+    canImprove: true,
+    host: async (request) => {
+      asked.push(request)
+      return 'Noted'
+    },
+  })
+  expect(asked).toEqual([{ kind: 'improve', input }])
+  expect(JSON.stringify(requests[1]?.body)).toContain('Noted')
+  close()
+  const without = await run([{ text: 'ok' }])
+  expect(JSON.stringify(without.requests[0]?.body['tools'])).not.toContain('improve')
+  close()
+  const building = await run([{ text: 'ok' }], { builder: true, canImprove: true })
+  expect(JSON.stringify(building.requests[0]?.body['tools'])).not.toContain('"improve"')
 })
 
 test('a model is not called until the call is logged', async () => {
