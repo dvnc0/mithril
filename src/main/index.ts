@@ -29,7 +29,7 @@ import { McpHub } from './mcp.ts'
 import { Search } from './search.ts'
 import { autostartFile, BACKGROUND_FLAG, setStartAtLogin, startsAtLogin } from './autostart.ts'
 import { applyRestore, createBackup, restoreComputers, stageRestore } from './backup.ts'
-import { Planned, Scheduler } from './scheduler.ts'
+import { isWorthRetry, Planned, Scheduler } from './scheduler.ts'
 import { Spending, upkeepOf } from './spending.ts'
 import { Storage } from './storage.ts'
 import { TestQueue, withTests } from './tests.ts'
@@ -195,7 +195,7 @@ async function main(): Promise<void> {
     store,
     reach,
     ask: (workspaceId, settings, approvals) => answers.ask(workspaceId, settings, approvals),
-    willRetry: (runId) => scheduler.willRetry(runId),
+    willRetry: (runId) => scheduler.willRetry(runId) || triggers.willRetry(runId),
     onRecord: (record) => send('run:update', { type: 'record', record }),
     onProblem: notify,
   })
@@ -227,7 +227,7 @@ async function main(): Promise<void> {
       notices.update(update)
       if (update.type === 'record' && update.record.event.type === 'model.result') spending.check()
       if (update.type === 'run' || update.type === 'approval') {
-        if (update.type === 'run' && update.run.status === 'failed' && store.runEvents(update.run.id).some(({ event }) => event.type === 'run.started' && event.trigger === 'trigger')) {
+        if (update.type === 'run' && isWorthRetry(update.run) && !triggers.willRetry(update.run.id) && store.runEvents(update.run.id).some(({ event }) => event.type === 'run.started' && event.trigger === 'trigger')) {
           notify(`${update.run.botName} failed`, update.run.reason ?? 'See its log for what went wrong')
         }
         if (update.type === 'run' && isOver(update.run)) tests.ended(update.run)
@@ -282,10 +282,12 @@ async function main(): Promise<void> {
     isFull: (starting) => isFull(starting) || scheduler.hasQueued(),
     files: filesIn,
     ask: (bot, via) => reach.use(bot.workspaceId, via, makeNotice('', '', '', ''), { publicOnly: true }),
-    start: async (bot, trigger, { text }) => {
+    prepare: async (bot, trigger, { text }) => {
       const news = trigger.type === 'folder' ? await addUpload(bot.id, text, await readNewFile(trigger.folder, text)) : text
-      runs.start(bot, newTask(trigger.task, trigger.type === 'folder', news), { trigger: 'trigger' })
+      return newTask(trigger.task, trigger.type === 'folder', news)
     },
+    start: (bot, task) => runs.start(bot, task, { trigger: 'trigger' }).id,
+    runOf: (id) => store.getRun(id),
     problem: (bot, reason) => {
       store.append(null, { type: 'trigger.failed', botId: bot.id, reason })
       notify(`The trigger of ${bot.config.name} has a problem`, reason)
@@ -630,12 +632,15 @@ async function main(): Promise<void> {
     },
     'runs:say': async ({ runId, text }, source) => {
       await ready()
-      return runs.say(runId, text, source)
+      const run = runs.say(runId, text, source)
+      triggers.continued(runId, run.id)
+      return run
     },
     'runs:continue': async (id, source) => {
       await ready()
       const run = runs.continueRun(id, source)
       scheduler.continued(id)
+      triggers.continued(id)
       return run
     },
     'runs:tryStep': async ({ botId, config: draft, step, values }, source) => {

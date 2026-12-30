@@ -59,17 +59,23 @@ export function ScheduleFields({ config, onChange }: Props) {
               <option value="late">Run once as soon as possible</option>
             </select>
           </Field>
-          <Field label="If a run fails" hint="A new try starts over, so anything the bot already did may happen twice">
-            <select value={schedule.retries} onChange={(event) => onChange({ ...schedule, retries: Number(event.target.value) })}>
-              <option value={0}>Tell me</option>
-              <option value={1}>Try once more, then tell me</option>
-              <option value={2}>Try twice more, then tell me</option>
-              <option value={3}>Try three times more, then tell me</option>
-            </select>
-          </Field>
+          <RetriesField retries={schedule.retries} onChange={(retries) => onChange({ ...schedule, retries })} />
         </div>
       )}
       {valid && <p className="hint">Next run: {nextTime(schedule, new Date()).toLocaleString()}</p>}
     </div>
+  )
+}
+
+export function RetriesField({ retries, onChange }: { retries: number; onChange: (retries: number) => void }) {
+  return (
+    <Field label="If a run fails" hint="A new try starts over, so anything the bot already did may happen twice">
+      <select value={retries} onChange={(event) => onChange(Number(event.target.value))}>
+        <option value={0}>Tell me</option>
+        <option value={1}>Try once more, then tell me</option>
+        <option value={2}>Try twice more, then tell me</option>
+        <option value={3}>Try three times more, then tell me</option>
+      </select>
+    </Field>
   )
 }

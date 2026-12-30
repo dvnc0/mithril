@@ -11,7 +11,7 @@ type Deps = {
   reach: Reach
   /** Words a request for the user, with codes if they can answer from elsewhere. */
   ask: (workspaceId: string, settings: NoticeSettings, approvals: Approval[]) => { text: string; logged: string }
-  /** A scheduled run that failed but will be tried again is not worth a message yet. */
+  /** A run that failed but will be tried again is not worth a message yet. */
   willRetry: (runId: string) => boolean
   onRecord: (record: AuditRecord) => void
   /** Tells the user on this computer that a message could not be sent. */
