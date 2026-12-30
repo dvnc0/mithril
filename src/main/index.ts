@@ -586,6 +586,8 @@ async function main(): Promise<void> {
     ...ideaHandlers({
       store, check,
       changed: async () => {
+        // Writing the files can take a moment, in which the window must not save the settings from before.
+        send('data:changed')
         await folders.sync()
         send('data:changed')
       },

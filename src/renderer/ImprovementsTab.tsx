@@ -1,4 +1,4 @@
-import { useContext, useEffect, useMemo, useState, type Dispatch, type SetStateAction } from 'react'
+import { useContext, useEffect, useMemo, useRef, useState, type Dispatch, type SetStateAction } from 'react'
 import type { BotConfig } from '../shared/bot.ts'
 import { describeChange, SOURCE_NAMES } from '../shared/describe.ts'
 import { toYaml } from '../shared/document.ts'
@@ -10,7 +10,10 @@ import { call } from './api.ts'
 import { Diff, ErrorNote, Field, OpenRun, useAction } from './ui.tsx'
 import { countVotes, type LoadedIdeas } from './useIdeas.ts'
 
-export type IdeaTexts = Record<string, string | undefined>
+/** What the user wrote about an idea and did not send yet. `text` is there once it differs from the bot's. */
+type IdeaDraft = { text?: string | undefined; reason?: string }
+/** By the id of the idea. */
+export type IdeaDrafts = Record<string, IdeaDraft | undefined>
 type ListedIdea = LoadedIdeas['ideas'][number]
 
 type Props = {
@@ -22,9 +25,8 @@ type Props = {
   /** The idea to scroll to. */
   wanted: string | null
   onShown: () => void
-  /** What the user wrote in the place of the text of an idea, by its id. */
-  texts: IdeaTexts
-  onTexts: Dispatch<SetStateAction<IdeaTexts>>
+  drafts: IdeaDrafts
+  onDrafts: Dispatch<SetStateAction<IdeaDrafts>>
   onReload: () => Promise<void>
   onOpenSettings: () => void
 }
@@ -32,20 +34,37 @@ type Props = {
 const cardId = (ideaId: string) => `idea-${ideaId}`
 
 /** What the bot suggested for its own setup, for the user to decide. */
-export function ImprovementsTab({ loaded, loadError, providers, dirty, wanted, onShown, texts, onTexts, onReload, onOpenSettings }: Props) {
+export function ImprovementsTab({ loaded, loadError, providers, dirty, wanted, onShown, drafts, onDrafts, onReload, onOpenSettings }: Props) {
   const { busy, error, run: act } = useAction()
   const [decidedId, setDecidedId] = useState<string | null>(null)
   const [outcome, setOutcome] = useState<string | null>(null)
+  const outcomeNote = useRef<HTMLParagraphElement>(null)
+  const usedButton = useRef<Element>(null)
+  /** Another object after each decision, once the ideas are up to date. */
+  const [settled, setSettled] = useState<{ ideaId: string; worked: boolean } | null>(null)
   useEffect(() => {
-    const card = wanted === null ? null : document.getElementById(cardId(wanted))
+    if (wanted === null || !loaded) return
+    // Also if it is gone, so that it does not take the focus later.
+    onShown()
+    const card = document.getElementById(cardId(wanted))
     if (!card) return
     // It may have been decided meanwhile, and those are folded away.
     const folded = card.closest('details')
     if (folded) folded.open = true
     card.scrollIntoView({ block: 'start' })
     card.focus({ preventScroll: true })
-    onShown()
   }, [wanted, loaded])
+  // The button that was used is gone or was off for a moment, which leaves the keyboard nowhere.
+  useEffect(() => {
+    if (!settled) return
+    const card = document.getElementById(cardId(settled.ideaId))
+    const focused = document.activeElement
+    // The user may have gone on elsewhere, or be typing in the card.
+    if (focused && focused !== document.body && focused !== usedButton.current) return
+    if (!settled.worked) card?.focus({ preventScroll: true })
+    // A card that is folded away takes no focus.
+    if (settled.worked || document.activeElement !== card) outcomeNote.current?.focus({ preventScroll: true })
+  }, [settled])
   if (!loaded) return <ErrorNote message={loadError} />
   const { ideas, config, seen } = loaded
   const proposed = ideas.filter(({ status }) => status === 'proposed')
@@ -54,14 +73,20 @@ export function ImprovementsTab({ loaded, loadError, providers, dirty, wanted, o
   /** Tells the buttons of one idea from those of the others. */
   const nameOf = ({ id, title }: ListedIdea) => (ideas.some((other) => other.id !== id && other.title === title) ? `${title} (${id})` : title)
   const decide = (ideaId: string, work: () => Promise<string>) => {
+    // Enter in the field for the reason also denies, and then the focus is there.
+    usedButton.current = document.activeElement instanceof HTMLButtonElement ? document.activeElement : null
     setDecidedId(ideaId)
     setOutcome(null)
     void act(async () => {
+      let worked = false
       try {
         setOutcome(await work())
+        worked = true
       } finally {
-        // Also when it was refused, since then something else changed.
-        await onReload()
+        // Also when it was refused, since then something else changed. What the decision came to matters more than a failure here.
+        await onReload().catch(() => {})
+        if (worked) onDrafts((current) => ({ ...current, [ideaId]: undefined }))
+        setSettled({ ideaId, worked })
       }
     })
   }
@@ -69,17 +94,18 @@ export function ImprovementsTab({ loaded, loadError, providers, dirty, wanted, o
     list.map((idea) => (
       <IdeaCard
         key={idea.id} idea={idea} name={nameOf(idea)} config={config} providers={providers} dirty={dirty} busy={busy} error={idea.id === decidedId ? error : null} onOpenSettings={onOpenSettings}
-        text={texts[idea.id]} onText={(text) => onTexts((current) => ({ ...current, [idea.id]: text }))}
+        draft={drafts[idea.id] ?? {}} onDraft={(edit) => onDrafts((current) => ({ ...current, [idea.id]: { ...current[idea.id], ...edit } }))}
         onAccept={() =>
           decide(idea.id, async () => {
-            const text = texts[idea.id]
+            const text = drafts[idea.id]?.text
             const { version } = await call('ideas:accept', { id: idea.id, seen, ...(text !== undefined && { text }) })
             if (idea.change.kind === 'note') return `Marked “${idea.title}” as done.`
             return version === null ? `Accepted “${idea.title}”. The bot already had this, so nothing changed.` : `Accepted “${idea.title}”. Settings and History show the change.`
           })
         }
-        onDeny={(reason) =>
+        onDeny={() =>
           decide(idea.id, async () => {
+            const reason = drafts[idea.id]?.reason ?? ''
             await call('ideas:deny', { id: idea.id, ...(reason.trim() !== '' && { reason }) })
             return `Denied “${idea.title}”.`
           })
@@ -88,11 +114,11 @@ export function ImprovementsTab({ loaded, loadError, providers, dirty, wanted, o
     ))
   return (
     <div className="ideas">
-      <p className="hint" role="status">{outcome}</p>
+      <p ref={outcomeNote} className="hint" role="status" tabIndex={-1}>{outcome}</p>
       {![...proposed, ...collecting].some(({ id }) => id === decidedId) && <ErrorNote message={error} />}
       {ideas.length === 0 && (
         <p className="empty">
-          {config.ideaVotes === null ? 'This bot may not suggest improvements. You can let it under “Ideas from the bot” in Settings.' : 'No ideas yet. When its setup holds the bot back, it can suggest a change.'}
+          {config.ideaVotes === null ? 'This bot may not suggest improvements. You can allow this under “Ideas from the bot” in Settings.' : 'No ideas yet. When its setup holds the bot back, it can suggest a change.'}
         </p>
       )}
       {proposed.length > 0 && (
@@ -118,7 +144,7 @@ export function ImprovementsTab({ loaded, loadError, providers, dirty, wanted, o
                 onReopen={() =>
                   decide(idea.id, async () => {
                     await call('ideas:reopen', { id: idea.id })
-                    return `Reopened “${idea.title}”. It collects votes from none.`
+                    return `Reopened “${idea.title}”. It starts collecting votes again from zero.`
                   })
                 }
               />
@@ -140,7 +166,7 @@ function previewOf(config: BotConfig, idea: IdeaChange, text: string | undefined
     if (change.kind === 'note') return none
     const applied = applyChange(config, change)
     if (applied.problem !== null) {
-      return applied.isDone ? { ...none, change, note: `${applied.problem}, so accepting this saves nothing.` } : { ...none, change, problem: `This change does not fit the bot’s settings now. ${applied.problem}` }
+      return applied.isDone ? { ...none, change, note: `${applied.problem}, so accepting this saves nothing.` } : { ...none, change, problem: `This change does not fit the bot’s settings now. ${applied.problem}${/[.!?]$/.test(applied.problem) ? '' : '.'} You can deny it, and the bot reads your reason.` }
     }
     if (canonical(applied.config) === canonical(config)) return { ...none, change, note: 'The bot already has this, so accepting it saves nothing.' }
     return { ...none, change, after: applied.config }
@@ -157,19 +183,17 @@ type CardProps = {
   dirty: boolean
   busy: boolean
   error: string | null
-  /** Undefined while it is the bot's own. */
-  text: string | undefined
-  onText: (text: string | undefined) => void
+  draft: IdeaDraft
+  onDraft: (edit: IdeaDraft) => void
   onAccept: () => void
-  onDeny: (reason: string) => void
+  onDeny: () => void
   onOpenSettings: () => void
 }
 
-function IdeaCard({ idea, name, config, providers, dirty, busy, error, text, onText, onAccept, onDeny, onOpenSettings }: CardProps) {
+function IdeaCard({ idea, name, config, providers, dirty, busy, error, draft: { text, reason = '' }, onDraft, onAccept, onDeny, onOpenSettings }: CardProps) {
   const suggested = idea.change
   const openRun = useContext(OpenRun)
   const [startsEdited] = useState(text !== undefined)
-  const [reason, setReason] = useState('')
   const { change, after, note, problem } = useMemo(() => previewOf(config, idea.change, text), [config, idea, text])
   const diff = useMemo(() => after && { before: toYaml(config, providers), after: toYaml(after, providers), reasons: reviewReasons(config, after) }, [config, after, providers])
   const id = cardId(idea.id)
@@ -185,17 +209,17 @@ function IdeaCard({ idea, name, config, providers, dirty, busy, error, text, onT
         <blockquote className="prose">{idea.why}</blockquote>
       </div>
       <div>
-        <p className="hint">{isNote ? 'Only you can do this' : text === undefined ? 'The change, word for word' : 'The change with your text, word for word'}</p>
+        <p className="hint">{isNote ? 'Only you can do this' : change === suggested ? 'The change, word for word' : 'The change with your text, word for word'}</p>
         <pre className="change">{describeChange(change)}</pre>
       </div>
       {suggested.kind === 'instructions' && (
         <details open={startsEdited}>
           <summary aria-label={`Edit the text of ${name}`}>Edit the text</summary>
           <Field label="Text to use" hint={suggested.replace === '' ? undefined : 'It takes the place of the same passage as before. Blank: the passage is only removed'}>
-            <textarea aria-label={`Text to use for ${name}`} rows={6} value={text ?? suggested.text} onChange={({ target: { value } }) => onText(value === suggested.text ? undefined : value)} />
+            <textarea aria-label={`Text to use for ${name}`} rows={6} value={text ?? suggested.text} onChange={({ target: { value } }) => onDraft({ text: value === suggested.text ? undefined : value })} />
           </Field>
           {text !== undefined && (
-            <button type="button" className="quiet" aria-label={`Use the bot’s text for ${name}`} onClick={() => onText(undefined)}>
+            <button type="button" className="quiet" aria-label={`Use the bot’s text for ${name}`} onClick={() => onDraft({ text: undefined })}>
               Use the bot’s text
             </button>
           )}
@@ -240,7 +264,7 @@ function IdeaCard({ idea, name, config, providers, dirty, busy, error, text, onT
         className="actions"
         onSubmit={(event) => {
           event.preventDefault()
-          onDeny(reason)
+          onDeny()
         }}
       >
         <button
@@ -255,7 +279,7 @@ function IdeaCard({ idea, name, config, providers, dirty, busy, error, text, onT
           </button>
         )}
         <span className="spacer" />
-        <input aria-label={`Why you deny ${name} (optional)`} placeholder="Why not? The bot reads this (optional)" maxLength={500} value={reason} onChange={(event) => setReason(event.target.value)} />
+        <input aria-label={`Why you deny ${name} (optional)`} placeholder="Why not? The bot reads this (optional)" maxLength={500} value={reason} onChange={(event) => onDraft({ reason: event.target.value })} />
         <button disabled={busy} aria-label={`Deny: ${name}`}>
           Deny
         </button>
@@ -283,7 +307,7 @@ function DecidedIdea({ idea, name, busy, onReopen }: { idea: ListedIdea; name: s
         <pre>{describeChange(change)}</pre>
       </details>
       {isDenied && (
-        <button type="button" disabled={busy} title="It collects votes again, from none" aria-label={`Reopen: ${name}`} onClick={onReopen}>
+        <button type="button" disabled={busy} title="It starts collecting votes again from zero" aria-label={`Reopen: ${name}`} onClick={onReopen}>
           Reopen
         </button>
       )}

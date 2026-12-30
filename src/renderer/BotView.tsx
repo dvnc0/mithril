@@ -1,7 +1,8 @@
-import { useEffect, useState, type Dispatch, type SetStateAction } from 'react'
+import { useEffect, useRef, useState, type Dispatch, type SetStateAction } from 'react'
 import { defaultBot, handoffGroup, type Bot, type BotConfig } from '../shared/bot.ts'
 import type { Run } from '../shared/events.ts'
 import { MAX_UPLOAD_BYTES, type RunQuery } from '../shared/ipc.ts'
+import { isOpen } from '../shared/ideas.ts'
 import type { McpServer } from '../shared/mcp.ts'
 import type { Approval } from '../shared/policy.ts'
 import type { Provider } from '../shared/provider.ts'
@@ -12,7 +13,7 @@ import type { Workspace } from '../shared/workspace.ts'
 import { call } from './api.ts'
 import { BotForm } from './BotForm.tsx'
 import { HistoryTab } from './HistoryTab.tsx'
-import { ImprovementsTab, type IdeaTexts } from './ImprovementsTab.tsx'
+import { ImprovementsTab, type IdeaDrafts } from './ImprovementsTab.tsx'
 import { MemoryView } from './MemoryView.tsx'
 import { Canvas } from './Canvas.tsx'
 import { Icon } from './Icon.tsx'
@@ -69,10 +70,6 @@ export function BotView({ bot, workspace, workspaces, bots, imported, idea, prov
   const [version, setVersion] = useState(0)
   const [shownRun, setShownRun] = useState<string | null>(null)
   const dirty = JSON.stringify(draft) !== JSON.stringify(original)
-  useEffect(() => {
-    onDirty(dirty || (imported !== null && !bot))
-    return () => onDirty(false)
-  }, [dirty])
   const [valid, setValid] = useState(true)
   const [isStale, setStale] = useState(false)
   // Another program, or renaming a bot this one hands off to, can change it while it is open here.
@@ -85,7 +82,16 @@ export function BotView({ bot, workspace, workspaces, bots, imported, idea, prov
   }, [bot])
   const { loaded: improvements, error: ideasError, reload: reloadIdeas } = useIdeas(bot)
   const proposed = improvements?.ideas.filter(({ status }) => status === 'proposed').length ?? 0
-  const [ideaTexts, setIdeaTexts] = useState<IdeaTexts>({})
+  const [ideaDrafts, setIdeaDrafts] = useState<IdeaDrafts>({})
+  const editsIdea = improvements?.ideas.some((other) => isOpen(other) && ideaDrafts[other.id]?.text !== undefined) ?? false
+  // Saving the settings takes a moment, in which the user can edit an idea.
+  const editsIdeaNow = useRef(editsIdea)
+  editsIdeaNow.current = editsIdea
+  const unsaved = dirty || editsIdea || (imported !== null && !bot)
+  useEffect(() => {
+    onDirty(unsaved)
+    return () => onDirty(false)
+  }, [unsaved])
   const [wantedIdea, setWantedIdea] = useState<string | null>(null)
   useEffect(() => {
     // Leaving the YAML tab would lose text that is not valid yet.
@@ -127,7 +133,7 @@ export function BotView({ bot, workspace, workspaces, bots, imported, idea, prov
       {bot && tab === 'history' && <HistoryTab bot={bot} providers={providers} dirty={dirty} />}
       {bot && tab === 'improvements' && (
         <ImprovementsTab
-          loaded={improvements} loadError={ideasError} providers={providers} dirty={dirty} wanted={wantedIdea} texts={ideaTexts} onTexts={setIdeaTexts}
+          loaded={improvements} loadError={ideasError} providers={providers} dirty={dirty} wanted={wantedIdea} drafts={ideaDrafts} onDrafts={setIdeaDrafts}
           onShown={() => setWantedIdea(null)} onReload={reloadIdeas} onOpenSettings={() => setTab('settings')}
         />
       )}
@@ -147,7 +153,7 @@ export function BotView({ bot, workspace, workspaces, bots, imported, idea, prov
             setOriginal(next.config)
             setStale(false)
             setDraft(next.config)
-            onDirty(false)
+            onDirty(editsIdeaNow.current)
             onSaved(next)
           }}
           onDiscard={() => {

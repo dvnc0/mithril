@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import type { Bot, BotConfig } from '../shared/bot.ts'
 import type { AuditEvent } from '../shared/events.ts'
 import type { IdeaList } from '../shared/ideas.ts'
@@ -11,35 +11,46 @@ export type LoadedIdeas = { ideas: IdeaList['ideas']; config: BotConfig; seen: n
 export const isAboutIdea = ({ type }: AuditEvent) => type.startsWith('idea.')
 export const countVotes = (votes: number) => `${votes} ${votes === 1 ? 'vote' : 'votes'}`
 
+/** Null if the bot is gone. */
+export async function loadIdeas(ask: typeof call, botId: string): Promise<LoadedIdeas | null> {
+  const { bots, ideas } = await ask('ideas:list', { botId })
+  // Asked for after `seen`. If the bot is saved in between, `seen` is too old and accepting is refused. The other way round,
+  // `seen` could stand for settings that the user was never shown.
+  const config = (await ask('bots:list')).find(({ id }) => id === botId)?.config
+  const seen = bots[0]?.seen
+  return config && seen !== undefined ? { ideas, config, seen } : null
+}
+
+/** Answers can overtake each other. One that was asked for before the shown one is left out. */
+export function newestOnly<T>(load: () => Promise<T | null>, show: (answer: T) => void): () => Promise<void> {
+  let asked = 0
+  let shown = 0
+  return async () => {
+    const turn = ++asked
+    const answer = await load()
+    if (answer === null || turn < shown) return
+    shown = turn
+    show(answer)
+  }
+}
+
 /** Keeps up with new ideas and votes, and with what changes the bot. Decisions made in the window need `reload`. */
 export function useIdeas(bot: Bot | null) {
   const id = bot?.id
   const [loaded, setLoaded] = useState<LoadedIdeas | null>(null)
   const { error, run: act } = useAction()
-  const turns = useRef({ asked: 0, shown: 0 })
-  const reload = async () => {
-    if (id === undefined) return
-    const turn = ++turns.current.asked
-    const { bots, ideas } = await call('ideas:list', { botId: id })
-    // Asked for after `seen`. If the bot is saved in between, `seen` is too old and accepting is refused. The other way round,
-    // `seen` could stand for settings that the user was never shown.
-    const config = (await call('bots:list')).find((other) => other.id === id)?.config
-    const seen = bots[0]?.seen
-    // Answers can overtake each other.
-    if (!config || seen === undefined || turn < turns.current.shown) return
-    turns.current.shown = turn
-    setLoaded({ ideas, config, seen })
-  }
+  const reload = useMemo(() => newestOnly(async () => (id === undefined ? null : loadIdeas(call, id)), setLoaded), [id])
   useEffect(() => void act(reload), [id, bot?.updatedAt])
   useEffect(() => {
     if (id === undefined) return
-    const refresh = () => void reload().catch(() => {})
     let soon: ReturnType<typeof setTimeout> | undefined
-    const unsubscribe = onRunUpdate((update) => {
-      if (update.type !== 'record' || !isAboutIdea(update.record.event)) return
-      // Several of these come at once.
+    // Several of these come at once.
+    const refresh = () => {
       clearTimeout(soon)
-      soon = setTimeout(refresh, 100)
+      soon = setTimeout(() => void reload().catch(() => {}), 100)
+    }
+    const unsubscribe = onRunUpdate((update) => {
+      if (update.type === 'record' && isAboutIdea(update.record.event)) refresh()
     })
     const forget = onDataChanged(refresh)
     return () => {

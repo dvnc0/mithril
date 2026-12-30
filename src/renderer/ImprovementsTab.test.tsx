@@ -3,13 +3,13 @@ import { expect, test } from 'vitest'
 import { BotConfig, defaultBot } from '../shared/bot.ts'
 import { IdeaChange, type IdeaStatus } from '../shared/ideas.ts'
 import type { Provider } from '../shared/provider.ts'
-import { ImprovementsTab, type IdeaTexts } from './ImprovementsTab.tsx'
+import { ImprovementsTab, type IdeaDrafts } from './ImprovementsTab.tsx'
 
 const PROVIDERS: Provider[] = [{ id: 'p', name: 'Mock', baseUrl: 'https://x.test', api: 'chat', hasKey: false }]
 const config = BotConfig.parse({ ...defaultBot('p'), name: 'Bot', model: { providerId: 'p', modelId: 'm' }, instructions: 'Be brief.', network: { allow: ['known.dev'] } })
 
 type Listed = { title: string; status?: IdeaStatus; votes?: number; change: object; why?: string }
-const show = (ideas: Listed[], { dirty = false, texts = {} }: { dirty?: boolean; texts?: IdeaTexts } = {}) =>
+const show = (ideas: Listed[], { dirty = false, drafts = {} }: { dirty?: boolean; drafts?: IdeaDrafts } = {}) =>
   renderToStaticMarkup(
     <ImprovementsTab
       loaded={{
@@ -19,7 +19,7 @@ const show = (ideas: Listed[], { dirty = false, texts = {} }: { dirty?: boolean;
           decidedAt: null, decidedBy: null, version: null, votesFrom: [{ runId: 'r', reason: 'It was blocked', createdAt: '2026-01-01T00:00:00Z' }],
         })),
       }}
-      loadError={null} providers={PROVIDERS} dirty={dirty} wanted={null} onShown={() => {}} texts={texts} onTexts={() => {}} onReload={async () => {}} onOpenSettings={() => {}}
+      loadError={null} providers={PROVIDERS} dirty={dirty} wanted={null} onShown={() => {}} drafts={drafts} onDrafts={() => {}} onReload={async () => {}} onOpenSettings={() => {}}
     />,
   )
 /** The start tag of the button with this name. */
@@ -50,6 +50,7 @@ test('unsaved changes are in the way of every change but a note', () => {
 test('a change that no longer fits says why and can only be denied, and one the bot has already can be accepted', () => {
   const html = show([{ title: 'Swap', change: { kind: 'instructions', replace: 'Be kind.', text: 'Be quick.' } }, { title: 'Known', change: site('known.dev') }])
   expect(html).toContain('The passage to replace is not in the current instructions')
+  expect(html).toContain('to add text instead. You can deny it, and the bot reads your reason.')
   expect(button(html, 'Accept: Swap')).toContain('disabled')
   expect(button(html, 'Deny: Swap')).not.toContain('disabled')
   expect(html).toContain('The bot may already reach these sites, so accepting this saves nothing.')
@@ -58,11 +59,16 @@ test('a change that no longer fits says why and can only be denied, and one the 
 
 test('the preview shows the user’s own text, and says when it cannot be used', () => {
   const idea = { title: 'Tables', change: { kind: 'instructions', text: 'Use tables.' } }
-  const edited = show([idea], { texts: { i0: 'Use lists.' } })
+  const edited = show([idea], { drafts: { i0: { text: 'Use lists.', reason: 'Too long' } } })
   expect(edited).toContain('In the instructions, add:\nUse lists.')
   expect(edited).not.toContain('Use tables.')
-  const blank = show([idea], { texts: { i0: ' ' } })
+  expect(edited).toContain('The change with your text')
+  expect(edited).toContain('value="Too long"')
+  const blank = show([idea], { drafts: { i0: { text: ' ' } } })
   expect(blank).toContain('Give the text to add')
+  // What it shows is the bot’s own.
+  expect(blank).toContain('In the instructions, add:\nUse tables.')
+  expect(blank).not.toContain('with your text')
   expect(button(blank, 'Accept: Tables')).toContain('disabled')
 })
 
