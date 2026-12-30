@@ -541,13 +541,13 @@ export class RunManager {
   }
 
   /** Logs how a step ended. False means that ended the run too. */
-  private finishStep(active: ActiveRun, stepId: string, { status, port, values, reason: problem, tolerated }: StepResult): boolean {
+  private finishStep(active: ActiveRun, stepId: string, { status, port, values, reason: problem, tolerated, final }: StepResult): boolean {
     const reason = tolerated ? undefined : problem
     if (reason !== undefined && this.hasPath(active, stepId, 'error')) {
       this.record(active, { type: 'step.finished', stepId, status: 'error', port: 'error', values: { ...values, error: redactText(reason, active.hidden) } })
       return true
     }
-    this.record(active, { type: 'step.finished', stepId, status, port, values })
+    this.record(active, { type: 'step.finished', stepId, status, port, values, ...(reason !== undefined && final && { final }) })
     if (reason === undefined) return true
     void this.finish(active, 'failed', `${stepId}: ${reason}`)
     return false
@@ -809,10 +809,12 @@ export class RunManager {
 
   private handoffResult(childRunId: string): StepResult {
     const child = this.deps.store.getRun(childRunId)
-    if (child?.status === 'completed') return succeeded(answerOf(this.deps.store.runEvents(childRunId).map(({ event }) => event)))
+    const events = this.deps.store.runEvents(childRunId).map(({ event }) => event)
+    if (child?.status === 'completed') return succeeded(answerOf(events))
     const reason = `${child?.botName ?? 'The other bot'} did not finish (${[child?.status, child?.reason].filter(Boolean).join(': ')})`
-    // Stopped means that the user stopped it or said no to it.
-    return child?.status === 'stopped' ? refused(reason) : failed(reason)
+    // Stopped means that the user stopped it or said no at an approval or question. Other refusals fail the step, which then says so.
+    const wasRefused = child?.status === 'stopped' || events.some((event) => event.type === 'step.finished' && event.final)
+    return wasRefused ? refused(reason) : failed(reason)
   }
 
   /** Starts an agent worker on a task, optionally continuing from a pause. */
@@ -851,7 +853,12 @@ export class RunManager {
         if (active.worker === worker) this.onMessage(active, worker, raw)
       },
       onExit: (code) => {
-        if (active.worker === worker) void this.finish(active, 'failed', `The agent process exited unexpectedly (code ${code})`)
+        if (active.worker !== worker || active.finished) return
+        try {
+          this.agentFailed(active, worker, `The agent process exited unexpectedly (code ${code})`)
+        } catch (error) {
+          void this.finish(active, 'failed', `Could not record what the bot was doing: ${errorMessage(error)}`)
+        }
       },
     })
     active.worker = worker
@@ -1069,10 +1076,7 @@ export class RunManager {
           const inWorkflow = workflowFor(active.config, active.trial) !== null
           if (active.judging && message.status === 'completed') return this.settleTest(active, readJudge(this.lastReply(active)))
           if (inWorkflow && message.status === 'completed') return this.finishAgentStep(active, worker)
-          if (inWorkflow && !active.judging && message.status === 'failed') {
-            const position = this.positionOf(active.run)
-            if (position && (hasTriesLeft(position) || this.hasPath(active, position.step.id, 'error'))) return this.finishAgentStep(active, worker, message.reason ?? 'the agent failed')
-          }
+          if (message.status === 'failed') return this.agentFailed(active, worker, message.reason)
           if (message.status === 'completed') return this.track(active, () => this.conclude(active))
           return void this.finish(active, message.status, message.reason)
         }
@@ -1260,6 +1264,15 @@ export class RunManager {
     const started = this.deps.store.runEvents(run.id).findLast(({ event }) => event.type === 'step.started')?.event
     if (started?.type !== 'step.started') throw new Error('No step was in progress')
     return started.stepId
+  }
+
+  /** In a workflow, the step can have tries left or a way out. Otherwise the run ends. */
+  private agentFailed(active: ActiveRun, worker: WorkerHandle, reason: string | null): void {
+    if (workflowFor(active.config, active.trial) && !active.judging) {
+      const position = this.positionOf(active.run)
+      if (position && (hasTriesLeft(position) || this.hasPath(active, position.step.id, 'error'))) return this.finishAgentStep(active, worker, reason ?? 'the agent failed')
+    }
+    void this.finish(active, 'failed', reason)
   }
 
   private finishAgentStep(active: ActiveRun, worker: WorkerHandle, failure?: string): void {

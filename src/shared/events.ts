@@ -110,6 +110,8 @@ export const AuditEvent = z.discriminatedUnion('type', [
     port: z.string(),
     /** What later steps can refer to. */
     values: z.record(z.string(), z.string()),
+    /** Set when this ended the run and trying again is wrong, such as after the user said no. A bot that handed work to this one then does not repeat it. */
+    final: z.literal(true).optional(),
   }),
   z.object({
     type: z.literal('handoff.started'), stepId: z.string(), botId: z.string(), botName: z.string(), childRunId: z.string(), files: z.array(z.string()),

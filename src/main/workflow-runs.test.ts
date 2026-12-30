@@ -17,7 +17,7 @@ import { shellCommand } from './steps.ts'
 import { Store } from './store.ts'
 import { TestQueue, withTests } from './tests.ts'
 
-type FakeWorker = { sent: ToWorker[]; emit: (message: unknown) => void }
+type FakeWorker = { sent: ToWorker[]; emit: (message: unknown) => void; exit: (code: number) => void }
 
 let dir: string
 let store: Store
@@ -78,8 +78,8 @@ beforeEach(() => {
     new RunManager({
       store, sandbox,
       blobs: new BlobStore(dir),
-      spawnWorker: ({ onMessage }) => {
-        const worker: FakeWorker = { sent: [], emit: onMessage }
+      spawnWorker: ({ onMessage, onExit }) => {
+        const worker: FakeWorker = { sent: [], emit: onMessage, exit: onExit }
         workers.push(worker)
         return { send: (message) => worker.sent.push(message), kill: () => {} }
       },
@@ -936,6 +936,69 @@ test('a handoff tries again with a new run, unless the user stopped the other bo
   await until(run, 'failed')
   expect(retried(run)).toHaveLength(1)
   expect(workers).toHaveLength(2)
+})
+
+const runsOf = (bot: Bot) => store.listRuns().filter(({ botId }) => botId === bot.id)
+const asks = { policy: { ...defaultBot().policy, shell: 'ask' as const } }
+const handTo = (bot: string, extra: object = twice) => ({ id: 'go', type: 'handoff', bot, task: 'x', ...extra })
+
+test('a handoff is not tried again when the user or a rule refused the other workflow something', async () => {
+  const helper = save('Helper', [shell('a')], [], asks)
+  const run = runs.start(save('W', [handTo('Helper')], []), '')
+  await vi.waitFor(() => expect(store.pendingApprovals()).toHaveLength(1))
+  answer(false)
+  await until(run, 'failed')
+  expect(runsOf(helper).map(({ status }) => status)).toEqual(['failed'])
+  expect(retried(run)).toEqual([])
+  expect(store.pendingApprovals()).toEqual([])
+
+  const ruled = save('Ruled', [shell('a')], [], { commands: { only: ['git'], never: [] } })
+  const other = runs.start(save('V', [handTo('Ruled')], []), '')
+  await until(other, 'failed')
+  expect(runsOf(ruled)).toHaveLength(1)
+  expect(retried(other)).toEqual([])
+  expect(commands).toEqual([])
+})
+
+test('a refusal is passed on through several handoffs, and still goes the error path', async () => {
+  const last = save('Last', [shell('a')], [], asks)
+  const middle = save('Middle', [handTo('Last')], [])
+  const run = runs.start(save('W', [handTo('Middle'), { id: 'tell', type: 'message', text: '{{go.error}}' }], [{ from: 'go', to: 'tell', when: 'error' }]), '')
+  await vi.waitFor(() => expect(store.pendingApprovals()).toHaveLength(1))
+  answer(false)
+  await until(run, 'completed')
+  expect([runsOf(last), runsOf(middle)].map(({ length }) => length)).toEqual([1, 1])
+  expect(retried(run)).toEqual([])
+  expect(finished(run).at(-1)).toContain('Middle did not finish')
+})
+
+test('a handoff is tried again when the other workflow had a way out of the refusal and failed later', async () => {
+  respond = () => ({ exitCode: 1, output: 'no' })
+  const helper = save('Helper', [shell('a', 'curl x'), shell('b', 'git x')], [{ from: 'a', to: 'b', when: 'error' }], { commands: { only: ['git'], never: [] } })
+  const run = runs.start(save('W', [handTo('Helper')], []), '')
+  await until(run, 'failed')
+  expect(runsOf(helper)).toHaveLength(3)
+  expect(retried(run)).toHaveLength(2)
+})
+
+test('an agent step whose process crashes has its extra tries and error path too', async () => {
+  const steps = [{ id: 'think', type: 'agent', prompt: 'Go', retries: 1, retryDelaySec: 0 }, { id: 'tell', type: 'message', text: '{{think.error}}' }]
+  const run = runs.start(save('W', steps, [{ from: 'think', to: 'tell', when: 'error' }]), '')
+  await vi.waitFor(() => expect(workers).toHaveLength(1))
+  workers[0]?.exit(9)
+  await vi.waitFor(() => expect(workers).toHaveLength(2))
+  expect(retried(run)).toEqual(['think:1:The agent process exited unexpectedly (code 9)'])
+  // The process that is gone has no more say.
+  workers[0]?.exit(9)
+  workers[1]?.exit(9)
+  await until(run, 'completed')
+  expect(finished(run).at(-1)).toBe('tell:next:The agent process exited unexpectedly (code 9)')
+
+  const plain = runs.start(save('Plain', [{ id: 'think', type: 'agent', prompt: 'Go' }], []), '')
+  await vi.waitFor(() => expect(workers).toHaveLength(3))
+  workers[2]?.exit(9)
+  await until(plain, 'failed')
+  expect(workers).toHaveLength(3)
 })
 
 test('the wait between tries is kept, and stopping the run ends it', async () => {
