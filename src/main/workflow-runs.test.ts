@@ -24,6 +24,7 @@ let store: Store
 let runs: RunManager
 let workers: FakeWorker[]
 let commands: string[]
+let during: () => Promise<void>
 let uploads: string[]
 let homes: string[]
 let cleared: string[]
@@ -42,6 +43,7 @@ beforeEach(() => {
   providerId = store.saveProvider(undefined, { name: 'P', baseUrl: 'https://x.test', api: 'chat', keyEnc: null }).id
   workers = []
   commands = []
+  during = async () => {}
   uploads = []
   homes = []
   cleared = []
@@ -64,7 +66,9 @@ beforeEach(() => {
     },
     exec: async (_name, command, { stdin }) => {
       commands.push(stdin ? `${command} <<< ${stdin}` : command)
-      return { ...respond(command), timedOut: false }
+      const result = respond(command)
+      await during()
+      return { ...result, timedOut: false }
     },
     stop: async () => {},
     readFile: async (_name, path) => Buffer.from(`contents of ${path}`),
@@ -196,6 +200,7 @@ test('an approval step waits, survives a restart, and is asked again on each vis
   await runs.stopAll()
   runs = manager()
   runs.recover()
+  runs.resumeWaiting()
   answer(true)
   await vi.waitFor(() => expect(store.pendingApprovals()).toHaveLength(1))
   await until(run, 'waiting')
@@ -305,6 +310,7 @@ test('a question waits for an answer, survives a restart, and its answer can be 
   await until(run, 'waiting')
   runs = manager()
   runs.recover()
+  runs.resumeWaiting()
   const [question] = store.pendingApprovals()
   expect(question?.subject).toMatchObject({ kind: 'question', message: 'Which city?' })
   runs.decide(question?.id ?? '', true, 'Oslo')
@@ -873,6 +879,7 @@ test('what a rule or the user refuses is not tried again, but each try asks', as
   await runs.stopAll()
   runs = manager()
   runs.recover()
+  runs.resumeWaiting()
   answer(true)
   await vi.waitFor(() => expect(retried(run).map((entry) => entry.slice(0, 3))).toEqual(['a:1', 'a:2']))
   await until(run, 'waiting')
@@ -895,6 +902,39 @@ test('a command that failed after a site was refused is not tried again', async 
   await until(run, 'failed')
   expect(commands).toHaveLength(1)
   expect(retried(run)).toEqual([])
+})
+
+const HELD = { site: () => egress.network('new.dev', false), secret: () => egress.secret('KEY', 'api.dev') }
+test.each([['site', true], ['site', false], ['secret', true], ['secret', false]] as const)('a command that failed while the user was asked about a %s is tried again only after a yes (%s)', async (kind, approved) => {
+  const policy = { ...defaultBot().policy, 'network.newDomain': 'ask', 'secrets.use': 'ask' } as const
+  respond = () => {
+    const verdict = HELD[kind]()
+    egress.logRequest({ host: 'new.dev', method: 'GET', path: '/' }, verdict, false)
+    return { exitCode: verdict.allow ? 0 : 1, output: 'x' }
+  }
+  // The answer comes before the command ends, so the run never waits.
+  during = async () => answer(approved)
+  const run = runs.start(save('W', [shell('a', 'x', twice)], [], { policy }), '')
+  await until(run, approved ? 'completed' : 'failed')
+  expect(commands).toHaveLength(approved ? 2 : 1)
+  expect(retried(run)).toHaveLength(approved ? 1 : 0)
+  const events = store.runEvents(run.id).map(({ event }) => event)
+  expect(events.some(({ type }) => type === 'run.paused')).toBe(false)
+  expect(events).toContainEqual(expect.objectContaining({ type: 'network.request', allowed: false, undecided: true }))
+  if (!approved) expect(events).toContainEqual(expect.objectContaining({ type: 'step.finished', final: true }))
+})
+
+test('a yes to one site does not make up for another that a rule refused', async () => {
+  const policy = { ...defaultBot().policy, 'network.newDomain': 'ask' } as const
+  respond = () => {
+    egress.logRequest({ host: 'new.dev', method: 'GET', path: '/' }, egress.network('new.dev', false), false)
+    egress.logRequest({ host: 'bad.dev', method: 'GET', path: '/' }, { allow: false, reason: 'no' }, false)
+    return { exitCode: 1, output: 'x' }
+  }
+  during = async () => answer(true)
+  const run = runs.start(save('W', [shell('a', 'x', twice)], [], { policy }), '')
+  await until(run, 'failed')
+  expect(commands).toHaveLength(1)
 })
 
 test('what an open page is refused does not keep a later step from trying again', async () => {
@@ -1061,6 +1101,48 @@ test('a handoff that was cut off by closing the app is tried again', async () =>
   await until(run, 'completed')
 })
 
+test('after a crash, a handoff is tried again only once the old containers are gone, and only once', async () => {
+  const helper = store.saveBot(undefined, { ...defaultBot(providerId), name: 'Helper', model: { providerId, modelId: 'm' } })
+  const run = runs.start(save('W', [handTo('Helper')], []), '')
+  await vi.waitFor(() => expect(workers).toHaveLength(1))
+  await until(run, 'waiting')
+  // A crash: nothing gets to end.
+  runs = manager()
+  const before = homes.length
+  runs.recover()
+  await new Promise((resolve) => setTimeout(resolve, 30))
+  expect(runsOf(helper).map(({ status }) => status)).toEqual(['interrupted'])
+  expect([statusOf(run), homes.length, workers.length, retried(run).length]).toEqual(['waiting', before, 1, 0])
+  runs.resumeWaiting()
+  await vi.waitFor(() => expect(workers).toHaveLength(2))
+  expect(runsOf(helper)).toHaveLength(2)
+  expect(retried(run)).toHaveLength(1)
+  agentReplies('Done')
+  await until(run, 'completed')
+  expect(runsOf(helper)).toHaveLength(2)
+})
+
+test('after a crash, an answer or a stopped handoff does not start anything before the old containers are gone', async () => {
+  const asking = [{ id: 'ok', type: 'approval', message: 'Go on?' }, shell('a')]
+  const asked = runs.start(save('Asks', asking, line('ok', 'a')), '')
+  await until(asked, 'waiting')
+  save('Helper', asking, line('ok', 'a'))
+  const run = runs.start(save('W', [handTo('Helper', {})], []), '')
+  await vi.waitFor(() => expect(store.pendingApprovals()).toHaveLength(2))
+  await until(run, 'waiting')
+  runs = manager()
+  const before = homes.length
+  runs.recover()
+  const [child] = store.openChildren(run.id)
+  await runs.stop(child?.id ?? '')
+  answer(true)
+  await new Promise((resolve) => setTimeout(resolve, 30))
+  expect([statusOf(asked), statusOf(run), homes.length]).toEqual(['waiting', 'waiting', before])
+  runs.resumeWaiting()
+  await until(asked, 'completed')
+  await until(run, 'failed')
+})
+
 test('in a test, a handoff that tries again waits until the computer of the try before is deleted', async () => {
   const helper = save('Helper', [shell('a')], [])
   const bot = save('W', [handTo('Helper', { ...twice, files: ['f.txt'] })], [], { tests: [BotTest.parse({ name: 'T', task: 'x' })] })
@@ -1115,6 +1197,26 @@ test('an agent step whose process crashes has its extra tries and error path too
   workers[2]?.exit(9)
   await until(plain, 'failed')
   expect(workers).toHaveLength(3)
+})
+
+test('what a crashed agent asked while the user had control is dropped when its step starts over', async () => {
+  const policy = { ...defaultBot().policy, shell: 'ask' } as const
+  const run = runs.start(save('W', [{ id: 'think', type: 'agent', prompt: 'Go', ...twice }], [], { policy }), '')
+  await vi.waitFor(() => expect(workers).toHaveLength(1))
+  await vi.waitFor(() => expect(statusOf(run)).toBe('running'))
+  runs.say(run.id, 'Hurry')
+  runs.setControl(run.id, true)
+  workers[0]?.emit({ type: 'gate', id: 1, request: { kind: 'model' } })
+  workers[0]?.emit({ type: 'gate', id: 2, request: { kind: 'tool', toolUseId: 't', name: 'shell', input: { command: 'x' } } })
+  workers[0]?.exit(9)
+  await vi.waitFor(() => expect(retried(run)).toHaveLength(1))
+  runs.setControl(run.id, false)
+  await vi.waitFor(() => expect(workers).toHaveLength(2))
+  expect(store.pendingApprovals()).toEqual([])
+  workers[1]?.emit({ type: 'gate', id: 1, request: { kind: 'model' } })
+  expect(workers[1]?.sent.at(-1)).toMatchObject({ verdict: { messages: ['Hurry'] } })
+  agentReplies('Done')
+  await until(run, 'completed')
 })
 
 test('the wait between tries is kept, and stopping the run ends it', async () => {

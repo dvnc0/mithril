@@ -126,7 +126,7 @@ try does the whole step again: **a step that posts or sends something can do it 
 - An agent starts over with only its prompt, and hears again what you told it meanwhile. Every try counts towards the limits of the run, and
   reaching a limit still ends the run.
 - What you or the bot's permissions refuse is not tried again, also when a bot you handed work to was refused something and failed for it.
-  If a step needs your approval each time, so does every try.
+  If a step needs your approval each time, so does every try. A site or secret you allow while the step is still running does not count as refused.
 - An agent that fails is not tried again if you said no to anything during that try, or if a rule kept it from using a tool. Sites that a
   rule blocks do not count, since an agent can often do without them. Neither do blocked parts of a web page that is open.
 - Any other failure is tried again, also an API answer like 400 or 404, or a handoff that was cut off because Mithril was closed.

@@ -97,6 +97,8 @@ export const AuditEvent = z.discriminatedUnion('type', [
     reason: z.string().nullable(),
     /** Set for what the browser asked for, which can be part of any page that is open. */
     fromBrowser: z.literal(true).optional(),
+    /** Set when it was only held back because the user had not answered yet. The answer is in `approval.decided`. */
+    undecided: z.literal(true).optional(),
   }),
   z.object({ type: z.literal('secret.used'), name: z.string(), host: z.string() }),
   z.object({ type: z.literal('artifact.saved'), name: z.string(), path: z.string(), hash: z.string(), size: z.number() }),

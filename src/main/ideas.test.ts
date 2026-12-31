@@ -125,6 +125,7 @@ const reopen = async () => {
   store = new Store(path)
   runs = manager()
   runs.recover()
+  runs.resumeWaiting()
 }
 /** Makes a bot that has to ask for commands wait for the user. */
 const pause = (run: Run, { emit }: FakeWorker, toolUseId: string) => {

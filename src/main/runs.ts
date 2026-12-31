@@ -134,14 +134,14 @@ export class RunManager {
 
   constructor(private readonly deps: Deps) {}
 
-  /** Closes out runs that were in progress when the app last exited. Runs awaiting approval keep waiting. */
+  /** Closes out runs that were in progress when the app last exited. Runs that wait keep waiting, and none goes on before `resumeWaiting`. */
   recover(): void {
     const reason = 'Mithril closed while this run was in progress'
     this.containersGone = false
     for (const run of this.deps.store.unfinishedRuns()) this.finishRecord(run.id, 'interrupted', reason, true)
   }
 
-  /** Carries on runs whose handoff ended while the app was closing. Needs leftover containers to be gone. */
+  /** Carries on runs that have nothing left to wait for. Needs leftover containers to be gone. */
   resumeWaiting(): void {
     this.containersGone = true
     this.clearLeftovers()
@@ -777,7 +777,9 @@ export class RunManager {
     if (active.gatekeeper.hasPending()) return this.pauseStep(active)
     const events = this.deps.store.runEvents(active.run.id).map(({ event }) => event)
     const during = events.slice(events.findLastIndex((event) => event.type === 'tool.call' && event.toolUseId === toolUseId))
-    return { output: clean, exitCode: code, wasRefused: during.some((event) => event.type === 'network.request' && !event.allowed && !event.fromBrowser) }
+    // What only waited for an answer counts if that answer was no.
+    const wasBlocked = during.some((event) => event.type === 'network.request' && !event.allowed && !event.fromBrowser && !event.undecided)
+    return { output: clean, exitCode: code, wasRefused: wasBlocked || wasRefusedIn(during) }
   }
 
   private pauseStep(active: ActiveRun): 'later' {
@@ -1041,7 +1043,7 @@ export class RunManager {
         guarded(() => {
           if (!verdict.allow && active.blocked.size < MAX_BLOCKED) active.blocked.set(host, verdict.reason)
           const reason = verdict.allow ? null : verdict.reason
-          this.record(active, { type: 'network.request', host, method, path, allowed: verdict.allow, reason, ...(quiet && { fromBrowser: true }) })
+          this.record(active, { type: 'network.request', host, method, path, allowed: verdict.allow, reason, ...(quiet && { fromBrowser: true }), ...(!verdict.allow && verdict.undecided && { undecided: true }) })
         }),
       logSecret: (name, host) => guarded(() => this.record(active, { type: 'secret.used', name, host })),
     }
@@ -1066,6 +1068,8 @@ export class RunManager {
           // Nothing new begins once the user has stopped the run.
           if (active.onConversation) return
           const step = () => {
+            // It may have been held while its process ended and the step started over.
+            if (active.worker !== worker) return
             if (message.request.kind === 'model' && this.overBudget(active)) return void this.finish(active, 'limit', 'Reached the cost limit')
             const overspent = message.request.kind === 'model' ? this.deps.overspent?.() : null
             if (overspent) return void this.finish(active, 'limit', overspent)
@@ -1336,6 +1340,8 @@ export class RunManager {
   private resumeIfDecided(runId: string): void {
     const { store } = this.deps
     const run = store.getRun(runId)
+    // Containers from before a crash may still use the same files. resumeWaiting() comes back to this run.
+    if (!this.containersGone) return
     if (this.closing || run?.status !== 'waiting' || store.openChildren(runId).length > 0) return
     if (store.runApprovals(runId).some(({ status }) => status === 'pending')) return
     const paused = store.getPausedRun(runId)

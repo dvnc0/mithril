@@ -231,6 +231,7 @@ test('an approval outlives the app: another instance resumes on a new computer',
   const reopened = manager()
   reopened.recover()
   expect(statusOf(run)).toBe('waiting')
+  reopened.resumeWaiting()
   configure({ policy: { ...ASK_SHELL, shell: 'deny' } })
   approveAll(reopened)
   await vi.waitFor(() => expect(sent.at(-1)).toMatchObject({ type: 'start', resume: STATE, briefing: expect.stringContaining('restarted') }))

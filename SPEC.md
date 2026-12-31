@@ -531,6 +531,7 @@ Known limits:
 - **An agent that tries again starts over** instead of going on with its conversation, which may be what went wrong. The user's messages it had read
   count as unread again. Its model calls stay in the log, so they count towards the limits.
 - **Refusals are never tried again**, whether by a rule or by the user, also when a command, code or request failed after a site or secret was refused to it.
+  One that only waited for the user's answer has `undecided` in the log, and counts only if the user said no. If they said yes while the command still ran, another try has access.
   Requests of the browser are the exception, since most pages are refused some ads, also while a later step runs. They have `fromBrowser` in the log.
 - **An agent that fails** counts as refused if, during that try, the user said no to anything (or did not answer in time) or a rule refused one of its tool calls, which
   then has `refused` in the log. It may have failed for another reason, but a new try knows nothing of the refusal and could ask for the same again.
@@ -538,6 +539,8 @@ Known limits:
 - **A handoff is not repeated** if the user stopped the other run, or if a refusal ended it or came in the step it was at. Closing Mithril also stops a run, but is not a refusal.
   If a refusal ended a step and its run, the `step.finished` that ended the other run has `final`, and so has that of the handoff if it ends its run too, so
   this holds through several handoffs.
+- **After a crash, no waiting run goes on until the old containers are gone** and a restored backup is in place, whether its handoff was cut off or the user answered or stopped something
+  meanwhile. A new try would otherwise share its files with them.
 - **Ways out that are not connected** keep the old meaning: without `limit` a loop that gives up goes to `done`, and without `denied` a refused
   approval ends the run. So workflows from before these existed run as they did.
 - **A choice is checked where it is decided,** in the main process, so the window, the CLI and answers from elsewhere follow the same rule.

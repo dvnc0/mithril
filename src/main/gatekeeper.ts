@@ -122,11 +122,11 @@ export class Gatekeeper {
     if (settled) return settled
     if (!this.find((other) => sameJson(other, subject))) {
       if (this.store.runApprovals(this.runId).filter((other) => other.status === 'pending').length >= MAX_PENDING) {
-        return { allow: false, reason: 'too many approvals are already waiting' }
+        return { allow: false, reason: 'too many approvals are already waiting', undecided: true }
       }
       this.request(subject)
     }
-    return { allow: false, reason: `${what} ${ASKING}` }
+    return { allow: false, reason: `${what} ${ASKING}`, undecided: true }
   }
 
   /** The user's decision, or null when there is none yet. */
