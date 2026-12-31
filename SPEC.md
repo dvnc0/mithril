@@ -541,6 +541,9 @@ Known limits:
   this holds through several handoffs.
 - **After a crash, no waiting run goes on until the old containers are gone** and a restored backup is in place, whether its handoff was cut off or the user answered or stopped something
   meanwhile. A new try would otherwise share its files with them.
+- **When only the process of an agent crashes,** its commands go on in the container for the same reason. So before the next try or the error path, the container is
+  removed, and the next step that needs one gets a new one. The step is logged as over only then, so late requests count for the try that crashed. If the
+  user has control, this waits until they hand the computer back. If the container cannot be removed, the run ends. An agent that fails in an orderly way keeps its container.
 - **Ways out that are not connected** keep the old meaning: without `limit` a loop that gives up goes to `done`, and without `denied` a refused
   approval ends the run. So workflows from before these existed run as they did.
 - **A choice is checked where it is decided,** in the main process, so the window, the CLI and answers from elsewhere follow the same rule.

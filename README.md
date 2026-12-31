@@ -125,6 +125,8 @@ try does the whole step again: **a step that posts or sends something can do it 
 
 - An agent starts over with only its prompt, and hears again what you told it meanwhile. Every try counts towards the limits of the run, and
   reaching a limit still ends the run.
+- If the process of an agent crashes, the workflow goes on with a restarted computer, so that nothing it left running gets in the way. Files in
+  `/workspace` stay.
 - What you or the bot's permissions refuse is not tried again, also when a bot you handed work to was refused something and failed for it.
   If a step needs your approval each time, so does every try. A site or secret you allow while the step is still running does not count as refused.
 - An agent that fails is not tried again if you said no to anything during that try, or if a rule kept it from using a tool. Sites that a

@@ -36,6 +36,7 @@ let toolAnswer: string
 let callTool: () => Promise<string>
 let egress: EgressPolicy
 let reset: (home: string) => Promise<void>
+let stopBox: () => Promise<void>
 
 beforeEach(() => {
   dir = mkdtempSync(join(tmpdir(), 'mithril-flow-'))
@@ -51,6 +52,7 @@ beforeEach(() => {
   toolAnswer = 'done'
   callTool = async () => toolAnswer
   reset = async (home) => void cleared.push(home)
+  stopBox = async () => {}
   respond = () => ({ exitCode: 0, output: 'ok' })
   const sandbox: SandboxRuntime = {
     image: 'img',
@@ -70,7 +72,7 @@ beforeEach(() => {
       await during()
       return { ...result, timedOut: false }
     },
-    stop: async () => {},
+    stop: () => stopBox(),
     readFile: async (_name, path) => Buffer.from(`contents of ${path}`),
     upload: async (botId, name, data) => void uploads.push(`${botId} ${name} ${Buffer.from(data).toString()}`),
     openDesktop: () => {
@@ -1054,6 +1056,18 @@ test('an agent step that fails after the user said no is not tried again, and ne
   }
 })
 
+test('a tool name that the agent made up does not keep its step from trying again', async () => {
+  const run = runs.start(save('W', [{ id: 'think', type: 'agent', prompt: 'Go', ...twice }], []), '')
+  await vi.waitFor(() => expect(workers).toHaveLength(1))
+  callsTool(workers[0], 't', 'read_mind', {})
+  expect(workers[0]?.sent).toContainEqual(expect.objectContaining({ verdict: expect.objectContaining({ verdict: 'deny', reason: 'There is no tool called read_mind.' }) }))
+  workers[0]?.emit(gaveUp)
+  await vi.waitFor(() => expect(workers).toHaveLength(2))
+  expect(refusedCalls(run)).toEqual([])
+  agentReplies('Done')
+  await until(run, 'completed')
+})
+
 test('an agent step that fails after a rule refused a tool is not tried again, but a blocked site, a mistake or an earlier refusal does not count', async () => {
   const agent = (id: string) => ({ id, type: 'agent', prompt: 'Go', ...twice })
   const bot = save('W', [agent('a'), agent('b')], line('a', 'b'), { commands: { only: ['git'], never: [] }, policy: { ...defaultBot().policy, 'network.newDomain': 'deny' } })
@@ -1199,6 +1213,62 @@ test('an agent step whose process crashes has its extra tries and error path too
   expect(workers).toHaveLength(3)
 })
 
+/** A workflow whose agent has crashed while its computer takes its time to shut down. */
+const crashing = async (extra: object) => {
+  const steps = [{ id: 'think', type: 'agent', prompt: 'Go', retryDelaySec: 0, ...extra }, shell('tidy')]
+  const run = runs.start(save('W', steps, [{ from: 'think', to: 'tidy', when: 'error' }]), '')
+  await vi.waitFor(() => expect(workers).toHaveLength(1))
+  const settle: { resolve: () => void; reject: (error: Error) => void }[] = []
+  stopBox = () => new Promise((resolve, reject) => void settle.push({ resolve, reject }))
+  workers[0]?.exit(9)
+  await vi.waitFor(() => expect(settle).toHaveLength(1))
+  await new Promise((resolve) => setTimeout(resolve, 30))
+  expect([homes.length, workers.length, commands.length]).toEqual([1, 1, 0])
+  return { run, settle }
+}
+
+test.each([['another try', { retries: 1 }], ['the error path', {}]])('after an agent process crashes, %s waits until its computer is gone and gets a new one', async (_what, extra) => {
+  const { run, settle } = await crashing(extra)
+  // What it left running can still ask for sites. That belongs to the try that crashed.
+  egress.logRequest({ host: 'late.dev', method: 'GET', path: '/' } as Parameters<EgressPolicy['logRequest']>[0], { allow: false, reason: 'not allowed' }, false)
+  settle[0]?.resolve()
+  stopBox = async () => {}
+  if ('retries' in extra) {
+    await vi.waitFor(() => expect(workers).toHaveLength(2))
+    expect(workers[0]?.sent[0]).not.toMatchObject({ briefing: expect.stringContaining('Your computer restarted') })
+    expect(workers[1]?.sent[0]).toMatchObject({ briefing: expect.stringContaining('Your computer restarted') })
+    agentReplies('Done')
+  }
+  await until(run, 'completed')
+  expect(homes).toHaveLength(2)
+  const types = store.runEvents(run.id).map(({ event }) => event.type)
+  expect(types.indexOf('network.request')).toBeLessThan(types.indexOf('retries' in extra ? 'step.retrying' : 'step.finished'))
+  expect(types.filter((type) => type === 'sandbox.started')).toHaveLength(2)
+})
+
+test('a run whose computer does not shut down after a crash ends, and tries to shut it down once more', async () => {
+  const { run, settle } = await crashing({ retries: 1 })
+  settle[0]?.reject(new Error('docker is stuck'))
+  await vi.waitFor(() => expect(settle).toHaveLength(2))
+  expect(statusOf(run)).toBe('running')
+  settle[1]?.reject(new Error('docker is stuck'))
+  await until(run, 'failed')
+  expect(store.getRun(run.id)?.reason).toMatch(/exited unexpectedly \(code 9\).*did not shut down.*docker is stuck/)
+  expect([homes.length, workers.length, retried(run).length]).toEqual([1, 1, 0])
+})
+
+test('stopping a run while the computer of a crashed agent shuts down waits for that, and nothing starts', async () => {
+  const { run, settle } = await crashing({ retries: 1 })
+  const stopped = runs.stop(run.id)
+  await new Promise((resolve) => setTimeout(resolve, 30))
+  expect(statusOf(run)).toBe('running')
+  settle[0]?.resolve()
+  await stopped
+  expect(statusOf(run)).toBe('stopped')
+  await new Promise((resolve) => setTimeout(resolve, 30))
+  expect([settle.length, homes.length, workers.length, retried(run).length]).toEqual([1, 1, 1, 0])
+})
+
 test('what a crashed agent asked while the user had control is dropped when its step starts over', async () => {
   const policy = { ...defaultBot().policy, shell: 'ask' } as const
   const run = runs.start(save('W', [{ id: 'think', type: 'agent', prompt: 'Go', ...twice }], [], { policy }), '')
@@ -1208,9 +1278,15 @@ test('what a crashed agent asked while the user had control is dropped when its 
   runs.setControl(run.id, true)
   workers[0]?.emit({ type: 'gate', id: 1, request: { kind: 'model' } })
   workers[0]?.emit({ type: 'gate', id: 2, request: { kind: 'tool', toolUseId: 't', name: 'shell', input: { command: 'x' } } })
+  let stops = 0
+  stopBox = async () => void stops++
   workers[0]?.exit(9)
-  await vi.waitFor(() => expect(retried(run)).toHaveLength(1))
+  // The user keeps the computer until they hand it back.
+  await new Promise((resolve) => setTimeout(resolve, 30))
+  expect([stops, retried(run).length, runs.containerOf(run.id)]).toEqual([0, 0, homes.map((home) => `box-${home}`)[0]])
   runs.setControl(run.id, false)
+  await vi.waitFor(() => expect(retried(run)).toHaveLength(1))
+  expect(stops).toBe(1)
   await vi.waitFor(() => expect(workers).toHaveLength(2))
   expect(store.pendingApprovals()).toEqual([])
   workers[1]?.emit({ type: 'gate', id: 1, request: { kind: 'model' } })

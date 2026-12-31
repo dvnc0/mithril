@@ -50,7 +50,9 @@ export class Gatekeeper {
     }
     const choice = isToolName(request.name)
       ? this.config.policy[request.name]
-      : request.name === 'web_search' ? this.config.policy['web.search'] : isMcpToolId(request.name) ? this.config.policy['mcp.use'] : 'deny'
+      : request.name === 'web_search' ? this.config.policy['web.search'] : isMcpToolId(request.name) ? this.config.policy['mcp.use'] : null
+    // A name the model made up, which no rule is about.
+    if (choice === null) return { verdict: 'deny', reason: `There is no tool called ${request.name}.`, isMinor: true }
     if (choice === 'allow' || (choice === 'ask' && this.isStanding(request.name, written === undefined ? String(field(request.input, 'command')) : written))) return { verdict: 'proceed' }
     if (choice === 'deny') return { verdict: 'deny', reason: `This bot is not allowed to use ${request.name}.` }
 

@@ -110,6 +110,8 @@ type ActiveRun = {
   onConversation: (() => void) | null
   /** Set when the run only tries one step. */
   trial: Trial | null
+  /** While the computer shuts down. */
+  closing: Promise<void> | null
   finished: Promise<void> | null
 }
 
@@ -462,7 +464,7 @@ export class RunManager {
   private activate(run: Run, config: BotConfig, activeMs: number, newComputer: boolean, trial: Trial | null = null): ActiveRun {
     const active: ActiveRun = {
       run, config, phase: 'starting', hidden: [], apiKeys: new Map(), secrets: [], placeholders: new Map(), egress: null, container: null, worker: null,
-      timer: null, runningSince: null, activeMs, notes: new Set(), blocked: new Map(), userControl: false, heldSteps: [], refusals: new Set(), wake: null, isVisit: false, sessions: new Map(), judging: false, newComputer, stopping: null, finished: null, preparing: new AbortController(), ending: false, onConversation: null, trial,
+      timer: null, runningSince: null, activeMs, notes: new Set(), blocked: new Map(), userControl: false, heldSteps: [], refusals: new Set(), wake: null, isVisit: false, sessions: new Map(), judging: false, newComputer, stopping: null, closing: null, finished: null, preparing: new AbortController(), ending: false, onConversation: null, trial,
       gatekeeper: this.gatekeeperFor(run, config, []),
     }
     this.active.set(run.id, active)
@@ -494,6 +496,8 @@ export class RunManager {
   /** Starts the computer unless it is running. False means the run was stopped meanwhile. */
   private async ensureComputer(active: ActiveRun): Promise<boolean> {
     if (!active.container) {
+      // It still runs when an earlier computer was shut down during the run.
+      this.stopClock(active)
       active.phase = 'starting'
       await this.startComputer(active)
     }
@@ -868,7 +872,7 @@ export class RunManager {
       onExit: (code) => {
         if (active.worker !== worker || active.finished) return
         try {
-          this.agentFailed(active, worker, `The agent process exited unexpectedly (code ${code})`)
+          this.agentCrashed(active, worker, `The agent process exited unexpectedly (code ${code})`)
         } catch (error) {
           void this.finish(active, 'failed', `Could not record what the bot was doing: ${errorMessage(error)}`)
         }
@@ -1000,7 +1004,8 @@ export class RunManager {
     const { config, run } = active
     await this.loadKeys(active)
     active.secrets = await this.deps.secretsFor(config.secrets, this.workspaceOf(active))
-    active.hidden = [...active.secrets.map(({ value }) => value), ...[...active.apiKeys.values()].filter((key) => key !== null)]
+    // Kept from an earlier computer of the run too, such as the tokens of connections.
+    active.hidden = [...new Set([...active.hidden, ...active.secrets.map(({ value }) => value)])]
     active.gatekeeper = this.gatekeeperFor(run, config, active.secrets.flatMap(({ hosts }) => hosts))
 
     const placed = withPlaceholders(active.secrets)
@@ -1289,12 +1294,42 @@ export class RunManager {
 
   /** In a workflow, the step can have tries left or a way out, or a refusal to log. Otherwise the run ends. */
   private agentFailed(active: ActiveRun, worker: WorkerHandle, reason: string | null): void {
-    if (workflowFor(active.config, active.trial) && !active.judging) {
-      const position = this.positionOf(active.run)
-      const wasRefused = wasRefusedIn(latestTry(this.deps.store.runEvents(active.run.id).map(({ event }) => event)))
-      if (position && (wasRefused || hasTriesLeft(position) || this.hasPath(active, position.step.id, 'error'))) return this.finishAgentStep(active, worker, reason ?? 'the agent failed')
-    }
+    if (this.outlivesAgent(active)) return this.finishAgentStep(active, worker, reason ?? 'the agent failed')
     void this.finish(active, 'failed', reason)
+  }
+
+  private outlivesAgent(active: ActiveRun): boolean {
+    if (!workflowFor(active.config, active.trial) || active.judging) return false
+    const position = this.positionOf(active.run)
+    const wasRefused = wasRefusedIn(latestTry(this.deps.store.runEvents(active.run.id).map(({ event }) => event)))
+    return position !== null && (wasRefused || hasTriesLeft(position) || this.hasPath(active, position.step.id, 'error'))
+  }
+
+  /**
+   * What a crashed agent was doing goes on in its computer, so that has to be gone before the workflow goes on.
+   * Until then its step is not over, so late requests are logged under it.
+   */
+  private agentCrashed(active: ActiveRun, worker: WorkerHandle, reason: string): void {
+    if (!this.outlivesAgent(active)) return this.agentFailed(active, worker, reason)
+    active.worker = null
+    active.ending = false
+    const goOn = () =>
+      this.track(active, async () => {
+        const { container } = active
+        try {
+          await this.shutDownComputer(active)
+        } catch {
+          // Ending the run tries once more, and says so if that fails too.
+          active.container = container
+          return this.finish(active, 'failed', `${reason}. The workflow could not go on, because the computer did not shut down`)
+        }
+        if (active.finished) return
+        active.newComputer = true
+        this.agentFailed(active, worker, reason)
+      })
+    // The user may be in the middle of something on it.
+    if (active.userControl) active.heldSteps.push(goOn)
+    else goOn()
   }
 
   private finishAgentStep(active: ActiveRun, worker: WorkerHandle, failure?: string): void {
@@ -1395,7 +1430,13 @@ export class RunManager {
     this.active.delete(active.run.id)
   }
 
-  private async shutDownComputer(active: ActiveRun): Promise<void> {
+  /** Whoever asks while it shuts down waits for the same, so a run never ends before its computer is gone. */
+  private shutDownComputer(active: ActiveRun): Promise<void> {
+    active.closing ??= this.closeComputer(active).finally(() => (active.closing = null))
+    return active.closing
+  }
+
+  private async closeComputer(active: ActiveRun): Promise<void> {
     const { egress, container, sessions } = active
     for (const session of sessions.values()) void session.then((open) => open.close()).catch(() => {})
     sessions.clear()
