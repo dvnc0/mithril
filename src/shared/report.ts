@@ -31,6 +31,21 @@ export function endedOnPurpose(events: AuditEvent[]): boolean {
   return last?.type === 'step.started' && last.kind === 'stop'
 }
 
+/**
+ * How many of the user's messages the bot has read. An agent step that starts over knows nothing of the try before,
+ * so what it read then counts as unread again.
+ */
+export function messagesRead(events: AuditEvent[]): number {
+  let read = 0
+  let before = 0
+  for (const event of events) {
+    if (event.type === 'messages.read') read += event.count
+    else if (event.type === 'step.started') before = read
+    else if (event.type === 'step.retrying') read = before
+  }
+  return read
+}
+
 export const isOver = ({ status }: Run) => status !== 'running' && status !== 'waiting'
 
 export function reportOn(run: Run, events: AuditEvent[], approvals: Approval[]): RunReport {

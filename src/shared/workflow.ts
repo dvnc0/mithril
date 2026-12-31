@@ -26,6 +26,17 @@ export type ResultField = z.infer<typeof ResultField>
 /** Continue even if the step fails. Later steps can check its exit code or status. */
 const allowFailure = z.boolean().default(false)
 
+/**
+ * For steps that can go better a second time. Off unless asked for, since a step that posts something can post it
+ * twice. Steps that only work with values they already have would fail in the same way again, so they have none.
+ */
+const tries = {
+  /** How often to try again after the first time. */
+  retries: z.number().int().min(0).max(5).default(0),
+  /** How long to wait before each of those. */
+  retryDelaySec: z.number().int().min(0).max(3600).default(5),
+}
+
 export const Step = z.discriminatedUnion('type', [
   step('agent', {
     prompt: Text.min(1, 'Say what the agent should do'),
@@ -33,8 +44,9 @@ export const Step = z.discriminatedUnion('type', [
     model: ModelRef.optional(),
     /** Values the agent must give besides its answer. */
     fields: z.array(ResultField).max(20).default([]),
+    ...tries,
   }),
-  step('shell', { command: Text.min(1, 'Enter a command'), allowFailure }),
+  step('shell', { command: Text.min(1, 'Enter a command'), ...tries, allowFailure }),
   step('http', {
     method: z.enum(['GET', 'POST', 'PUT', 'PATCH', 'DELETE']).default('GET'),
     url: z.string().min(1, 'Enter an address').max(4000),
@@ -42,20 +54,20 @@ export const Step = z.discriminatedUnion('type', [
     /** Added to the address, with special characters escaped. */
     query: z.record(z.string().min(1).max(200), z.string().max(4000)).default({}),
     body: Text.default(''),
-    /** Tries again when the site is busy or down. */
-    retries: z.number().int().min(0).max(5).default(0),
+    ...tries,
     /** Takes one value out of a JSON answer, like `items[0].name`. */
     pick: z.string().max(500).default(''),
     allowFailure,
   }),
   /** TypeScript that runs in the bot's container, never in Mithril itself. */
-  step('code', { code: Text.min(1, 'Write some code'), allowFailure }),
+  step('code', { code: Text.min(1, 'Write some code'), ...tries, allowFailure }),
   /** One action in the bot's browser. Elements are found by the words a person would see. */
   step('browser', {
     action: z.enum(['open', 'read', 'click', 'type', 'press', 'screenshot']),
     url: z.string().max(4000).default(''),
     target: z.string().max(500).default(''),
     text: Text.default(''),
+    ...tries,
     allowFailure,
   }),
   /** Calls one tool of an MCP server. Values are text, turned into what the tool expects. */
@@ -63,6 +75,7 @@ export const Step = z.discriminatedUnion('type', [
     server: z.string().min(1, 'Choose a connection').max(24),
     tool: z.string().min(1, 'Choose a tool').max(200),
     input: z.record(z.string(), Text).default({}),
+    ...tries,
     allowFailure,
   }),
   step('condition', { if: z.string().min(1, 'Enter a condition') }),
@@ -77,7 +90,7 @@ export const Step = z.discriminatedUnion('type', [
   /** Does the steps after its `item` side once for each entry of a list, then goes on at `done`. */
   step('each', { items: Text.min(1, 'Choose the list'), maxItems: z.number().int().min(1).max(500).default(50) }),
   step('approval', { message: z.string().min(1, 'Enter a question').max(2000) }),
-  step('file', { action: z.enum(['read', 'write', 'save']), path: z.string().min(1, 'Enter a path').max(1000), content: Text.default('') }),
+  step('file', { action: z.enum(['read', 'write', 'save']), path: z.string().min(1, 'Enter a path').max(1000), content: Text.default(''), ...tries }),
   /** Shown to the user, and the run's answer if nothing follows it. */
   step('message', { text: Text.min(1, 'Enter a message'), notify: z.boolean().default(false) }),
   step('question', {
@@ -92,7 +105,7 @@ export const Step = z.discriminatedUnion('type', [
   }),
   step('wait', { minutes: z.number().min(0.01, 'Enter how long to wait').max(1440) }),
   step('pick', { source: Text.min(1, 'Choose where the JSON comes from'), path: z.string().max(500) }),
-  step('handoff', { bot: z.string().min(1, 'Choose a bot').max(80), task: Text.min(1, 'Say what the bot should do'), files: z.array(z.string().min(1)).max(20).default([]) }),
+  step('handoff', { bot: z.string().min(1, 'Choose a bot').max(80), task: Text.min(1, 'Say what the bot should do'), files: z.array(z.string().min(1)).max(20).default([]), ...tries }),
 ])
 export type Step = z.infer<typeof Step>
 export type StepType = Step['type']

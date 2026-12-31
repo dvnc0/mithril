@@ -37,7 +37,11 @@ export const WorkerEvent = z.discriminatedUnion('type', [
     /** A summary is for the bot itself and never its answer. */
     purpose: z.enum(['work', 'summary']).default('work'),
   }),
-  z.object({ type: z.literal('tool.call'), toolUseId: z.string(), name: z.string(), input: z.unknown() }),
+  z.object({
+    type: z.literal('tool.call'), toolUseId: z.string(), name: z.string(), input: z.unknown(),
+    /** Set when a rule or the user said no, so the tool did not run. */
+    refused: z.literal(true).optional(),
+  }),
   z.object({
     type: z.literal('tool.result'),
     toolUseId: z.string(),
@@ -91,6 +95,10 @@ export const AuditEvent = z.discriminatedUnion('type', [
     path: z.string().nullable(),
     allowed: z.boolean(),
     reason: z.string().nullable(),
+    /** Set for what the browser asked for, which can be part of any page that is open. */
+    fromBrowser: z.literal(true).optional(),
+    /** Set when it was only held back because the user had not answered yet. The answer is in `approval.decided`. */
+    undecided: z.literal(true).optional(),
   }),
   z.object({ type: z.literal('secret.used'), name: z.string(), host: z.string() }),
   z.object({ type: z.literal('artifact.saved'), name: z.string(), path: z.string(), hash: z.string(), size: z.number() }),
@@ -100,6 +108,8 @@ export const AuditEvent = z.discriminatedUnion('type', [
   z.object({ type: z.literal('file.uploaded'), botId: z.string(), name: z.string(), size: z.number(), hash: z.string() }),
   z.object({ type: z.literal('user.control'), taken: z.boolean() }),
   z.object({ type: z.literal('step.started'), stepId: z.string(), kind: z.string() }),
+  /** A try of the step failed, and it starts over. `tries` counts the failed ones so far. Only the last try is followed by `step.finished`. */
+  z.object({ type: z.literal('step.retrying'), stepId: z.string(), tries: z.number(), reason: z.string() }),
   z.object({
     type: z.literal('step.finished'),
     stepId: z.string(),
@@ -108,6 +118,8 @@ export const AuditEvent = z.discriminatedUnion('type', [
     port: z.string(),
     /** What later steps can refer to. */
     values: z.record(z.string(), z.string()),
+    /** Set when this ended the run and trying again is wrong, such as after the user said no. A bot that handed work to this one then does not repeat it. */
+    final: z.literal(true).optional(),
   }),
   z.object({
     type: z.literal('handoff.started'), stepId: z.string(), botId: z.string(), botName: z.string(), childRunId: z.string(), files: z.array(z.string()),

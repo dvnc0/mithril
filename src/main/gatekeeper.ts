@@ -50,7 +50,9 @@ export class Gatekeeper {
     }
     const choice = isToolName(request.name)
       ? this.config.policy[request.name]
-      : request.name === 'web_search' ? this.config.policy['web.search'] : isMcpToolId(request.name) ? this.config.policy['mcp.use'] : 'deny'
+      : request.name === 'web_search' ? this.config.policy['web.search'] : isMcpToolId(request.name) ? this.config.policy['mcp.use'] : null
+    // A name the model made up, which no rule is about.
+    if (choice === null) return { verdict: 'deny', reason: `There is no tool called ${request.name}.`, isMinor: true }
     if (choice === 'allow' || (choice === 'ask' && this.isStanding(request.name, written === undefined ? String(field(request.input, 'command')) : written))) return { verdict: 'proceed' }
     if (choice === 'deny') return { verdict: 'deny', reason: `This bot is not allowed to use ${request.name}.` }
 
@@ -122,11 +124,11 @@ export class Gatekeeper {
     if (settled) return settled
     if (!this.find((other) => sameJson(other, subject))) {
       if (this.store.runApprovals(this.runId).filter((other) => other.status === 'pending').length >= MAX_PENDING) {
-        return { allow: false, reason: 'too many approvals are already waiting' }
+        return { allow: false, reason: 'too many approvals are already waiting', undecided: true }
       }
       this.request(subject)
     }
-    return { allow: false, reason: `${what} ${ASKING}` }
+    return { allow: false, reason: `${what} ${ASKING}`, undecided: true }
   }
 
   /** The user's decision, or null when there is none yet. */
@@ -142,14 +144,14 @@ export class Gatekeeper {
   private browserPage(input: unknown): GateVerdict | null {
     if (field(input, 'action') !== 'open') return null
     const url = URL.parse(String(field(input, 'url')))
-    if (!url) return { verdict: 'deny', reason: 'Give a full address, like https://example.com' }
+    if (!url) return { verdict: 'deny', reason: 'Give a full address, like https://example.com', isMinor: true }
     if (url.protocol === 'file:') return this.reading(decodePath(url.pathname))
     if (['localhost', '127.0.0.1'].includes(url.hostname)) return null
     const host = normalizeHost(url.hostname)
-    if (!host || !['http:', 'https:'].includes(url.protocol)) return { verdict: 'deny', reason: 'Only http and https pages on public sites can be opened.' }
+    if (!host || !['http:', 'https:'].includes(url.protocol)) return { verdict: 'deny', reason: 'Only http and https pages on public sites can be opened.', isMinor: true }
     const verdict = this.network(host)
     if (verdict.allow) return null
-    return this.isPending(host) ? { verdict: 'pause' } : { verdict: 'deny', reason: `Not opened: ${verdict.reason}.` }
+    return this.isPending(host) ? { verdict: 'pause' } : { verdict: 'deny', reason: `Not opened: ${verdict.reason}.`, isMinor: true }
   }
 
   private requestSites(input: unknown): GateVerdict {

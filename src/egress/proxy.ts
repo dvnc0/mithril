@@ -12,7 +12,9 @@ import { dialPublic } from './addresses.ts'
 import { createCertificates } from './certificates.ts'
 import { containsPlaceholder, RedactStream, substitute, type PlacedSecret } from './secrets.ts'
 
-export type Verdict = { allow: true } | { allow: false; reason: string }
+/** `undecided` means that nobody said no: the user has yet to answer, or could not be asked yet. */
+export type Verdict = { allow: true } | Refused
+type Refused = { allow: false; reason: string; undecided?: true }
 
 export type EgressRequest = { host: string; method: string; path: string | null }
 
@@ -25,7 +27,7 @@ export type EgressPolicy = {
   /** Decides whether a secret may be sent to a host it is bound to. */
   secret(name: string, host: string): Verdict
   /** Each of these must be durable when it returns, and may throw to refuse the request. */
-  logRequest(request: EgressRequest, verdict: Verdict): void
+  logRequest(request: EgressRequest, verdict: Verdict, quiet: boolean): void
   logSecret(name: string, host: string): void
 }
 
@@ -107,13 +109,7 @@ export class EgressProxy {
     this.requests += 1
     if (this.requests > MAX_REQUESTS) return { allow: false, reason: 'this run made too many requests' }
     const verdict = this.options.policy.network(request.host, quiet)
-    this.options.policy.logRequest(request, verdict)
-    return verdict
-  }
-
-  private refuse(request: EgressRequest, reason: string): Verdict {
-    const verdict = { allow: false, reason } as const
-    this.options.policy.logRequest(request, verdict)
+    this.options.policy.logRequest(request, verdict, quiet)
     return verdict
   }
 
@@ -183,7 +179,7 @@ export class EgressProxy {
       const { policy, secrets } = this.options
       const summary = { host, method: request.method ?? 'GET', path }
       if (containsPlaceholder(decodeURIComponentSafe(path + search))) {
-        return this.denyLogged(response, { ...summary, path: null }, 'secrets can only be sent in request headers, not in the address')
+        return this.denyLogged(response, { ...summary, path: null }, { allow: false, reason: 'secrets can only be sent in request headers, not in the address' }, quiet)
       }
       const verdict = this.authorize(summary, quiet)
       if (!verdict.allow) return deny(response, verdict.reason)
@@ -192,11 +188,11 @@ export class EgressProxy {
       // Responses are scanned for secret values, so ask for them uncompressed.
       if (secure) headers['accept-encoding'] = 'identity'
       const swapped = substitute(headers, host, secrets)
-      if (!swapped.ok) return this.denyLogged(response, summary, swapped.reason)
-      if (swapped.used.length > 0 && !secure) return this.denyLogged(response, summary, 'secrets are only sent over https')
+      if (!swapped.ok) return this.denyLogged(response, summary, { allow: false, reason: swapped.reason }, quiet)
+      if (swapped.used.length > 0 && !secure) return this.denyLogged(response, summary, { allow: false, reason: 'secrets are only sent over https' }, quiet)
       for (const { name } of swapped.used) {
         const allowed = policy.secret(name, host)
-        if (!allowed.allow) return this.denyLogged(response, summary, allowed.reason)
+        if (!allowed.allow) return this.denyLogged(response, summary, allowed, quiet)
       }
 
       const socket = await this.dialFor(host, secure)
@@ -213,9 +209,9 @@ export class EgressProxy {
     }
   }
 
-  private denyLogged(response: ServerResponse, request: EgressRequest, reason: string): void {
-    this.refuse(request, reason)
-    deny(response, reason)
+  private denyLogged(response: ServerResponse, request: EgressRequest, verdict: Refused, quiet: boolean): void {
+    this.options.policy.logRequest(request, verdict, quiet)
+    deny(response, verdict.reason)
   }
 
   private async dialFor(host: string, secure: boolean): Promise<Socket> {

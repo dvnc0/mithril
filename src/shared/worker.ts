@@ -60,7 +60,7 @@ export const GateRequest = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('tool'), toolUseId: z.string(), name: z.string(), input: z.unknown() }),
 ])
 export type GateRequest = z.infer<typeof GateRequest>
-export type GateVerdict = { verdict: 'proceed'; note?: string; /** What the user said since the last time. */ messages?: string[] } | { verdict: 'pause' } | { verdict: 'deny'; reason: string }
+export type GateVerdict = { verdict: 'proceed'; note?: string; /** What the user said since the last time. */ messages?: string[] } | { verdict: 'pause' } | { verdict: 'deny'; reason: string; /** Not a refusal that keeps a step from trying again: the site is blocked, the address makes no sense, or there is no such tool. */ isMinor?: true }
 
 export type ToWorker =
   | WorkerStart

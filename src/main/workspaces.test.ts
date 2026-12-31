@@ -32,7 +32,7 @@ afterEach(async () => {
 })
 
 const config = (name: string, extra: Partial<BotConfig> = {}): BotConfig => ({ ...defaultBot(providerId), name, model: { providerId, modelId: 'm' }, ...extra })
-const handsTo = (name: string, target: string) => config(name, { kind: 'workflow', workflow: { steps: [{ id: 'go', type: 'handoff', bot: target, task: 'x', files: [] }], edges: [] } })
+const handsTo = (name: string, target: string) => config(name, { kind: 'workflow', workflow: { steps: [{ id: 'go', type: 'handoff', bot: target, task: 'x', files: [], retries: 0, retryDelaySec: 5 }], edges: [] } })
 const workspace = (name: string) => store.saveWorkspace(undefined, { name, folder: null, review: 'risky', schedulesPaused: false }).id
 const linkFolder = async (review: ReviewChoice = 'risky') => {
   store.saveWorkspace(home, { name: 'Personal', folder: dir, review, schedulesPaused: false })

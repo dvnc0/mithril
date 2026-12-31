@@ -148,10 +148,13 @@ describe('secret injection', () => {
   })
 
   test('refuses placeholders in the address, over http, and when policy says no', async () => {
-    const env = await setup({ secret: () => ({ allow: false, reason: 'needs approval' }) })
+    const env = await setup({ secret: () => ({ allow: false, reason: 'needs approval', undecided: true }) })
     expect((await https(env, API, `/?key=${env.api.placeholder}`)).status).toBe(403)
     expect((await plainHttp(env.socketPath, `http://${API}/`, { authorization: env.api.placeholder })).status).toBe(403)
     expect((await https(env, API, '/', { authorization: env.api.placeholder })).body).toContain('needs approval')
+    // The log tells a refusal from a question the user has not answered.
+    expect(env.log.at(-1)?.verdict).toEqual({ allow: false, reason: 'needs approval', undecided: true })
+    expect(env.log[0]?.verdict).not.toHaveProperty('undecided')
     expect(env.dialed).toEqual([])
     expect(env.used).toEqual([])
     expect(JSON.stringify(env.log)).not.toContain(env.api.placeholder)
@@ -175,11 +178,13 @@ test('a public name that resolves to a private address is refused, even alongsid
 describe('network policy', () => {
   test('browser traffic is marked, so pages do not cause a flood of questions', async () => {
     const quiet: boolean[] = []
+    const logged: boolean[] = []
     const env = await setup({
       network: (_host, isQuiet) => {
         quiet.push(isQuiet)
         return { allow: false, reason: 'no' }
       },
+      logRequest: (_request, _verdict, isQuiet) => void logged.push(isQuiet),
     })
     const browser = { ...env, socketPath: env.socketPath.replace('egress.sock', 'browser.sock') }
     await https(env, OTHER)
@@ -188,6 +193,7 @@ describe('network policy', () => {
     await https(browser, API)
     await plainHttp(browser.socketPath, `http://${OTHER}/`)
     expect(quiet.slice(1).every(Boolean)).toBe(true)
+    expect(logged).toEqual([false, true, true, true])
     expect(env.dialed).toEqual([])
   })
 

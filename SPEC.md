@@ -525,6 +525,25 @@ Known limits:
 - **Results of agents** are read from the log of the `give_result` call, not from the text of the answer.
 - **A tried step** runs as a workflow of one step, with examples as its scope. The stored settings leave out the unfinished workflow.
 
+- **Extra tries** (`retries`, `retryDelaySec`) are on every step that can go better a second time, so not on `pick` and `memory`. Each failed try but the last
+  logs `step.retrying` with the number of failed tries, between the `step.started` and `step.finished` of the step. So a run that waits for an approval in its
+  second try is still in its second try after a restart, and `step.finished` keeps meaning that the step is over. Continuing a run starts the count again.
+- **An agent that tries again starts over** instead of going on with its conversation, which may be what went wrong. The user's messages it had read
+  count as unread again. Its model calls stay in the log, so they count towards the limits.
+- **Refusals are never tried again**, whether by a rule or by the user, also when a command, code or request failed after a site or secret was refused to it.
+  One that only waited for the user's answer has `undecided` in the log, and counts only if the user said no. If they said yes while the command still ran, another try has access.
+  Requests of the browser are the exception, since most pages are refused some ads, also while a later step runs. They have `fromBrowser` in the log.
+- **An agent that fails** counts as refused if, during that try, the user said no to anything (or did not answer in time) or a rule refused one of its tool calls, which
+  then has `refused` in the log. It may have failed for another reason, but a new try knows nothing of the refusal and could ask for the same again.
+  Sites and secrets that a rule refuses without asking do not count, as an agent can go on without them and nobody would be asked again.
+- **A handoff is not repeated** if the user stopped the other run, or if a refusal ended it or came in the step it was at. Closing Mithril also stops a run, but is not a refusal.
+  If a refusal ended a step and its run, the `step.finished` that ended the other run has `final`, and so has that of the handoff if it ends its run too, so
+  this holds through several handoffs.
+- **After a crash, no waiting run goes on until the old containers are gone** and a restored backup is in place, whether its handoff was cut off or the user answered or stopped something
+  meanwhile. A new try would otherwise share its files with them.
+- **When only the process of an agent crashes,** its commands go on in the container for the same reason. So before the next try or the error path, the container is
+  removed, and the next step that needs one gets a new one. The step is logged as over only then, so late requests count for the try that crashed. If the
+  user has control, this waits until they hand the computer back. If the container cannot be removed, the run ends. An agent that fails in an orderly way keeps its container.
 - **Ways out that are not connected** keep the old meaning: without `limit` a loop that gives up goes to `done`, and without `denied` a refused
   approval ends the run. So workflows from before these existed run as they did.
 - **A choice is checked where it is decided,** in the main process, so the window, the CLI and answers from elsewhere follow the same rule.

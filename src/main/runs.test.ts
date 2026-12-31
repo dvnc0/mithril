@@ -231,6 +231,7 @@ test('an approval outlives the app: another instance resumes on a new computer',
   const reopened = manager()
   reopened.recover()
   expect(statusOf(run)).toBe('waiting')
+  reopened.resumeWaiting()
   configure({ policy: { ...ASK_SHELL, shell: 'deny' } })
   approveAll(reopened)
   await vi.waitFor(() => expect(sent.at(-1)).toMatchObject({ type: 'start', resume: STATE, briefing: expect.stringContaining('restarted') }))
@@ -267,7 +268,7 @@ test('an unlisted site is blocked, explained to the model, and allowed once appr
   expect(blocked.allow).toBe(false)
   policy.network('new.dev', false)
   expect(store.pendingApprovals()).toHaveLength(1)
-  policy.logRequest({ host: 'new.dev', method: 'CONNECT', path: null }, blocked)
+  policy.logRequest({ host: 'new.dev', method: 'CONNECT', path: null }, blocked, false)
 
   emit({ type: 'audit', id: 1, event: { type: 'tool.result', toolUseId: 't', name: 'shell', status: 'success', output: 'failed', durationMs: 1 } })
   expect(sent.at(-1)).toMatchObject({ event: { output: expect.stringContaining('[Mithril: Blocked new.dev') } })
@@ -400,7 +401,7 @@ test('saved files are stored by their hash and recorded', async () => {
 
 test('many blocked sites make one note', async () => {
   await started()
-  for (const host of ['a.dev', 'b.dev']) policy.logRequest({ host, method: 'CONNECT', path: null }, policy.network(host, true))
+  for (const host of ['a.dev', 'b.dev']) policy.logRequest({ host, method: 'CONNECT', path: null }, policy.network(host, true), true)
   emit({ type: 'audit', id: 1, event: { type: 'tool.result', toolUseId: 't', name: 'browser', status: 'success', output: 'page', durationMs: 1 } })
   const { event } = sent.at(-1) as { event: { output: string } }
   expect(event.output).toContain('Blocked a.dev, b.dev: not allowed sites')

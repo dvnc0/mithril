@@ -356,6 +356,8 @@ function describeEvent(event: AuditEvent): string[] {
       return [`${event.status === 'error' ? 'That failed' : 'Got'}: ${clip(event.output, 500)}`]
     case 'step.started':
       return [`Step ${event.stepId} started`]
+    case 'step.retrying':
+      return [`Step ${event.stepId} failed and starts over: ${clip(event.reason, 500)}`]
     case 'step.finished':
       return [`Step ${event.stepId} ended: ${event.status}, ${clip(JSON.stringify(event.values), 500)}`]
     case 'approval.decided':
