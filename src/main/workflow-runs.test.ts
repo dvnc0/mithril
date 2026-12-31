@@ -32,6 +32,7 @@ let providerId: string
 let manager: () => RunManager
 let toolCalls: { tool: string; input: unknown }[]
 let toolAnswer: string
+let callTool: () => Promise<string>
 let egress: EgressPolicy
 let reset: (home: string) => Promise<void>
 
@@ -46,6 +47,7 @@ beforeEach(() => {
   cleared = []
   toolCalls = []
   toolAnswer = 'done'
+  callTool = async () => toolAnswer
   reset = async (home) => void cleared.push(home)
   respond = () => ({ exitCode: 0, output: 'ok' })
   const sandbox: SandboxRuntime = {
@@ -98,7 +100,7 @@ beforeEach(() => {
         connect: async () => ({
           call: async (tool, input) => {
             toolCalls.push({ tool, input })
-            return toolAnswer
+            return callTool()
           },
           close: async () => {},
         }),
@@ -108,6 +110,7 @@ beforeEach(() => {
   runs = manager()
 })
 afterEach(() => {
+  vi.useRealTimers()
   store.close()
   rmSync(dir, { recursive: true })
 })
@@ -1126,4 +1129,63 @@ test('the wait between tries is kept, and stopping the run ends it', async () =>
   const soon = runs.start(save('S', [shell('a', 'x', { retries: 1, retryDelaySec: 1 })], []), '')
   await vi.waitFor(() => expect(statusOf(soon)).toBe('failed'), 3000)
   expect(commands).toHaveLength(3)
+})
+
+/** A run whose first step is a tool call that is still going on, before there is any computer. */
+const calling = async (needsApproval = false) => {
+  connect()
+  let settle!: { resolve: (answer: string) => void; reject: (error: Error) => void }
+  callTool = () => new Promise((resolve, reject) => (settle = { resolve, reject }))
+  const policy = { ...defaultBot().policy, 'mcp.use': needsApproval ? 'ask' as const : 'allow' as const }
+  const steps = [{ ...CALL, retries: 1, retryDelaySec: 3600 }]
+  const run = runs.start(save('W', steps, [], { policy, connections: [{ server: 'tracker', tools: null }] }), '')
+  if (needsApproval) {
+    await until(run, 'waiting')
+    answer(true)
+  }
+  await vi.waitFor(() => expect(toolCalls).toHaveLength(1))
+  return { run, settle }
+}
+
+test.each([['at once', false], ['after an approval', true]])('stopping during a tool call that then fails does not wait for another try, when it ran %s', async (_when, needsApproval) => {
+  const { run, settle } = await calling(needsApproval)
+  await runs.stop(run.id)
+  settle.reject(new Error('gone'))
+  await until(run, 'stopped')
+  expect(retried(run)).toEqual([])
+  expect(toolCalls).toHaveLength(1)
+})
+
+test('closing the app during a tool call that then fails does not wait for another try', async () => {
+  const { run, settle } = await calling()
+  const closed = runs.stopAll()
+  settle.reject(new Error('gone'))
+  await closed
+  expect(statusOf(run)).toBe('stopped')
+  expect(retried(run)).toEqual([])
+})
+
+test('a tool call that works while the run is being stopped is still logged as done', async () => {
+  const { run, settle } = await calling()
+  await runs.stop(run.id)
+  settle.resolve('made it')
+  await until(run, 'stopped')
+  expect(finished(run)).toEqual(['call:next:made it'])
+})
+
+test('handing the computer back during the wait between tries does not count the rest of it towards the time limit', async () => {
+  vi.useFakeTimers()
+  respond = () => ({ exitCode: commands.length === 1 ? 1 : 0, output: 'x' })
+  const limits = { ...defaultBot().limits, maxMinutes: 1 }
+  const run = runs.start(save('W', [shell('a', 'x', { retries: 1, retryDelaySec: 600 })], [], { limits }), '')
+  await vi.advanceTimersByTimeAsync(10)
+  expect(retried(run)).toHaveLength(1)
+  runs.setControl(run.id, true)
+  await vi.advanceTimersByTimeAsync(1000)
+  runs.setControl(run.id, false)
+  await vi.advanceTimersByTimeAsync(300_000)
+  expect(statusOf(run)).toBe('running')
+  await vi.advanceTimersByTimeAsync(300_000)
+  expect(statusOf(run)).toBe('completed')
+  expect(commands).toHaveLength(2)
 })

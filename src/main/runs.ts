@@ -532,6 +532,8 @@ export class RunManager {
       const result = await this.perform(active, { ...position, step }, saved)
       saved = null
       if (result === 'later' || active.finished) return
+      // A step that worked is logged first, so that continuing the run does not repeat it.
+      if (active.stopping && result.status === 'error') return this.finish(active, 'stopped', stopText(active.stopping))
       if (this.startsOver(active, position, result)) await this.rest(active, retryDelayMs(step))
       else if (!this.finishStep(active, step.id, result)) return
     }
@@ -1368,7 +1370,8 @@ export class RunManager {
   }
 
   private startClock(active: ActiveRun): void {
-    if (active.phase !== 'running' || active.userControl || active.runningSince !== null) return
+    // Handing the computer back during a rest must not count what is left of it.
+    if (active.phase !== 'running' || active.userControl || active.wake || active.runningSince !== null) return
     active.runningSince = Date.now()
     const left = active.config.limits.maxMinutes * 60_000 - active.activeMs
     active.timer = setTimeout(() => void this.stop(active.run.id, 'time limit'), Math.max(left, 0))
